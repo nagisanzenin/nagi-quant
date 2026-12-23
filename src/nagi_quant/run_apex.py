@@ -1288,33 +1288,31 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         if n_low > 0:
             w_rms = (w_sq_acc / n_low).sqrt()
             cs_ratio = float(((a_rms * w_rms).sum().square() / (a_rms.square().sum() * w_rms.square().sum()).clamp_min(1e-18)).item())
-            if cs_ratio < 0.94:
-                for gam in (0.25, 0.50):
-                    s_vec = compute_awq_gauge(a_rms, w_rms, gamma=gam, s_min=0.25, s_max=4.0)
-                    H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
-                    norm_awq = norm_cur / s_vec
-                    hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
+            if cs_ratio < 0.88:
+                s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
+                H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
+                norm_awq = norm_cur / s_vec
+                hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
 
-                    awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
-                    awq_sum = 0.0
-                    for nm in mat_names:
-                        qid = s2_data[nm][0]
-                        if qid in SUPPORTED_LDLQ_QTYPES:
-                            W_sc = W_tgts[nm] * s_vec[None, :]
-                            rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
-                            err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
-                            awq_mats[nm] = (rb, wq.to(torch.bfloat16))
-                            awq_sum += err
-                        else:
-                            awq_sum = float("inf")
-                            break
+                awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+                awq_sum = 0.0
+                for nm in mat_names:
+                    qid = s2_data[nm][0]
+                    if qid in SUPPORTED_LDLQ_QTYPES:
+                        W_sc = W_tgts[nm] * s_vec[None, :]
+                        rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
+                        err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
+                        awq_mats[nm] = (rb, wq.to(torch.bfloat16))
+                        awq_sum += err
+                    else:
+                        awq_sum = float("inf")
+                        break
 
-                    if awq_sum < final_sum * 0.995:
-                        use_awq = True
-                        chosen_norm = norm_awq
-                        chosen_mats = awq_mats
-                        final_sum = awq_sum
-                if use_awq:
+                if awq_sum < final_sum * 0.995:
+                    use_awq = True
+                    chosen_norm = norm_awq
+                    chosen_mats = awq_mats
+                    final_sum = awq_sum
                     n_awq_wins += 1
 
         # Record accepted patches!
@@ -1382,11 +1380,19 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             d_o = n_head * head_dim
             H_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
             C_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
+            # Cache ob_all & oq_all in BF16 (~1.6 GB each on H200 141GB!) to avoid duplicate attention pass!
+            ob_all = torch.empty((n_cal, seq_len, d_o), device=device, dtype=torch.bfloat16)
+            oq_all = torch.empty((n_cal, seq_len, d_o), device=device, dtype=torch.bfloat16)
             for s in range(0, n_cal, bs_prop):
-                ob = _attn_pre_o(X_bf[s : s + bs_prop], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf).reshape(-1, d_o)
-                oq = _attn_pre_o(X_q[s : s + bs_prop], attn_norm_q, wq_q, wk_q, wv_q, wg_q).reshape(-1, d_o)
-                H_o.addmm_(oq.float().T, oq.float())
-                C_o.addmm_(ob.float().T, oq.float())
+                s1 = min(n_cal, s + bs_prop)
+                ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
+                oq = _attn_pre_o(X_q[s:s1], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
+                ob_all[s:s1] = ob
+                oq_all[s:s1] = oq
+                ob2 = ob.reshape(-1, d_o).float()
+                oq2 = oq.reshape(-1, d_o).float()
+                H_o.addmm_(oq2.T, oq2)
+                C_o.addmm_(ob2.T, oq2)
             H_o.div_(float(n_cal * seq_len))
             C_o.div_(float(n_cal * seq_len))
 
@@ -1409,15 +1415,14 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 wo_win = wo_s2
                 wo_err = wo_s2_err
 
-            # Update residual stream X_bf, X_q after attention!
+            # Update residual stream X_bf, X_q from cached ob_all, oq_all (0 duplicate attn passes!)
             for s in range(0, n_cal, bs_prop):
-                ob = _attn_pre_o(X_bf[s : s + bs_prop], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
-                oq = _attn_pre_o(X_q[s : s + bs_prop], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
-                X_bf[s : s + bs_prop].add_(_rms_norm(F.linear(ob, wo_bf), post_attn_norm, post_norm_eps))
-                X_q[s : s + bs_prop].add_(_rms_norm(F.linear(oq, wo_win), post_attn_norm, post_norm_eps))
+                s1 = min(n_cal, s + bs_prop)
+                X_bf[s:s1].add_(_rms_norm(F.linear(ob_all[s:s1], wo_bf), post_attn_norm, post_norm_eps))
+                X_q[s:s1].add_(_rms_norm(F.linear(oq_all[s:s1], wo_win), post_attn_norm, post_norm_eps))
             Xv_bf.add_(_rms_norm(F.linear(ov_bf, wo_bf), post_attn_norm, post_norm_eps))
             Xv_q.add_(_rms_norm(F.linear(ov_q, wo_win), post_attn_norm, post_norm_eps))
-            del H_o, C_o, ov_bf, ov_q, wq_bf, wk_bf, wv_bf, wg_bf, wq_q, wk_q, wv_q, wg_q, wo_bf, wo_s2, wo_ldlq, wo_win, attn_mats
+            del H_o, C_o, ob_all, oq_all, ov_bf, ov_q, wq_bf, wk_bf, wv_bf, wg_bf, wq_q, wk_q, wv_q, wg_q, wo_bf, wo_s2, wo_ldlq, wo_win, attn_mats
 
             # ---- Group C: ffn_norm <-> {ffn_gate, ffn_up} ----
             ffn_in_names = [f"{p}.ffn_gate.weight", f"{p}.ffn_up.weight"]
@@ -1482,7 +1487,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             mv_q_awq = None
             mv_q_final = mv_q
             n_total_mats += 1
-            if cs_d < 0.95 and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
+            if cs_d < 0.92 and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
                 s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
                 H_d_awq = H_d / (s_d[:, None] * s_d[None, :])
                 fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d_awq, fd_qid, damp_frac=0.02, use_block_order=True)
@@ -1532,7 +1537,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 "s": round(time.time() - tl, 1),
             }
             layer_stats.append(row_stat)
-            if il % 4 == 0 or il == n_layer - 1:
+            if il % 2 == 0 or il == n_layer - 1:
                 print(
                     f"[qep-ldlq] L{il:02d} ({row_stat['s']}s): attn={info_a['cut_pct']:+.1f}%(awq={info_a['awq']}) "
                     f"wo={row_stat['wo_cut_pct']:+.1f}% ffn_in={info_c['cut_pct']:+.1f}%(awq={info_c['awq']}) "
@@ -1572,7 +1577,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         lm_best_cfg = {"alpha_qep": -1.0, "gamma": 0.0, "qtype": TYPE_NAMES[lm_qid]}
         for a_try in (0.0, 0.50, 0.85):
             w_tgt_lm, eff_a_lm = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=a_try, damp_frac=0.01)
-            for g_try in (0.0, 0.25, 0.50):
+            for g_try in (0.0, 0.25):
                 if g_try == 0.0:
                     s_lm = torch.ones(d_lm, device=device, dtype=torch.float32)
                     H_try = H_lm

@@ -227,7 +227,7 @@ def _proj_unconstrained_h(
 def _proj_iq2_parity_h(
     W8: torch.Tensor, db_t: torch.Tensor, h8: torch.Tensor, grid: torch.Tensor, tbl: Dict[str, Any], h_gn2: Optional[torch.Tensor] = None
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact Hessian-weighted Theorem 5c global argmin over parity-valid 8D codewords (IQ2_XXS: 32K, IQ2_XS: 65K)."""
+    """Branchless ZERO-SYNC exact Theorem 5c global argmin over parity-valid 8D codewords (IQ2_XXS/IQ2_XS)."""
     ksigns_pm1 = tbl["ksigns_pm1"]
     mask_to_sidx = tbl["mask_to_sidx"]
     bit_w = (1 << tbl["s07_i64"]).unsqueeze(0)
@@ -240,20 +240,21 @@ def _proj_iq2_parity_h(
 
     if h_gn2 is None:
         h_gn2 = grid.square() @ h8
-    dot = (abs_y * h8[None, :]) @ grid.T
+    abs_h = abs_y * h8[None, :]
+    dot = abs_h @ grid.T
     scores = db_abs.square()[:, None] * h_gn2[None, :] - 2.0 * db_abs[:, None] * dot
-    cand_g = scores.argmin(dim=-1)
-    final_neg = neg.clone()
+    cand_g_even = scores.argmin(dim=-1)
 
-    if odd.any():
-        oidx = torch.nonzero(odd, as_tuple=False).squeeze(1)
-        abs_o = abs_y[oidx] * h8[None, :]  # (O, 8)
-        pen = 4.0 * db_abs[oidx, None, None] * abs_o[:, None, :] * grid[None, :, :]  # (O, K, 8)
-        min_pen, min_j = pen.min(dim=-1)
-        best_g_odd = (scores[oidx] + min_pen).argmin(dim=-1)
-        flip_j = min_j[torch.arange(oidx.shape[0], device=W8.device), best_g_odd]
-        cand_g[oidx] = best_g_odd
-        final_neg[oidx, flip_j] = ~final_neg[oidx, flip_j]
+    # Branchless odd-parity minimum-penalty flip (zero GPU-CPU sync!)
+    pen = 4.0 * db_abs[:, None, None] * abs_h[:, None, :] * grid[None, :, :]  # (M, K, 8)
+    min_pen, min_j = pen.min(dim=-1)
+    best_g_odd = (scores + min_pen).argmin(dim=-1)
+    flip_j = min_j.gather(1, best_g_odd[:, None]).squeeze(1)
+
+    cand_g = torch.where(odd, best_g_odd, cand_g_even)
+    flip_mask = torch.zeros_like(neg)
+    flip_mask.scatter_(1, flip_j[:, None], odd[:, None])
+    final_neg = neg ^ flip_mask
 
     sidx = mask_to_sidx[(final_neg.long() * bit_w).sum(dim=1)]
     q = torch.where(db_t.abs()[:, None] > 1e-12, grid[cand_g] * ksigns_pm1[sidx], torch.zeros_like(W8))
@@ -271,7 +272,7 @@ def _proj_iq2_xxs_h(
 def _proj_iq3_xxs_h(
     W8: torch.Tensor, db_t: torch.Tensor, h8: torch.Tensor, tbl: Dict[str, Any], h_gn2_pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact Hessian-weighted Theorem 6f global argmin over ALL 8,388,608 parity-valid 8D IQ3_XXS codewords."""
+    """Branchless ZERO-SYNC exact Theorem 6f global argmin over ALL 8,388,608 parity-valid 8D IQ3_XXS codewords."""
     grid = tbl["grids"][TYPE_IQ3_XXS]  # (256, 4)
     g2 = grid.square() if h_gn2_pair is None else None
     ksigns_pm1 = tbl["ksigns_pm1"]
@@ -293,32 +294,29 @@ def _proj_iq3_xxs_h(
         ya = abs_y[:, 4 * a : 4 * a + 4]
         ha = h8[4 * a : 4 * a + 4]
         h_gn2 = h_gn2_pair[a] if h_gn2_pair is not None else (g2 @ ha)
-        dot = (ya * ha[None, :]) @ grid.T
+        ya_h = ya * ha[None, :]
+        dot = ya_h @ grid.T
         sc_e = db_abs.square()[:, None] * h_gn2[None, :] - 2.0 * db_abs[:, None] * dot
         ec, eg = sc_e.min(dim=-1)
         even_g.append(eg)
         even_cost.append(ec)
-        if odd.any():
-            ya_o = ya[odd] * ha[None, :]
-            pen = 4.0 * db_abs[odd, None, None] * ya_o[:, None, :] * grid[None, :, :]
-            mp, mj = pen.min(dim=-1)
-            oc, og = (sc_e[odd] + mp).min(dim=-1)
-            oj = mj[torch.arange(og.shape[0], device=W8.device), og]
-            odd_cost.append(oc)
-            odd_g.append(og)
-            odd_j.append(oj)
+        pen = 4.0 * db_abs[:, None, None] * ya_h[:, None, :] * grid[None, :, :]
+        mp, mj = pen.min(dim=-1)
+        oc, og = (sc_e + mp).min(dim=-1)
+        oj = mj.gather(1, og[:, None]).squeeze(1)
+        odd_cost.append(oc)
+        odd_g.append(og)
+        odd_j.append(oj)
 
-    g0, g1 = even_g[0].clone(), even_g[1].clone()
-    final_neg = neg.clone()
-    if odd.any():
-        oidx = torch.nonzero(odd, as_tuple=False).squeeze(1)
-        c0 = odd_cost[0] + even_cost[1][oidx]
-        c1 = even_cost[0][oidx] + odd_cost[1]
-        use0 = c0 <= c1
-        g0[oidx] = torch.where(use0, odd_g[0], g0[oidx])
-        g1[oidx] = torch.where(use0, g1[oidx], odd_g[1])
-        flip_pos = torch.where(use0, odd_j[0], odd_j[1] + 4)
-        final_neg[oidx, flip_pos] = ~final_neg[oidx, flip_pos]
+    c0 = odd_cost[0] + even_cost[1]
+    c1 = even_cost[0] + odd_cost[1]
+    use0 = c0 <= c1
+    g0 = torch.where(odd, torch.where(use0, odd_g[0], even_g[0]), even_g[0])
+    g1 = torch.where(odd, torch.where(use0, even_g[1], odd_g[1]), even_g[1])
+    flip_pos = torch.where(use0, odd_j[0], odd_j[1] + 4)
+    flip_mask = torch.zeros_like(neg)
+    flip_mask.scatter_(1, flip_pos[:, None], odd[:, None])
+    final_neg = neg ^ flip_mask
 
     sidx = mask_to_sidx[(final_neg.long() * bit_w).sum(dim=1)]
     q = torch.cat([grid[g0], grid[g1]], dim=-1) * ksigns_pm1[sidx]
@@ -383,16 +381,15 @@ def _proj_iq2_parity_batched_init(
         dot = abs_h @ grid.T  # (M*nt, K)
         hg2 = h_gn2[t0:t1, :].unsqueeze(0).expand(M, -1, -1).reshape(M * nt, -1)
         scores = db_abs.square()[:, None] * hg2 - 2.0 * db_abs[:, None] * dot
-        cand_g = scores.argmin(dim=-1)
-        final_neg = neg.clone()
-        if odd.any():
-            oidx = torch.nonzero(odd, as_tuple=False).squeeze(1)
-            pen = 4.0 * db_abs[oidx, None, None] * abs_h[oidx, None, :] * grid[None, :, :]
-            min_pen, min_j = pen.min(dim=-1)
-            best_g_odd = (scores[oidx] + min_pen).argmin(dim=-1)
-            flip_j = min_j[torch.arange(oidx.shape[0], device=W_blk.device), best_g_odd]
-            cand_g[oidx] = best_g_odd
-            final_neg[oidx, flip_j] = ~final_neg[oidx, flip_j]
+        cand_g_even = scores.argmin(dim=-1)
+        pen = 4.0 * db_abs[:, None, None] * abs_h[:, None, :] * grid[None, :, :]
+        min_pen, min_j = pen.min(dim=-1)
+        best_g_odd = (scores + min_pen).argmin(dim=-1)
+        flip_j = min_j.gather(1, best_g_odd[:, None]).squeeze(1)
+        cand_g = torch.where(odd, best_g_odd, cand_g_even)
+        flip_mask = torch.zeros_like(neg)
+        flip_mask.scatter_(1, flip_j[:, None], odd[:, None])
+        final_neg = neg ^ flip_mask
         sidx = mask_to_sidx[(final_neg.long() * bit_w).sum(dim=1)]
         qt = torch.where(db.abs()[:, None] > 1e-12, grid[cand_g] * ksigns_pm1[sidx], torch.zeros_like(W8))
         Q_out[:, t0:t1, :] = qt.reshape(M, nt, 8)
@@ -403,7 +400,7 @@ def _proj_iq2_parity_batched_init(
 def _proj_iq3_xxs_batched_init(
     W_blk: torch.Tensor, db_tup: torch.Tensor, h_s: torch.Tensor, tbl: Dict[str, Any]
 ) -> torch.Tensor:
-    """Vectorized batched Theorem 6f projection for all 32 8D tuples of IQ3_XXS (8x faster init!)."""
+    """Branchless ZERO-SYNC vectorized Theorem 6f projection for all 32 8D tuples of IQ3_XXS."""
     M = W_blk.shape[0]
     grid = tbl["grids"][TYPE_IQ3_XXS]  # (256, 4)
     g2 = grid.square()
@@ -415,7 +412,7 @@ def _proj_iq3_xxs_batched_init(
     hg2_0 = (g2 @ h_t[:, 0:4].T).T  # (32, 256)
     hg2_1 = (g2 @ h_t[:, 4:8].T).T  # (32, 256)
     Q_out = torch.empty_like(W_t)
-    step_t = 8
+    step_t = 4
     for t0 in range(0, 32, step_t):
         t1 = min(32, t0 + step_t)
         nt = t1 - t0
@@ -426,7 +423,6 @@ def _proj_iq3_xxs_batched_init(
         abs_y = w_eff.abs()
         neg = w_eff < 0.0
         odd = (neg.sum(dim=1) & 1).bool()
-        oidx = torch.nonzero(odd, as_tuple=False).squeeze(1) if odd.any() else None
 
         even_g, even_cost, odd_cost, odd_g, odd_j = [], [], [], [], []
         for a, hg2_a in ((0, hg2_0[t0:t1]), (1, hg2_1[t0:t1])):
@@ -439,25 +435,23 @@ def _proj_iq3_xxs_batched_init(
             ec, eg = sc_e.min(dim=-1)
             even_g.append(eg)
             even_cost.append(ec)
-            if oidx is not None:
-                pen = 4.0 * db_abs[oidx, None, None] * ya_h[oidx, None, :] * grid[None, :, :]
-                mp, mj = pen.min(dim=-1)
-                oc, og = (sc_e[oidx] + mp).min(dim=-1)
-                oj = mj[torch.arange(og.shape[0], device=W_blk.device), og]
-                odd_cost.append(oc)
-                odd_g.append(og)
-                odd_j.append(oj)
+            pen = 4.0 * db_abs[:, None, None] * ya_h[:, None, :] * grid[None, :, :]
+            mp, mj = pen.min(dim=-1)
+            oc, og = (sc_e + mp).min(dim=-1)
+            oj = mj.gather(1, og[:, None]).squeeze(1)
+            odd_cost.append(oc)
+            odd_g.append(og)
+            odd_j.append(oj)
 
-        g0, g1 = even_g[0].clone(), even_g[1].clone()
-        final_neg = neg.clone()
-        if oidx is not None:
-            c0 = odd_cost[0] + even_cost[1][oidx]
-            c1 = even_cost[0][oidx] + odd_cost[1]
-            use0 = c0 <= c1
-            g0[oidx] = torch.where(use0, odd_g[0], g0[oidx])
-            g1[oidx] = torch.where(use0, g1[oidx], odd_g[1])
-            flip_pos = torch.where(use0, odd_j[0], odd_j[1] + 4)
-            final_neg[oidx, flip_pos] = ~final_neg[oidx, flip_pos]
+        c0 = odd_cost[0] + even_cost[1]
+        c1 = even_cost[0] + odd_cost[1]
+        use0 = c0 <= c1
+        g0 = torch.where(odd, torch.where(use0, odd_g[0], even_g[0]), even_g[0])
+        g1 = torch.where(odd, torch.where(use0, even_g[1], odd_g[1]), even_g[1])
+        flip_pos = torch.where(use0, odd_j[0], odd_j[1] + 4)
+        flip_mask = torch.zeros_like(neg)
+        flip_mask.scatter_(1, flip_pos[:, None], odd[:, None])
+        final_neg = neg ^ flip_mask
         sidx = mask_to_sidx[(final_neg.long() * bit_w).sum(dim=1)]
         qt = torch.cat([grid[g0], grid[g1]], dim=-1) * ksigns_pm1[sidx]
         qt = torch.where(db.abs()[:, None] > 1e-12, qt, torch.zeros_like(W8))
@@ -565,6 +559,22 @@ def quantize_tensor_ldlq_ggml(
                 uinv_b.append(M_tt_b[t] @ U_bb[t * t_w_pre : te, te:] if te < 256 else None)
             tup_uinv_list.append(uinv_b)
 
+    # Precompute format constants ONCE outside all loops (zero GPU-CPU sync inside block loop!)
+    if is_iq_lattice:
+        grid_const = tbl["grids"][qtype_id]
+        g2_grid_const = grid_const.square()
+        scale_rms_const = float(g2_grid_const.mean().sqrt().item())
+        if qtype_id == TYPE_IQ2_S:
+            n_sub_c, sub_w_c, t_w_c, max_coef_c = 16, 16, 8, 15.5 * 0.25
+        elif qtype_id == TYPE_IQ2_XS:
+            n_sub_c, sub_w_c, t_w_c, max_coef_c = 16, 16, 8, 15.5 * 0.25
+        elif qtype_id == TYPE_IQ2_XXS:
+            n_sub_c, sub_w_c, t_w_c, max_coef_c = 8, 32, 8, 15.5 * 0.25
+        elif qtype_id == TYPE_IQ3_S:
+            n_sub_c, sub_w_c, t_w_c, max_coef_c = 8, 32, 4, 31.0
+        else:
+            n_sub_c, sub_w_c, t_w_c, max_coef_c = 8, 32, 8, 15.5 * 0.5
+
     packed_chunks: List[np.ndarray] = []
     Q_out = torch.empty((M_total, K), device=dev, dtype=torch.float32)
 
@@ -572,8 +582,25 @@ def quantize_tensor_ldlq_ggml(
         r1 = min(M_total, r0 + row_chunk)
         M = r1 - r0
         Wp = W_all[r0:r1, col_perm].clone()
-        packed_perm = np.empty((n_blk, M, bbytes), dtype=np.uint8)
         Qp = torch.empty_like(Wp)
+
+        # Accumulate GPU packing fields across ALL n_blk blocks -> ONE single GPU->CPU sync per chunk!
+        d_buf = torch.empty((n_blk, M), device=dev, dtype=torch.float32)
+        if qtype_id == TYPE_Q8_0:
+            q_buf = torch.empty((n_blk, M, 32), device=dev, dtype=torch.int8)
+        elif qtype_id == TYPE_IQ4_XS:
+            ls_buf = torch.empty((n_blk, M, 8), device=dev, dtype=torch.int8)
+            q_buf = torch.empty((n_blk, M, 256), device=dev, dtype=torch.uint8)
+        elif qtype_id in (TYPE_Q4_K, TYPE_Q5_K):
+            dm_buf = torch.empty((n_blk, M), device=dev, dtype=torch.float32)
+            sc_buf = torch.empty((n_blk, M, 8), device=dev, dtype=torch.uint8)
+            mn_buf = torch.empty((n_blk, M, 8), device=dev, dtype=torch.uint8)
+            q_buf = torch.empty((n_blk, M, 256), device=dev, dtype=torch.uint8)
+        else:
+            ls_buf = torch.empty((n_blk, M, n_sub_c), device=dev, dtype=torch.uint8)
+            g_ncols = 64 if qtype_id in (TYPE_IQ3_S, TYPE_IQ3_XXS) else 32
+            g_buf = torch.empty((n_blk, M, g_ncols), device=dev, dtype=torch.int32)
+            s_buf = torch.empty((n_blk, M, 32), device=dev, dtype=torch.uint8)
 
         for b in range(n_blk):
             c0, c1 = b * bsz, (b + 1) * bsz
@@ -584,19 +611,20 @@ def quantize_tensor_ldlq_ggml(
 
             if qtype_id == TYPE_Q8_0:
                 d = (W_blk.abs().amax(dim=-1) / 127.0).clamp_min(1e-12).to(torch.float16).float()
+                U_norm = U_bb / U_bb.diagonal().clamp_min(1e-12)[:, None]
                 W_cur = W_blk.clone()
                 Q_i8 = torch.empty((M, 32), device=dev, dtype=torch.float32)
                 for j in range(32):
                     qj = torch.round(W_cur[:, j] / d).clamp(-127.0, 127.0)
                     Q_i8[:, j] = qj
                     if j + 1 < 32:
-                        ej = (W_cur[:, j] - d * qj) / U_bb[j, j]
-                        W_cur[:, j + 1 :] -= ej[:, None] * U_bb[j, j + 1 :][None, :]
+                        W_cur[:, j + 1 :].addr_(W_cur[:, j] - d * qj, U_norm[j, j + 1 :], alpha=-1.0)
                 WM = W_blk @ M_bb
                 QM = Q_i8 @ M_bb
                 d = ((WM * QM).sum(dim=-1) / QM.square().sum(dim=-1).clamp_min(1e-18)).to(torch.float16).float()
                 Q_blk = d[:, None] * Q_i8
-                blk_bytes = pack_q8_0_bytes(d.cpu().numpy(), Q_i8.cpu().numpy())
+                d_buf[b] = d
+                q_buf[b] = Q_i8.to(torch.int8)
 
             elif qtype_id == TYPE_IQ4_XS:
                 kvals = tbl["kvalues_iq4nl"]
@@ -639,7 +667,9 @@ def quantize_tensor_ldlq_ggml(
                 QM = Q_unit @ M_bb
                 d = ((WM * QM).sum(dim=-1) / QM.square().sum(dim=-1).clamp_min(1e-18)).to(torch.float16).float()
                 Q_blk = d[:, None] * Q_unit
-                blk_bytes = pack_iq4_xs_bytes(d.cpu().numpy(), ls.cpu().numpy(), Q_idx.cpu().numpy().astype(np.uint8))
+                d_buf[b] = d
+                ls_buf[b] = ls.to(torch.int8)
+                q_buf[b] = Q_idx.to(torch.uint8)
 
             elif qtype_id in (TYPE_Q4_K, TYPE_Q5_K):
                 qmax = 15.0 if qtype_id == TYPE_Q4_K else 31.0
@@ -703,47 +733,29 @@ def quantize_tensor_ldlq_ggml(
                 d = d_pol.to(torch.float16).float()
                 dmin = dm_pol.to(torch.float16).float()
                 Q_blk = (d[:, None] * sc.repeat_interleave(32, dim=-1)) * Q_u - (dmin[:, None] * mn.repeat_interleave(32, dim=-1))
-                if qtype_id == TYPE_Q4_K:
-                    blk_bytes = pack_q4_k_bytes(d.cpu().numpy(), dmin.cpu().numpy(), sc.cpu().numpy(), mn.cpu().numpy(), Q_u.cpu().numpy())
-                else:
-                    blk_bytes = pack_q5_k_bytes(d.cpu().numpy(), dmin.cpu().numpy(), sc.cpu().numpy(), mn.cpu().numpy(), Q_u.cpu().numpy())
+                d_buf[b] = d
+                dm_buf[b] = dmin
+                sc_buf[b] = sc.to(torch.uint8)
+                mn_buf[b] = mn.to(torch.uint8)
+                q_buf[b] = Q_u.to(torch.uint8)
 
             else:
-                if qtype_id == TYPE_IQ2_S:
-                    n_sub, sub_w, t_w, grid = 16, 16, 8, tbl["grids"][TYPE_IQ2_S]
-                    scale_rms = float(grid.square().mean().sqrt().item())
+                n_sub, sub_w, t_w, grid = n_sub_c, sub_w_c, t_w_c, grid_const
+                g2_grid = g2_grid_const
+                scale_rms = scale_rms_const
+                max_coef = max_coef_c
+                if qtype_id in (TYPE_IQ2_S, TYPE_IQ2_XS, TYPE_IQ2_XXS):
                     def _db(dv: torch.Tensor, lsv: torch.Tensor) -> torch.Tensor: return dv[:, None] * (0.5 + lsv) * 0.25
                     def _ls(dlv: torch.Tensor, dv: torch.Tensor) -> torch.Tensor: return torch.round((dlv / dv[:, None].clamp_min(1e-12)) * 4.0 - 0.5).clamp(0.0, 15.0)
                     def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.25
-                    max_coef = 15.5 * 0.25
-                elif qtype_id == TYPE_IQ2_XS:
-                    n_sub, sub_w, t_w, grid = 16, 16, 8, tbl["grids"][TYPE_IQ2_XS]
-                    scale_rms = float(grid.square().mean().sqrt().item())
-                    def _db(dv: torch.Tensor, lsv: torch.Tensor) -> torch.Tensor: return dv[:, None] * (0.5 + lsv) * 0.25
-                    def _ls(dlv: torch.Tensor, dv: torch.Tensor) -> torch.Tensor: return torch.round((dlv / dv[:, None].clamp_min(1e-12)) * 4.0 - 0.5).clamp(0.0, 15.0)
-                    def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.25
-                    max_coef = 15.5 * 0.25
-                elif qtype_id == TYPE_IQ2_XXS:
-                    n_sub, sub_w, t_w, grid = 8, 32, 8, tbl["grids"][TYPE_IQ2_XXS]
-                    scale_rms = float(grid.square().mean().sqrt().item())
-                    def _db(dv: torch.Tensor, lsv: torch.Tensor) -> torch.Tensor: return dv[:, None] * (0.5 + lsv) * 0.25
-                    def _ls(dlv: torch.Tensor, dv: torch.Tensor) -> torch.Tensor: return torch.round((dlv / dv[:, None].clamp_min(1e-12)) * 4.0 - 0.5).clamp(0.0, 15.0)
-                    def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.25
-                    max_coef = 15.5 * 0.25
                 elif qtype_id == TYPE_IQ3_S:
-                    n_sub, sub_w, t_w, grid = 8, 32, 4, tbl["grids"][TYPE_IQ3_S]
-                    scale_rms = float(grid.square().mean().sqrt().item())
                     def _db(dv: torch.Tensor, lsv: torch.Tensor) -> torch.Tensor: return dv[:, None] * (1.0 + 2.0 * lsv)
                     def _ls(dlv: torch.Tensor, dv: torch.Tensor) -> torch.Tensor: return torch.round(((dlv / dv[:, None].clamp_min(1e-12)) - 1.0) * 0.5).clamp(0.0, 15.0)
                     def _cf(lsv: torch.Tensor) -> torch.Tensor: return 1.0 + 2.0 * lsv
-                    max_coef = 31.0
                 else:
-                    n_sub, sub_w, t_w, grid = 8, 32, 8, tbl["grids"][TYPE_IQ3_XXS]
-                    scale_rms = float(grid.square().mean().sqrt().item())
                     def _db(dv: torch.Tensor, lsv: torch.Tensor) -> torch.Tensor: return dv[:, None] * (0.5 + lsv) * 0.5
                     def _ls(dlv: torch.Tensor, dv: torch.Tensor) -> torch.Tensor: return torch.round((dlv / dv[:, None].clamp_min(1e-12)) * 2.0 - 0.5).clamp(0.0, 15.0)
                     def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.5
-                    max_coef = 15.5 * 0.5
 
                 W_sub = W_blk.reshape(M, n_sub, sub_w)
                 h_sub = h_s.reshape(1, n_sub, sub_w)
@@ -754,7 +766,6 @@ def quantize_tensor_ldlq_ggml(
 
                 n_tup = 256 // t_w
                 tup_per_sub = sub_w // t_w
-                g2_grid = grid.square()
                 for _ in range(3):
                     db_tup = _db(d, ls).repeat_interleave(tup_per_sub, dim=-1)
                     if qtype_id in (TYPE_IQ2_S, TYPE_IQ3_S):
@@ -779,20 +790,20 @@ def quantize_tensor_ldlq_ggml(
                 if qtype_id == TYPE_IQ2_S:
                     g_arr = torch.empty((M, 32), device=dev, dtype=torch.int32)
                     s_neg_arr = torch.empty((M, 32, 8), device=dev, dtype=torch.bool)
-                    h_gn2_blk = (g2_grid @ ht_blk.T).T  # (32, K)
+                    h_gn2_blk = (g2_grid @ ht_blk.T).T
                 elif qtype_id == TYPE_IQ3_S:
                     g_arr = torch.empty((M, 64), device=dev, dtype=torch.int32)
                     s_neg_arr = torch.empty((M, 64, 4), device=dev, dtype=torch.bool)
-                    h_gn2_blk = (g2_grid @ ht_blk.T).T  # (64, K)
+                    h_gn2_blk = (g2_grid @ ht_blk.T).T
                 elif qtype_id in (TYPE_IQ2_XXS, TYPE_IQ2_XS):
                     g_arr = torch.empty((M, 32), device=dev, dtype=torch.int32)
-                    s_arr = torch.empty((M, 32), device=dev, dtype=torch.int32)
-                    h_gn2_blk = (g2_grid @ ht_blk.T).T  # (32, K)
+                    s_arr = torch.empty((M, 32), device=dev, dtype=torch.uint8)
+                    h_gn2_blk = (g2_grid @ ht_blk.T).T
                 else:
                     g_arr = torch.empty((M, 64), device=dev, dtype=torch.int32)
-                    s_arr = torch.empty((M, 32), device=dev, dtype=torch.int32)
-                    h_gn2_blk0 = (g2_grid @ ht_blk[:, 0:4].T).T  # (32, 256)
-                    h_gn2_blk1 = (g2_grid @ ht_blk[:, 4:8].T).T  # (32, 256)
+                    s_arr = torch.empty((M, 32), device=dev, dtype=torch.uint8)
+                    h_gn2_blk0 = (g2_grid @ ht_blk[:, 0:4].T).T
+                    h_gn2_blk1 = (g2_grid @ ht_blk[:, 4:8].T).T
 
                 for t in range(n_tup):
                     ts, te = t * t_w, (t + 1) * t_w
@@ -800,12 +811,12 @@ def quantize_tensor_ldlq_ggml(
                     if qtype_id in (TYPE_IQ2_XXS, TYPE_IQ2_XS):
                         gt, st, qt = _proj_iq2_parity_h(W_cur[:, ts:te], db_tup[:, t], h_t, grid, tbl, h_gn2=h_gn2_blk[t])
                         g_arr[:, t] = gt
-                        s_arr[:, t] = st
+                        s_arr[:, t] = st.to(torch.uint8)
                     elif qtype_id == TYPE_IQ3_XXS:
                         g0t, g1t, st, qt = _proj_iq3_xxs_h(W_cur[:, ts:te], db_tup[:, t], h_t, tbl, h_gn2_pair=(h_gn2_blk0[t], h_gn2_blk1[t]))
                         g_arr[:, 2 * t] = g0t
                         g_arr[:, 2 * t + 1] = g1t
-                        s_arr[:, t] = st
+                        s_arr[:, t] = st.to(torch.uint8)
                     else:
                         gt, snt, qt = _proj_unconstrained_h(W_cur[:, ts:te], db_tup[:, t], h_t, grid, h_gn2=h_gn2_blk[t])
                         g_arr[:, t] = gt
@@ -822,29 +833,52 @@ def quantize_tensor_ldlq_ggml(
                 d = ((WM * QM).sum(dim=-1) / QM.square().sum(dim=-1).clamp_min(1e-18)).to(torch.float16).float()
                 Q_blk = d[:, None] * cq
 
-                d_np = d.cpu().numpy()
-                ls_np = ls.cpu().numpy()
+                d_buf[b] = d
+                ls_buf[b] = ls.to(torch.uint8)
+                g_buf[b] = g_arr
                 if qtype_id == TYPE_IQ2_S:
-                    su8 = (s_neg_arr.to(torch.uint8) << tbl["s07_u8"]).sum(dim=-1).to(torch.uint8).cpu().numpy()
-                    blk_bytes = pack_iq2_s_bytes(d_np, ls_np, g_arr.cpu().numpy(), su8)
+                    s_buf[b] = (s_neg_arr.to(torch.uint8) << tbl["s07_u8"]).sum(dim=-1).to(torch.uint8)
                 elif qtype_id == TYPE_IQ3_S:
-                    s_bytes = (s_neg_arr.reshape(M, 32, 8).to(torch.uint8) << tbl["s07_u8"]).sum(dim=-1).to(torch.uint8).cpu().numpy()
-                    blk_bytes = pack_iq3_s_bytes(d_np, ls_np, g_arr.cpu().numpy(), s_bytes)
-                elif qtype_id == TYPE_IQ2_XS:
-                    blk_bytes = pack_iq2_xs_bytes(d_np, ls_np, g_arr.cpu().numpy(), s_arr.cpu().numpy())
-                elif qtype_id == TYPE_IQ2_XXS:
-                    blk_bytes = pack_iq2_xxs_bytes(d_np, ls_np, g_arr.cpu().numpy(), s_arr.cpu().numpy())
+                    s_buf[b] = (s_neg_arr.reshape(M, 32, 8).to(torch.uint8) << tbl["s07_u8"]).sum(dim=-1).to(torch.uint8)
                 else:
-                    blk_bytes = pack_iq3_xxs_bytes(d_np, ls_np, g_arr.cpu().numpy(), s_arr.cpu().numpy())
+                    s_buf[b] = s_arr
 
             Qp[:, c0:c1] = Q_blk
-            packed_perm[b] = blk_bytes
-
             U_outer = U_outer_list[b]
             if U_outer is not None:
-                Wp[:, c1:] -= (W_blk - Q_blk) @ U_outer
+                Wp[:, c1:].addmm_(W_blk - Q_blk, U_outer, alpha=-1.0)
 
-        packed_chunks.append(np.ascontiguousarray(packed_perm[inv_blk_np].transpose(1, 0, 2)).reshape(-1))
+        # ONE single un-permuted GPU->CPU transfer & vectorized pack per row chunk!
+        d_c = d_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk).cpu().numpy()
+        if qtype_id == TYPE_Q8_0:
+            q_c = q_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 32).cpu().numpy()
+            chunk_packed = pack_q8_0_bytes(d_c, q_c)
+        elif qtype_id == TYPE_IQ4_XS:
+            ls_c = ls_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 8).cpu().numpy()
+            q_c = q_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 256).cpu().numpy()
+            chunk_packed = pack_iq4_xs_bytes(d_c, ls_c, q_c)
+        elif qtype_id in (TYPE_Q4_K, TYPE_Q5_K):
+            dm_c = dm_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk).cpu().numpy()
+            sc_c = sc_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 8).cpu().numpy()
+            mn_c = mn_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 8).cpu().numpy()
+            q_c = q_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 256).cpu().numpy()
+            chunk_packed = pack_q4_k_bytes(d_c, dm_c, sc_c, mn_c, q_c) if qtype_id == TYPE_Q4_K else pack_q5_k_bytes(d_c, dm_c, sc_c, mn_c, q_c)
+        else:
+            ls_c = ls_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, n_sub_c).cpu().numpy()
+            g_c = g_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, g_ncols).cpu().numpy()
+            s_c = s_buf[inv_blk_perm].transpose(0, 1).contiguous().reshape(M * n_blk, 32).cpu().numpy()
+            if qtype_id == TYPE_IQ2_S:
+                chunk_packed = pack_iq2_s_bytes(d_c, ls_c, g_c, s_c)
+            elif qtype_id == TYPE_IQ3_S:
+                chunk_packed = pack_iq3_s_bytes(d_c, ls_c, g_c, s_c)
+            elif qtype_id == TYPE_IQ2_XS:
+                chunk_packed = pack_iq2_xs_bytes(d_c, ls_c, g_c, s_c)
+            elif qtype_id == TYPE_IQ2_XXS:
+                chunk_packed = pack_iq2_xxs_bytes(d_c, ls_c, g_c, s_c)
+            else:
+                chunk_packed = pack_iq3_xxs_bytes(d_c, ls_c, g_c, s_c)
+
+        packed_chunks.append(np.ascontiguousarray(chunk_packed).reshape(-1))
         Q_out[r0:r1] = Qp[:, inv_col_perm]
 
     packed_canon = np.concatenate(packed_chunks) if len(packed_chunks) > 1 else packed_chunks[0]

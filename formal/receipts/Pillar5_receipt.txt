@@ -1,0 +1,18 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar5_Polyak_Discrete_Descent.lean
+=== COMPILE & AXIOM AUDIT ===
+'PolyakDiscreteDescent.theorem5a_polyak_efficiency_discrete_descent' depends on axioms: [propext]
+'PolyakDiscreteDescent.theorem5a_multiflip_sum_descent' depends on axioms: [propext]
+'PolyakDiscreteDescent.theorem5b_quadratic_bowl_overshoot_threshold' depends on axioms: [propext]
+'PolyakDiscreteDescent.theorem5c_odd_parity_singleton_flip_optimality' does not depend on any axioms
+'PolyakDiscreteDescent.theorem5d_calibration_snr_generalization_ceiling' depends on axioms: [propext]
+'PolyakDiscreteDescent.theorem5e_backtracking_monotone_invariance' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'PolyakDiscreteDescent.QField.qfield_polyak_nonvacuity_certified' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'PolyakDiscreteDescent.concrete_polyak_certifications' does not depend on any axioms
+=== EXIT CODE: 0 ===

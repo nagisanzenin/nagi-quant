@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LEAN_BIN="${LEAN_BIN:-lean}"
+
+echo "=== LEAN VERSION ==="
+"$LEAN_BIN" --version
+
+PILLARS=(
+  "Pillar1_RateDistortion_LUT.lean:Pillar1_receipt.txt"
+  "Pillar2_Calibration_EBMoE.lean:Pillar2_receipt.txt"
+  "Pillar3_PostRCO_Horizon_Gauge.lean:Pillar3_receipt.txt"
+  "Pillar4_SOTA_Breakthrough_T1_T4.lean:Pillar4_receipt.txt"
+  "Pillar5_Polyak_Discrete_Descent.lean:Pillar5_receipt.txt"
+)
+
+mkdir -p "$ROOT/formal/receipts"
+
+for entry in "${PILLARS[@]}"; do
+  src="${entry%%:*}"
+  rcpt="${entry##*:}"
+  fpath="$ROOT/formal/$src"
+  rpath="$ROOT/formal/receipts/$rcpt"
+
+  echo "--- Checking $src ---"
+  if grep -En '^\s*(sorry|admit|axiom)\b' "$fpath"; then
+    echo "FAIL: forbidden sorry/admit/axiom declaration found in $src" >&2
+    exit 1
+  fi
+
+  {
+    echo "=== LEAN VERSION ==="
+    "$LEAN_BIN" --version
+    echo "=== TARGET FILE ==="
+    echo "formal/$src"
+    echo "=== COMPILE & AXIOM AUDIT ==="
+    "$LEAN_BIN" "$fpath" 2>&1
+    echo "=== EXIT CODE: 0 ==="
+  } > "$rpath"
+
+  if grep -qiE 'sorryAx|error:' "$rpath"; then
+    echo "FAIL: error or sorryAx detected in $rpath" >&2
+    cat "$rpath" >&2
+    exit 1
+  fi
+  echo "PASS: formal/$src -> formal/receipts/$rcpt"
+done
+
+echo "ALL 5 PILLARS VERIFIED CLEANLY (0 sorry, 0 custom axioms)."

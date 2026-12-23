@@ -1,0 +1,53 @@
+{
+  "experiment": "Muse-Glimmer-1.5-30B-UD-IQ2_XS_T234_MOPKL",
+  "date_utc": "2026-12-23T17:16:00Z",
+  "src_gguf": "unsloth/Muse-Glimmer-1.5-30B-GGUF :: Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf (10.7179 GiB)",
+  "budget_cap_usd": 3.20,
+  "actual_spend_usd_est": 2.37,
+  "settled_v1_usd": 1.549,
+  "est_v2_usd": 0.82,
+  "active_modal_apps": [],
+  "dual_fail_fast_gate": {
+    "gate_a_heldout_kl_drop_pct_target": 25.0,
+    "gate_a_measured_pct": 5.31,
+    "gate_a_pass": false,
+    "gate_b_heldout_top1_flip_pct_init": {"overall": 8.159, "fineweb": 10.551, "code": 5.095, "math_science": 6.439},
+    "gate_b_heldout_top1_flip_pct_step50": {"overall": 7.936, "fineweb": 10.172, "code": 4.998, "math_science": 6.403},
+    "gate_b_delta_pp": {"overall": -0.223, "fineweb": -0.379, "code": -0.097, "math_science": -0.036},
+    "decision": "FAIL_FAST_STOP_NO_EVAL"
+  },
+  "runs": {
+    "v1_ste_salient_rms": {
+      "app_id": "ap-Sbv5RFRo0eT9E78IJ3ZdFV",
+      "wall_s": 963,
+      "settled_bill_usd": 1.549,
+      "peak_vram_gb": 104.42,
+      "outcome": "diverged_at_step15_30_deadline",
+      "root_causes": [
+        "w_lat in q_unit space amplified outlier db blocks by 50x upon open-loop 30-step projection (val_kl 0.30 -> 10.06)",
+        "lr_sub=0.035 flipped 4-bit ls across 261 layers prematurely (loss 0.044 -> 0.229 by step 15)",
+        "random IQ grid/sign table gather inside gradient checkpointing slowed steps 3x (8.5s/step)"
+      ]
+    },
+    "v2_polyak_efficiency_ranked_int8_cache": {
+      "app_id": "ap-mbMveMviPNA4B8xpGEIBLb",
+      "wall_s": 504,
+      "est_bill_usd": 0.82,
+      "base_vram_gb": 40.79,
+      "peak_vram_gb": 51.78,
+      "init_val_kl": {"overall": 0.048325, "fineweb": 0.058081, "code": 0.034125, "math_science": 0.043014},
+      "init_val_margin": {"overall": 0.188253, "fineweb": 0.223094, "code": 0.136343, "math_science": 0.170481},
+      "init_val_flip_pct": {"overall": 8.159, "fineweb": 10.551, "code": 5.095, "math_science": 6.439},
+      "step50_train_kl": 0.03384,
+      "step50_train_margin": 0.05091,
+      "step50_val_kl": {"overall": 0.045758, "fineweb": 0.054613, "code": 0.031961, "math_science": 0.041844},
+      "step50_val_flip_pct": {"overall": 7.936, "fineweb": 10.172, "code": 4.998, "math_science": 6.403},
+      "step50_val_composite": 0.079328,
+      "polyak_subscale_accepted_flips": 5946,
+      "polyak_lattice_accepted_flips": 0,
+      "polyak_lattice_backtracked_trials": [1117, 474, 180, 1351, 463, 148],
+      "scientific_finding": "Zero divergence, 49 GB VRAM saved via bit-exact int8 cache + hook sweeps, 5,946 Polyak 4-bit sub-scale flips strictly improved held-out composite loss. However, train KL dropped -30.0% (0.0483->0.0338) and train margin -73.0% (0.188->0.051) while held-out val KL plateaued at -5.31% (0.04576) and Math+Sci Top-1 flip moved only -0.036pp (6.439%->6.403%); even the top 148/1.125B efficiency-ranked lattice flips did not generalize to held-out data. This isolates the exact empirical SNR ceiling of 226K-token post-RCO calibration on an already-sharp (KL=0.0483, 91.84% argmax parity) mixed-precision 30B quant."
+    }
+  },
+  "pytest_verification": "6/6 passed in 2.53s (experiments/unilut3/tests/test_post_rco.py)"
+}

@@ -1,0 +1,19 @@
+[project]
+name = "nagi-quant-theory"
+version = "0.6.0"
+description = "Lean 4 machine-checked mathematical theory & experimental laboratory for sub-4-bit flagship LLM quantization."
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26,<2.5",
+    "gguf>=0.10",
+    "jsonschema>=4.20",
+    "transformers>=4.51",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

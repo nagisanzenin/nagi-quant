@@ -53,12 +53,14 @@ TYPE_Q2_K = 10
 TYPE_Q3_K = 11
 TYPE_Q4_K = 12
 TYPE_Q5_K = 13
+TYPE_Q6_K = 14
 TYPE_IQ2_XXS = 16
 TYPE_IQ2_XS = 17
 TYPE_IQ3_XXS = 18
 TYPE_IQ1_S = 19
 TYPE_IQ3_S = 21
 TYPE_IQ2_S = 22
+TYPE_IQ4_XS = 23
 TYPE_IQ1_M = 29
 TYPE_BF16 = 30
 TYPE_Q2_0 = 42
@@ -75,6 +77,8 @@ HOMOGENEOUS_SPECS: Dict[int, Tuple[int, int, Optional[int]]] = {
     TYPE_IQ3_XXS: (256, 98, 0),
     TYPE_IQ3_S: (256, 110, 0),
     TYPE_Q3_K: (256, 110, 108),
+    TYPE_IQ4_XS: (256, 136, 0),
+    TYPE_Q6_K: (256, 210, 208),
 }
 
 # (block_size_weights, block_bytes, d_off, dmin_off, n_sub, sub_len)
@@ -102,6 +106,7 @@ TYPE_NAMES: Dict[int, str] = {
     TYPE_Q3_K: "Q3_K",
     TYPE_Q4_K: "Q4_K",
     TYPE_Q5_K: "Q5_K",
+    TYPE_Q6_K: "Q6_K",
     TYPE_IQ1_S: "IQ1_S",
     TYPE_IQ1_M: "IQ1_M",
     TYPE_IQ2_XXS: "IQ2_XXS",
@@ -109,6 +114,7 @@ TYPE_NAMES: Dict[int, str] = {
     TYPE_IQ2_S: "IQ2_S",
     TYPE_IQ3_XXS: "IQ3_XXS",
     TYPE_IQ3_S: "IQ3_S",
+    TYPE_IQ4_XS: "IQ4_XS",
 }
 
 
@@ -324,6 +330,8 @@ def _get_torch_tables(device: torch.device) -> Dict[str, Any]:
         "s07_u8": torch.arange(8, dtype=torch.uint8, device=device),
         "s07_i64": torch.arange(8, dtype=torch.int64, device=device),
         "s071421": torch.tensor([0, 7, 14, 21], dtype=torch.int64, device=device),
+        "kvalues_iq4nl": torch.tensor(gq.IQ4_NL.kvalues, dtype=torch.float32, device=device),
+        "s_iq4_h": torch.arange(0, 16, 2, dtype=torch.int32, device=device),
     }
     _IQ_TABLE_CACHE[key] = tbl
     return tbl
@@ -485,6 +493,27 @@ def _dequant_chunk_torch(b: torch.Tensor, qtype_id: int, tbl: Dict[str, Any]) ->
         idx = (qs | (qh_sh << 8)).long()
         grid = tbl["grids"][TYPE_IQ3_S][idx].reshape(n, 8, 4, 8)
         return (db * grid * signs).reshape(n, 256)
+    if qtype_id == TYPE_IQ4_XS:
+        d = _fp16_le(b[:, :2])
+        sh = _u16_le(b[:, 2:4])  # (n, 1)
+        sl = b[:, 4:8].to(torch.int32)
+        sl_nib = ((sl.unsqueeze(-1) >> tbl["s04"].reshape(1, 1, 2)) & 0x0F).reshape(n, 8)
+        sh_2 = (sh >> tbl["s_iq4_h"].reshape(1, 8)) & 0x03
+        sc = ((sl_nib | (sh_2 << 4)) - 32).float()
+        dl = (d * sc).reshape(n, 8, 1)
+        qs = ((b[:, 8:136].to(torch.int32).reshape(n, 8, 1, 16) >> tbl["s04"].reshape(1, 1, 2, 1)) & 0x0F).reshape(n, 8, 32).long()
+        vals = tbl["kvalues_iq4nl"][qs]
+        return (dl * vals).reshape(n, 256)
+    if qtype_id == TYPE_Q6_K:
+        ql_b = b[:, :128].to(torch.int32)
+        qh_b = b[:, 128:192].to(torch.int32)
+        sc = b[:, 192:208].view(torch.int8).float()
+        d = _fp16_le(b[:, 208:210])
+        dl = (d * sc).reshape(n, 16, 1)
+        ql = ((ql_b.reshape(n, 2, 1, 64) >> tbl["s04"].reshape(1, 1, 2, 1)) & 0x0F).reshape(n, 8, 32)
+        qh = ((qh_b.reshape(n, 2, 1, 32) >> tbl["s0246"].reshape(1, 1, 4, 1)) & 0x03).reshape(n, 8, 32)
+        q = ((ql | (qh << 4)) - 32).reshape(n, 16, 16).float()
+        return (dl * q).reshape(n, 256)
     raise ValueError(f"Unsupported qtype_id for torch dequantize: {qtype_id}")
 
 

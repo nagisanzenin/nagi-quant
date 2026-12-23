@@ -1,0 +1,1819 @@
+"""Nagi-Apex v1 (Track A): End-to-End SOTA 2-Bit/Mixed-Precision Compiler for Muse-Glimmer-1.5-30B.
+
+Zero format changes, zero C++ edits — 100% stock `llama.cpp` compatible at <= 10.65 GiB:
+  Stage 1 (`prep`):      High-SNR 1,024-seq (1.05M tok) 50/50 multi-domain BF16 rollouts + 64-seq 3-domain val
+                         + 192x1024 High-SNR On-Policy imatrix + exact Unsloth UD-IQ2_XS baseline measurement.
+  Stage 2A (`cand_bank`): Cost-optimal CPU-only (16c-64G) stock `llama-quantize --pure` candidate bank builder.
+  Stage 2B (`evopress`):  GQA 16x K/V=Q8_0 lock + 1-pass K-FAC Fisher KKT Knapsack + Unsloth-seeded 2-stage
+                         racing (1+6)-EvoPress optimizing true 30B M-OPKL over all 418 independent tensors.
+  Stage 3 (`qep_ldlq`):   Sequential 52-layer QEP (alpha=0.5) + AWQ Cauchy-Schwarz Gauge + Block-ActOrder
+                         Schur-Complement LDLQ with strict held-out layer MSE acceptance gate.
+  Stage 4 (`post_rco`):   High-SNR (1.05M tok, <1 epoch) gentle Post-RCO M-OPKL + Polyak sub-scale sweeps
+                         -> exports final verified `Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from nagi_quant.apex_ldlq import (
+    SUPPORTED_LDLQ_QTYPES,
+    assemble_mixed_gguf,
+    compute_awq_gauge,
+    compute_qep_target,
+    quantize_tensor_ldlq_ggml,
+    solve_kkt_knapsack,
+)
+from nagi_quant.post_rco_codecs import (
+    BIHOMOGENEOUS_SPECS,
+    BLOCK_SPECS_ALL,
+    HOMOGENEOUS_SPECS,
+    TYPE_BF16,
+    TYPE_F16,
+    TYPE_F32,
+    TYPE_IQ2_S,
+    TYPE_IQ2_XXS,
+    TYPE_IQ3_S,
+    TYPE_IQ3_XXS,
+    TYPE_IQ4_XS,
+    TYPE_NAMES,
+    TYPE_Q2_K,
+    TYPE_Q3_K,
+    TYPE_Q4_K,
+    TYPE_Q5_K,
+    TYPE_Q8_0,
+    apply_subscale_polyak_candidates,
+    collect_subscale_polyak_candidates,
+    dequantize_blocks_torch,
+    global_polyak_threshold,
+    pack_super_d_inplace,
+    patch_gguf_inplace,
+    read_gguf_index,
+    read_tensor_raw,
+    rollback_subscale_flips,
+    unpack_super_d,
+)
+from nagi_quant.run_post_rco import (
+    BF16_FILE,
+    BF16_REPO,
+    UNSLOTH_FILE,
+    UNSLOTH_REPO,
+    MuseGlimmerGGUFModel,
+    _apply_rope_norm,
+    _chat_batch,
+    _chat_one,
+    _download_cached,
+    _find_bin,
+    _load_eval_benchmarks,
+    _mopkl_loss_and_metrics,
+    _norm_text,
+    _rms_norm,
+    _start_llama_server,
+    _stop_llama_server,
+    _tokenize_server,
+    _verify_pytorch_vs_llamacpp,
+)
+
+# Exact 418-tensor format menus (ordered ascending by bpw)
+EMBD_MENU = [TYPE_Q2_K, TYPE_Q3_K, TYPE_IQ4_XS]
+OUTPUT_MENU = [TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K, TYPE_Q5_K]
+ATTN_MENU = [TYPE_IQ2_XXS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K, TYPE_Q5_K]
+FFN_MENU = [TYPE_IQ2_XXS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K]
+KV_LOCKED = [TYPE_Q8_0]
+
+NAME_TO_QTYPE = {v: k for k, v in TYPE_NAMES.items()}
+
+
+def _tensor_menu(name: str) -> List[int]:
+    if name == "token_embd.weight":
+        return list(EMBD_MENU)
+    if name == "output.weight":
+        return list(OUTPUT_MENU)
+    if ".attn_k." in name or ".attn_v." in name:
+        return list(KV_LOCKED)
+    if ".attn_" in name:
+        return list(ATTN_MENU)
+    return list(FFN_MENU)
+
+
+def _all_418_tensor_names(n_layer: int = 52) -> List[str]:
+    names = ["token_embd.weight", "output.weight"]
+    for il in range(n_layer):
+        p = f"blk.{il}"
+        for s in ("attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"):
+            names.append(f"{p}.{s}.weight")
+    return names
+
+
+@torch.no_grad()
+def _eval_model_on_targets(
+    model: nn.Module,
+    targets: Dict[str, torch.Tensor],
+    slices: Optional[Dict[str, Tuple[int, int]]],
+    device: torch.device,
+    indices: Optional[Sequence[int]] = None,
+    bs: int = 4,
+    lambda_margin: float = 0.20,
+    margin_cap: float = 2.0,
+) -> Dict[str, Any]:
+    model.eval()
+    ids = targets["input_ids"]
+    idx_list = list(range(ids.shape[0])) if indices is None else list(indices)
+    kl_map: Dict[int, float] = {}
+    m_map: Dict[int, float] = {}
+    fl_map: Dict[int, float] = {}
+
+    for pos in range(0, len(idx_list), bs):
+        batch_idx = idx_list[pos : pos + bs]
+        x = ids[batch_idx].to(device, non_blocking=True)
+        logits = model(x)[:, :-1, :]
+        t_idx = targets["top_idx"][batch_idx].to(device, dtype=torch.long, non_blocking=True)
+        t_prob = targets["top_prob"][batch_idx].to(device, non_blocking=True)
+        t_tail = targets["tail_prob"][batch_idx].to(device, non_blocking=True)
+
+        # Compute per-sequence exact metrics cleanly
+        for bi, orig_i in enumerate(batch_idx):
+            _, kl_v, m_v, fl_v = _mopkl_loss_and_metrics(
+                logits[bi : bi + 1],
+                t_idx[bi : bi + 1],
+                t_prob[bi : bi + 1],
+                t_tail[bi : bi + 1],
+                lambda_margin=lambda_margin,
+                margin_cap=margin_cap,
+            )
+            kl_map[orig_i] = float(kl_v.item())
+            m_map[orig_i] = float(m_v.item())
+            fl_map[orig_i] = 100.0 * float(fl_v.item())
+
+    def _agg(vmap: Dict[int, float], digits: int) -> Dict[str, float]:
+        vals = [vmap[i] for i in idx_list]
+        d = {"overall": round(float(np.mean(vals)), digits)}
+        if slices:
+            for k, (a, b) in slices.items():
+                dv = [vmap[i] for i in idx_list if a <= i < b]
+                if dv:
+                    d[k] = round(float(np.mean(dv)), digits)
+        return d
+
+    kl_d = _agg(kl_map, 6)
+    m_d = _agg(m_map, 6)
+    fl_d = _agg(fl_map, 3)
+    comp = round(kl_d["overall"] + lambda_margin * m_d["overall"], 6)
+    return {"kl": kl_d, "margin": m_d, "flip_pct": fl_d, "composite": comp}
+
+
+def _smoke_test_llama_server(gguf_path: Path, port: int = 18921) -> Dict[str, Any]:
+    srv, log_path = _start_llama_server(gguf_path, port=port, ctx_size=2048, parallel=1, reasoning_effort="low")
+    try:
+        c, r, nt = _chat_one(port, "What is 17 * 23? Answer with just the number.", max_tokens=64, temperature=0.0)
+        smoke = {"ok": "391" in (c + " " + r), "content": c[:120], "reasoning": r[:120], "tokens": nt}
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+    print(f"[smoke] {gguf_path.name}: {smoke}", flush=True)
+    assert smoke["ok"], f"Smoke test failed for {gguf_path}: {smoke}"
+    return smoke
+
+
+# ---------------------------------------------------------------------------
+# STAGE 1: PREP (High-SNR 1,024-seq Rollouts + 192x1024 imatrix + Unsloth Val64)
+# ---------------------------------------------------------------------------
+
+def cmd_prep(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    out_dir = Path(args.out)
+    cache_dir = Path(args.cache)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    bf16_path = _download_cached(BF16_REPO, BF16_FILE, cache_dir)
+    unsloth_path = _download_cached(UNSLOTH_REPO, UNSLOTH_FILE, cache_dir)
+    print(
+        f"[apex-prep] Cached GGUFs ready: BF16={bf16_path.stat().st_size/1024**3:.2f}GiB "
+        f"Unsloth={unsloth_path.stat().st_size/1024**3:.4f}GiB",
+        flush=True,
+    )
+
+    benches = _load_eval_benchmarks(cache_dir)
+    forbidden = (
+        {_norm_text(r["problem"]) for r in benches["math500"]}
+        | {_norm_text(r["prompt"]) for r in benches["humaneval"]}
+        | {_norm_text(r["question"]) for r in benches["mmlu_pro_stem"]}
+        | {_norm_text(r["question"]) for r in benches["gsm8k"]}
+        | {_norm_text(r["prompt"]) for r in benches["json200"]}
+    )
+
+    from datasets import load_dataset
+
+    rollout_prompts: List[Tuple[str, str]] = []
+
+    def _add_prompts(domain: str, cands: Sequence[str], target: int) -> None:
+        n = 0
+        for p in cands:
+            if _norm_text(p) not in forbidden:
+                rollout_prompts.append((domain, p))
+                n += 1
+                if n >= target:
+                    break
+
+    ds_mbpp = load_dataset("google-research-datasets/mbpp", "full", split="train")
+    _add_prompts("code", [f"Write a clean, correct Python function to solve this task. Include edge-case handling.\n\n{r.get('text') or r.get('prompt')}" for r in ds_mbpp], 200)
+
+    ds_gsm = load_dataset("openai/gsm8k", "main", split="train")
+    _add_prompts("math", [f"Solve step by step and give the final numerical answer clearly.\n\n{r['question']}" for r in ds_gsm.select(range(500))], 220)
+
+    ds_sciq = load_dataset("allenai/sciq", split="train")
+    _add_prompts("science", [
+        f"Answer this science question with clear step-by-step reasoning and state the final answer:\n\n{r['question']}\nOptions: A) {r['correct_answer']}  B) {r['distractor1']}  C) {r['distractor2']}  D) {r['distractor3']}"
+        for r in ds_sciq.select(range(500))
+    ], 200)
+
+    ds_alp = load_dataset("yahma/alpaca-cleaned", split="train")
+    _add_prompts("instruct", [
+        (f"{r['instruction']}\n\nInput:\n{r['input']}" if r.get("input") else str(r["instruction"]))
+        for r in ds_alp.select(range(500))
+    ], 180)
+
+    # FineWeb-Edu 1,500 docs (cached for fast reuse)
+    fw_p = cache_dir / "fineweb_edu_1500.json"
+    if fw_p.exists():
+        fw_texts = json.loads(fw_p.read_text())
+    else:
+        ds_fw = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+        fw_texts = [str(r["text"]) for _, r in zip(range(1500), ds_fw)]
+        fw_p.write_text(json.dumps(fw_texts))
+
+    print(f"[apex-prep] Booting BF16 llama-server for {len(rollout_prompts)} multi-domain self-rollouts...", flush=True)
+    t_roll = time.time()
+    srv, log_path = _start_llama_server(bf16_path, port=18920, ctx_size=2048, parallel=32, reasoning_effort="low")
+    domain_texts: Dict[str, List[str]] = {"code": [], "math": [], "science": [], "instruct": [], "fineweb": []}
+    domain_tokens: Dict[str, List[int]] = {"code": [], "math": [], "science": [], "instruct": [], "fineweb": []}
+    try:
+        p_texts = [p for _, p in rollout_prompts]
+        cs, rs, _ = _chat_batch(18920, p_texts, max_tokens=950, concurrency=32, temperature=0.7, top_p=0.95, top_k=64)
+        for (dom, p), c, r in zip(rollout_prompts, cs, rs):
+            full = f"User: {p}\n\nAssistant:\n{r}\n{c}\n" if r else f"User: {p}\n\nAssistant:\n{c}\n"
+            domain_texts[dom].append(full)
+            domain_tokens[dom].extend(_tokenize_server(18920, full, add_special=True))
+
+        for txt in fw_texts[200:]:
+            domain_texts["fineweb"].append(txt)
+            domain_tokens["fineweb"].extend(_tokenize_server(18920, txt, add_special=True))
+            if len(domain_tokens["fineweb"]) > 640_000:
+                break
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+
+    seq_len = int(args.seq_len)
+    n_train = int(args.cal_seqs)  # default 1024
+    print(
+        f"[apex-prep] Rollouts+tokenize done in {time.time()-t_roll:.1f}s: "
+        + ", ".join(f"{k}={len(v)}" for k, v in domain_tokens.items()),
+        flush=True,
+    )
+
+    def _slice_seqs(toks: List[int], k: int, from_end: bool = False) -> List[List[int]]:
+        n_avail = len(toks) // seq_len
+        if n_avail == 0:
+            return []
+        chunks = [toks[i * seq_len : (i + 1) * seq_len] for i in range(n_avail)]
+        return chunks[-k:] if from_end else chunks[:k]
+
+    # Strictly disjoint 64-seq 3-domain held-out validation split (tail slices!)
+    val_fw = _slice_seqs(domain_tokens["fineweb"], 24, from_end=True)
+    val_code = _slice_seqs(domain_tokens["code"], 20, from_end=True)
+    val_ms = _slice_seqs(domain_tokens["math"] + domain_tokens["science"], 20, from_end=True)
+    val_seqs = val_fw + val_code + val_ms
+    val_slices = {
+        "fineweb": [0, len(val_fw)],
+        "code": [len(val_fw), len(val_fw) + len(val_code)],
+        "math_science": [len(val_fw) + len(val_code), len(val_seqs)],
+    }
+
+    # Strictly disjoint train split (head slices, 50% FineWeb + 50% On-Policy multi-domain!)
+    fw_head = domain_tokens["fineweb"][: max(0, len(domain_tokens["fineweb"]) - len(val_fw) * seq_len)]
+    code_head = domain_tokens["code"][: max(0, len(domain_tokens["code"]) - len(val_code) * seq_len)]
+    ms_all = domain_tokens["math"] + domain_tokens["science"]
+    ms_head = ms_all[: max(0, len(ms_all) - len(val_ms) * seq_len)]
+    ins_head = domain_tokens["instruct"]
+
+    # Balanced 4-domain interleave: [fw, code, fw, math_sci, fw, instruct, ...]
+    s_fw = _slice_seqs(fw_head, n_train, from_end=False)
+    s_cd = _slice_seqs(code_head, n_train // 4, from_end=False)
+    s_ms = _slice_seqs(ms_head, n_train // 3, from_end=False)
+    s_in = _slice_seqs(ins_head, n_train // 4, from_end=False)
+    onp_pool: List[List[int]] = []
+    for i in range(max(len(s_cd), len(s_ms), len(s_in))):
+        if i < len(s_cd):
+            onp_pool.append(s_cd[i])
+        if i < len(s_ms):
+            onp_pool.append(s_ms[i])
+        if i < len(s_in):
+            onp_pool.append(s_in[i])
+
+    tr_onp = onp_pool[: n_train // 2]
+    tr_fw = s_fw[: n_train - len(tr_onp)]
+    train_seqs: List[List[int]] = []
+    for i in range(max(len(tr_fw), len(tr_onp))):
+        if i < len(tr_fw):
+            train_seqs.append(tr_fw[i])
+        if i < len(tr_onp):
+            train_seqs.append(tr_onp[i])
+    train_seqs = train_seqs[:n_train]
+    print(
+        f"[apex-prep] Built train_seqs={len(train_seqs)} (fw={len(tr_fw)}, onp={len(tr_onp)}: cd={len(s_cd)}, ms={len(s_ms)}, in={len(s_in)}) "
+        f"val_seqs={len(val_seqs)} (slices={val_slices})",
+        flush=True,
+    )
+
+    # Write High-SNR 50/50 multi-domain raw text corpus for stock `llama-imatrix --chunks 192 -c 1024`
+    im_corpus = out_dir / "imatrix_corpus.txt"
+    onp_texts_head = (
+        domain_texts["code"][: max(1, len(domain_texts["code"]) - 30)]
+        + domain_texts["math"][: max(1, len(domain_texts["math"]) - 20)]
+        + domain_texts["science"][: max(1, len(domain_texts["science"]) - 20)]
+        + domain_texts["instruct"]
+    )
+    fw_texts_head = domain_texts["fineweb"][: max(1, len(domain_texts["fineweb"]) - 40)]
+    interleaved_txt: List[str] = []
+    for i in range(max(len(fw_texts_head), len(onp_texts_head))):
+        if i < len(fw_texts_head):
+            interleaved_txt.append(fw_texts_head[i][:3200])
+        if i < len(onp_texts_head):
+            interleaved_txt.append(onp_texts_head[i][:3200])
+    im_corpus.write_text("\n\n".join(interleaved_txt), encoding="utf-8")
+
+    # Compute 192x1024 High-SNR On-Policy imatrix on H200 using stock llama-imatrix!
+    im_bin = _find_bin("llama-imatrix")
+    im_out = out_dir / "im_apex_onpolicy.gguf"
+    t_im = time.time()
+    im_cmd = [
+        im_bin,
+        "-m", str(bf16_path),
+        "-f", str(im_corpus),
+        "-o", str(im_out),
+        "-ngl", "99",
+        "--chunks", str(args.im_chunks),
+        "-c", "1024",
+        "-b", "1024",
+        "-ub", "1024",
+        "--output-frequency", "500",
+    ]
+    print(f"[apex-prep] Running stock llama-imatrix ({args.im_chunks}x1024)...", flush=True)
+    subprocess.run(im_cmd, check=True)
+    im_s = round(time.time() - t_im, 2)
+    print(f"[apex-prep] imatrix built: {im_out.stat().st_size/1e6:.2f} MB in {im_s}s", flush=True)
+
+    # Extract exact BF16 Teacher Top-128 + Tail targets
+    print(f"[apex-prep] Extracting BF16 Teacher Top-128+Tail targets for {len(train_seqs)} train + {len(val_seqs)} val...", flush=True)
+    t_teach = time.time()
+    teacher = MuseGlimmerGGUFModel(bf16_path, device=device, trainable=False)
+    topk = 128
+
+    @torch.no_grad()
+    def _extract_targets(seqs: List[List[int]], bs: int = 6) -> Dict[str, torch.Tensor]:
+        n = len(seqs)
+        ids_all = torch.tensor(seqs, dtype=torch.long)
+        top_idx = torch.empty((n, seq_len - 1, topk), dtype=torch.int32)
+        top_prob = torch.empty((n, seq_len - 1, topk), dtype=torch.float16)
+        tail_prob = torch.empty((n, seq_len - 1), dtype=torch.float16)
+        for i in range(0, n, bs):
+            batch = ids_all[i : i + bs].to(device)
+            logits = teacher(batch)[:, :-1, :]
+            probs = F.softmax(logits.float(), dim=-1)
+            tv, ti = torch.topk(probs, k=topk, dim=-1)
+            tail = (1.0 - tv.sum(dim=-1)).clamp_min(1e-7)
+            top_idx[i : i + bs] = ti.to(torch.int32).cpu()
+            top_prob[i : i + bs] = tv.to(torch.float16).cpu()
+            tail_prob[i : i + bs] = tail.to(torch.float16).cpu()
+            if (i // bs) % 30 == 0:
+                print(f"  [teacher] {min(n, i+bs)}/{n} seqs ({time.time()-t_teach:.1f}s)", flush=True)
+        return {"input_ids": ids_all, "top_idx": top_idx, "top_prob": top_prob, "tail_prob": tail_prob}
+
+    train_t = _extract_targets(train_seqs, bs=6)
+    val_t = _extract_targets(val_seqs, bs=6)
+    del teacher
+    gc.collect()
+    torch.cuda.empty_cache()
+    teach_s = round(time.time() - t_teach, 2)
+
+    torch.save(train_t, out_dir / "teacher_train_1024.pt")
+    torch.save({"val": val_t, "slices": val_slices}, out_dir / "teacher_val_64.pt")
+
+    # Measure EXACT Unsloth UD-IQ2_XS baseline on teacher_val_64.pt!
+    print("[apex-prep] Evaluating Unsloth UD-IQ2_XS baseline on val_64...", flush=True)
+    u_model = MuseGlimmerGGUFModel(unsloth_path, device=device, trainable=False)
+    u_val = _eval_model_on_targets(u_model, val_t, val_slices, device=device, bs=4)
+    del u_model
+    gc.collect()
+    torch.cuda.empty_cache()
+    print(f"[apex-prep] UNSLOTH UD-IQ2_XS val_64 BASELINE: {u_val}", flush=True)
+
+    summary = {
+        "stage": "apex_prep",
+        "bf16_path": str(bf16_path),
+        "unsloth_path": str(unsloth_path),
+        "unsloth_bytes": unsloth_path.stat().st_size,
+        "unsloth_gib": round(unsloth_path.stat().st_size / (1024**3), 4),
+        "imatrix_path": str(im_out),
+        "im_chunks": int(args.im_chunks),
+        "train_seqs": len(train_seqs),
+        "val_seqs": len(val_seqs),
+        "val_slices": val_slices,
+        "seq_len": seq_len,
+        "unsloth_val_64": u_val,
+        "timings_s": {
+            "rollouts_tok": round(time.time() - t_roll, 2),
+            "imatrix": im_s,
+            "teacher_extract": teach_s,
+            "wall": round(time.time() - t0, 2),
+        },
+    }
+    (out_dir / "prep_summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[apex-prep] DONE in {summary['timings_s']['wall']}s!", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# STAGE 2A: CAND_BANK (Cost-Optimal CPU-Only 16c-64G Stock llama-quantize)
+# ---------------------------------------------------------------------------
+
+def cmd_cand_bank(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    out_dir = Path(args.out)
+    prep_dir = Path(args.prep_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    prep_meta = json.loads((prep_dir / "prep_summary.json").read_text())
+    bf16_path = Path(prep_meta["bf16_path"])
+    im_path = Path(prep_meta["imatrix_path"])
+    q_bin = _find_bin("llama-quantize")
+    threads = str(args.threads)
+
+    # 7 targeted stock `llama-quantize --pure` runs covering EVERY needed (tensor, qtype) candidate!
+    specs = [
+        ("cand_IQ2_XXS.gguf", ["--pure", "--token-embedding-type", "Q2_K", "--output-tensor-type", "IQ3_XXS"], "IQ2_XXS"),
+        ("cand_IQ2_S.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "IQ3_S"], "IQ2_S"),
+        ("cand_IQ3_XXS.gguf", ["--pure", "--token-embedding-type", "IQ4_XS", "--output-tensor-type", "IQ4_XS"], "IQ3_XXS"),
+        ("cand_IQ3_S.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "Q4_K"], "IQ3_S"),
+        ("cand_IQ4_XS.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "Q5_K"], "IQ4_XS"),
+        ("cand_Q4_K.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "Q4_K"], "Q4_K"),
+        (
+            "cand_ATTN_HI.gguf",
+            [
+                "--pure",
+                "--tensor-type", r"attn_(k|v)\.weight=Q8_0",
+                "--tensor-type", r"attn_(q|output|gate)\.weight=Q5_K",
+                "--tensor-type", r"ffn_.*=Q4_0",
+                "--token-embedding-type", "Q2_K",
+                "--output-tensor-type", "Q5_K",
+            ],
+            "Q4_0",
+        ),
+    ]
+
+    timings: Dict[str, float] = {}
+    bank_files: List[str] = []
+    for fname, extra_flags, base_q in specs:
+        dst = out_dir / fname
+        ts = time.time()
+        cmd = [q_bin, "--imatrix", str(im_path)] + extra_flags + [str(bf16_path), str(dst), base_q, threads]
+        print(f"[cand-bank] Building {fname}: {' '.join(cmd)}", flush=True)
+        subprocess.run(cmd, check=True)
+        dt = round(time.time() - ts, 2)
+        timings[fname] = dt
+        bank_files.append(fname)
+        print(f"[cand-bank] Built {fname} ({dst.stat().st_size/1024**3:.3f} GiB) in {dt}s", flush=True)
+
+    # Index all 7 GGUFs and verify complete coverage of all 418 tensors across their exact menus!
+    manifest: Dict[str, Dict[str, List[Any]]] = {}
+    for fname in bank_files:
+        _, tidx = read_gguf_index(out_dir / fname)
+        for nm, info in tidx.items():
+            if nm not in manifest:
+                manifest[nm] = {}
+            qkey = str(info.qtype_id)
+            if qkey not in manifest[nm]:
+                manifest[nm][qkey] = [fname, int(info.data_offset), int(info.n_bytes)]
+
+    missing = []
+    for nm in _all_418_tensor_names(52):
+        for qid in _tensor_menu(nm):
+            if str(qid) not in manifest.get(nm, {}):
+                missing.append((nm, TYPE_NAMES.get(qid, str(qid))))
+    print(f"[cand-bank] Coverage check: 418 tensors, missing={len(missing)} {missing[:10]}", flush=True)
+    assert not missing, f"Candidate bank missing required (tensor, qtype) pairs: {missing[:20]}"
+
+    summary = {
+        "stage": "apex_cand_bank",
+        "bf16_path": str(bf16_path),
+        "imatrix_path": str(im_path),
+        "files": bank_files,
+        "timings_s": timings,
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "cand_manifest.json").write_text(json.dumps(manifest))
+    (out_dir / "cand_bank_summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[apex-cand-bank] COMPLETE in {summary['wall_s']}s!", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# STAGE 2B: EVOPRESS (K-FAC Fisher KKT + Unsloth-Seeded 2-Stage (1+6)-EvoPress)
+# ---------------------------------------------------------------------------
+
+def cmd_evopress(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    out_dir = Path(args.out)
+    prep_dir = Path(args.prep_dir)
+    bank_dir = Path(args.bank_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    prep_meta = json.loads((prep_dir / "prep_summary.json").read_text())
+    bf16_path = Path(prep_meta["bf16_path"])
+    unsloth_path = Path(prep_meta["unsloth_path"])
+    manifest: Dict[str, Dict[str, List[Any]]] = json.loads((bank_dir / "cand_manifest.json").read_text())
+
+    train_t = torch.load(prep_dir / "teacher_train_1024.pt", map_location="cpu", weights_only=True)
+    val_bundle = torch.load(prep_dir / "teacher_val_64.pt", map_location="cpu", weights_only=True)
+    val_t = val_bundle["val"]
+    val_slices = val_bundle["slices"]
+
+    # Budget: strictly <= target_gib (default 10.65 GiB, 73 MB smaller than Unsloth 10.7179 GiB!)
+    _, bf16_tidx = read_gguf_index(bf16_path)
+    all_418 = _all_418_tensor_names(52)
+    fixed_norm_bytes = sum(info.n_bytes for nm, info in bf16_tidx.items() if nm not in set(all_418))
+    header_overhead = 16 * 1024 * 1024  # generous 16 MiB overhead (actual ~13.1 MiB + alignment)
+    target_file_bytes = int(float(args.target_gib) * (1024**3))
+    budget_418_bytes = target_file_bytes - fixed_norm_bytes - header_overhead
+    print(
+        f"[evopress] Target file <= {args.target_gib:.4f} GiB -> 418-tensor budget = {budget_418_bytes/(1024**3):.4f} GiB "
+        f"(fixed norms={fixed_norm_bytes/1e6:.2f}MB)",
+        flush=True,
+    )
+
+    # 1. Load BF16 model and compute 1-pass K-FAC diagonal Fisher (f_row, f_col) over 16 balanced train seqs!
+    print("[evopress] Phase 1: 1-pass K-FAC diagonal Fisher on BF16 (16 balanced seqs)...", flush=True)
+    t_fish = time.time()
+    model = MuseGlimmerGGUFModel(bf16_path, device=device, trainable=False)
+    model.gradient_checkpointing = True
+
+    # Attach temporary requires_grad=True on all 418 weights + accumulate row/col squared grad in 12 MB VRAM!
+    name_to_param: Dict[str, Tuple[nn.Module, str]] = {}
+    # Map 418 names directly to buffers/weights inside `model`
+    w_refs: Dict[str, torch.Tensor] = {"token_embd.weight": model.tok_embd, "output.weight": model.output.weight}
+    for il, layer in enumerate(model.layers):
+        p = f"blk.{il}"
+        w_refs[f"{p}.attn_q.weight"] = layer.wq.weight
+        w_refs[f"{p}.attn_k.weight"] = layer.wk.weight
+        w_refs[f"{p}.attn_v.weight"] = layer.wv.weight
+        w_refs[f"{p}.attn_output.weight"] = layer.wo.weight
+        w_refs[f"{p}.attn_gate.weight"] = layer.wgate.weight
+        w_refs[f"{p}.ffn_gate.weight"] = layer.ffn_gate.weight
+        w_refs[f"{p}.ffn_up.weight"] = layer.ffn_up.weight
+        w_refs[f"{p}.ffn_down.weight"] = layer.ffn_down.weight
+
+    f_row: Dict[str, torch.Tensor] = {}
+    f_col: Dict[str, torch.Tensor] = {}
+    hooks = []
+    # Wrap tensors as nn.Parameter temporarily for gradient flow through checkpointing
+    tmp_params: Dict[str, nn.Parameter] = {}
+    for nm in all_418:
+        t = w_refs[nm]
+        f_row[nm] = torch.zeros(t.shape[0], device=device, dtype=torch.float32)
+        f_col[nm] = torch.zeros(t.shape[1], device=device, dtype=torch.float32)
+        p_t = nn.Parameter(t, requires_grad=True)
+        tmp_params[nm] = p_t
+
+        def _mk_hk(key: str):
+            def _hk(param: torch.Tensor) -> None:
+                if param.grad is not None:
+                    g2 = param.grad.float().square()
+                    f_row[key].add_(g2.sum(dim=1))
+                    f_col[key].add_(g2.sum(dim=0))
+                    param.grad = None
+            return _hk
+
+        hooks.append(p_t.register_post_accumulate_grad_hook(_mk_hk(nm)))
+
+    # Bind tmp_params into model
+    del model._buffers["tok_embd"]
+    model.tok_embd = tmp_params["token_embd.weight"]
+    del model.output._buffers["weight"]
+    model.output.weight = tmp_params["output.weight"]
+    for il, layer in enumerate(model.layers):
+        p = f"blk.{il}"
+        for attr, suf in [
+            ("wq", "attn_q"), ("wk", "attn_k"), ("wv", "attn_v"), ("wo", "attn_output"),
+            ("wgate", "attn_gate"), ("ffn_gate", "ffn_gate"), ("ffn_up", "ffn_up"), ("ffn_down", "ffn_down"),
+        ]:
+            sub = getattr(layer, attr)
+            del sub._buffers["weight"]
+            sub.weight = tmp_params[f"{p}.{suf}.weight"]
+
+    # Run 16 balanced sequences using exact LM cross-entropy (exact empirical Fisher of model output distribution!)
+    model.train()
+    n_tr = train_t["input_ids"].shape[0]
+    fish_idxs = [int(i * (n_tr // 16)) for i in range(16)]
+    for idx in fish_idxs:
+        x = train_t["input_ids"][idx : idx + 1].to(device)
+        logits = model(x)[:, :-1, :]
+        # Sampled / teacher-weighted Fisher loss (exact NLL on teacher top-1 + entropy-aligned KL with perturbed logits)
+        # Better: NLL on teacher top-1 token (exact Fisher of greedy argmax distribution!) + CE on true next token!
+        tgt_next = x[:, 1:]
+        tgt_top1 = train_t["top_idx"][idx : idx + 1, :, 0].to(device, dtype=torch.long)
+        loss = 0.5 * F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), tgt_next.reshape(-1)) + \
+               0.5 * F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), tgt_top1.reshape(-1))
+        (loss / 16.0).backward()
+
+    for h in hooks:
+        h.remove()
+    for p_t in tmp_params.values():
+        p_t.requires_grad_(False)
+        p_t.grad = None
+    model.eval()
+    model.gradient_checkpointing = False
+    print(f"[evopress] Phase 1 Fisher complete in {time.time()-t_fish:.1f}s!", flush=True)
+
+    # 2. Load ALL allowed candidate compressed bytes into CPU RAM (~54 GB / 96 GB!) AND score exact K-FAC distortion!
+    print("[evopress] Phase 2: Loading candidate bank into RAM & scoring K-FAC distortion...", flush=True)
+    t_load = time.time()
+    # raw_bank[name][qid] = np.ndarray (uint8) on CPU RAM
+    raw_bank: Dict[str, Dict[int, np.ndarray]] = {nm: {} for nm in all_418}
+    bytes_bank: Dict[str, Dict[int, int]] = {nm: {} for nm in all_418}
+    kkt_cands: Dict[str, List[Tuple[int, int, float]]] = {nm: [] for nm in all_418}
+
+    # Group reads by source GGUF file for peak sequential disk throughput!
+    by_file: Dict[str, List[Tuple[str, int, int, int]]] = {}
+    for nm in all_418:
+        for qid in _tensor_menu(nm):
+            fname, off, nb = manifest[nm][str(qid)]
+            by_file.setdefault(fname, []).append((nm, qid, off, nb))
+
+    with torch.no_grad():
+        for fname, items in by_file.items():
+            items.sort(key=lambda x: x[2])
+            with open(bank_dir / fname, "rb") as fh:
+                for nm, qid, off, nb in items:
+                    fh.seek(off)
+                    raw = np.frombuffer(fh.read(nb), dtype=np.uint8).copy()
+                    raw_bank[nm][qid] = raw
+                    bytes_bank[nm][qid] = nb
+
+                    # Score exact K-FAC Fisher distortion vs BF16 weight currently in GPU!
+                    w_bf = tmp_params[nm].data
+                    w_q = dequantize_blocks_torch(raw, qid, device=device, out_dtype=torch.bfloat16).reshape(w_bf.shape)
+                    diff2 = (w_bf - w_q).float().square()
+                    # K-FAC weighted sum: sum_{i,j} (f_row[i] * f_col[j] / sum(f_row)) * diff2[i,j]
+                    fr = f_row[nm]
+                    fc = f_col[nm]
+                    fsum = float(fr.sum().clamp_min(1e-18).item())
+                    dist = float(((diff2 @ fc) * fr).sum().item() / fsum)
+                    kkt_cands[nm].append((qid, nb, dist))
+                    del w_q, diff2
+            print(f"  [bank] loaded & scored {fname} ({len(items)} tensors, {time.time()-t_load:.1f}s)", flush=True)
+
+    # Free Fisher tensors
+    f_row.clear()
+    f_col.clear()
+    torch.cuda.empty_cache()
+
+    # 3. Build Seeds: (A) KKT Convex-Hull Knapsack + (B) Unsloth-Upgraded Seed (K/V=Q8_0, Q4_K->IQ4_XS)!
+    locked_kv = {nm: TYPE_Q8_0 for nm in all_418 if ".attn_k." in nm or ".attn_v." in nm}
+    alloc_kkt, kkt_bytes, kkt_dist = solve_kkt_knapsack(kkt_cands, budget_bytes=budget_418_bytes, locked=locked_kv)
+
+    # Decode Unsloth UD-IQ2_XS exact allocation and adapt to our menu + K/V=Q8_0 + <= budget_418_bytes!
+    _, u_tidx = read_gguf_index(unsloth_path)
+    alloc_unsloth: Dict[str, int] = {}
+    for nm in all_418:
+        if nm in locked_kv:
+            alloc_unsloth[nm] = TYPE_Q8_0
+            continue
+        menu = _tensor_menu(nm)
+        uq = u_tidx[nm].qtype_id
+        # Map Q4_K -> IQ4_XS (saves 100 MB at equal/better fidelity!) and ensure membership in menu
+        if uq == TYPE_Q4_K and TYPE_IQ4_XS in menu:
+            uq = TYPE_IQ4_XS
+        if uq not in menu:
+            # Pick nearest byte size in menu
+            u_nb = u_tidx[nm].n_bytes
+            uq = min(menu, key=lambda q: abs(bytes_bank[nm][q] - u_nb))
+        alloc_unsloth[nm] = uq
+
+    def _alloc_bytes(a: Mapping[str, int]) -> int:
+        return sum(bytes_bank[nm][q] for nm, q in a.items())
+
+    # Fit alloc_unsloth tightly inside budget_418_bytes using KKT sensitivity ranking
+    dist_lookup = {nm: {q: d for q, _, d in opts} for nm, opts in kkt_cands.items()}
+    while _alloc_bytes(alloc_unsloth) > budget_418_bytes:
+        # Downgrade the single tensor with LOWEST delta_dist / delta_bytes!
+        best_dn = None
+        best_ratio = float("inf")
+        for nm in all_418:
+            if nm in locked_kv:
+                continue
+            menu = _tensor_menu(nm)
+            idx_m = menu.index(alloc_unsloth[nm])
+            if idx_m > 0:
+                q_cur, q_dn = menu[idx_m], menu[idx_m - 1]
+                db = bytes_bank[nm][q_cur] - bytes_bank[nm][q_dn]
+                dd = max(0.0, dist_lookup[nm][q_dn] - dist_lookup[nm][q_cur])
+                ratio = dd / max(1, db)
+                if ratio < best_ratio:
+                    best_ratio = ratio
+                    best_dn = (nm, q_dn)
+        assert best_dn is not None
+        alloc_unsloth[best_dn[0]] = best_dn[1]
+
+    # Top up any spare room in alloc_unsloth with highest delta_dist / delta_bytes upgrades
+    for _ in range(80):
+        rem = budget_418_bytes - _alloc_bytes(alloc_unsloth)
+        best_up = None
+        best_ratio = 0.0
+        for nm in all_418:
+            if nm in locked_kv:
+                continue
+            menu = _tensor_menu(nm)
+            idx_m = menu.index(alloc_unsloth[nm])
+            if idx_m + 1 < len(menu):
+                q_cur, q_up = menu[idx_m], menu[idx_m + 1]
+                db = bytes_bank[nm][q_up] - bytes_bank[nm][q_cur]
+                dd = dist_lookup[nm][q_cur] - dist_lookup[nm][q_up]
+                if 0 < db <= rem and dd / db > best_ratio:
+                    best_ratio = dd / db
+                    best_up = (nm, q_up)
+        if best_up is None:
+            break
+        alloc_unsloth[best_up[0]] = best_up[1]
+
+    # Fast GPU tensor swapper: keeps current GPU loaded qtype per tensor, only dequantizes CHANGED tensors (<2ms!)
+    loaded_qtype: Dict[str, int] = {nm: -1 for nm in all_418}
+
+    @torch.no_grad()
+    def _apply_alloc(alloc: Mapping[str, int]) -> int:
+        n_swapped = 0
+        for nm, qid in alloc.items():
+            if loaded_qtype[nm] != qid:
+                p_t = tmp_params[nm]
+                w_q = dequantize_blocks_torch(raw_bank[nm][qid], qid, device=device, out_dtype=torch.bfloat16)
+                p_t.data.copy_(w_q.reshape(p_t.shape))
+                loaded_qtype[nm] = qid
+                n_swapped += 1
+        return n_swapped
+
+    # Calibration fitness batches (strictly from train_1024, disjoint from val_64!)
+    # 16 balanced sequences (4 per domain stride) -> fast_4 = first 4, full_16 = all 16!
+    fit_16_idxs = [int((i * n_tr) // 16) for i in range(16)]
+    fit_4_idxs = fit_16_idxs[::4]  # 4 diverse sequences
+
+    @torch.no_grad()
+    def _eval_fitness(alloc: Mapping[str, int], fast: bool = False) -> float:
+        _apply_alloc(alloc)
+        idxs = fit_4_idxs if fast else fit_16_idxs
+        res = _eval_model_on_targets(model, train_t, None, device=device, indices=idxs, bs=4)
+        return float(res["composite"])
+
+    print("[evopress] Phase 3: Evaluating Seeds (KKT Knapsack vs Unsloth-Upgraded)...", flush=True)
+    kkt_fit = _eval_fitness(alloc_kkt, fast=False)
+    kkt_val = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4)
+    print(f"  SEED A (KKT Knapsack, {_alloc_bytes(alloc_kkt)/1024**3:.4f} GiB): fit16={kkt_fit:.6f} val64={kkt_val}", flush=True)
+
+    uns_fit = _eval_fitness(alloc_unsloth, fast=False)
+    uns_val = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4)
+    print(f"  SEED B (Unsloth+KV8+IQ4XS, {_alloc_bytes(alloc_unsloth)/1024**3:.4f} GiB): fit16={uns_fit:.6f} val64={uns_val}", flush=True)
+
+    # Theorem 6g: start from min(KKT, Unsloth_upgraded) -> monotone dominance guaranteed!
+    if kkt_fit <= uns_fit:
+        parent = dict(alloc_kkt)
+        parent_fit = kkt_fit
+        seed_winner = "kkt_knapsack"
+    else:
+        parent = dict(alloc_unsloth)
+        parent_fit = uns_fit
+        seed_winner = "unsloth_upgraded"
+    parent_fast = _eval_fitness(parent, fast=True)
+    print(f"[evopress] Starting (1+6)-EvoPress from {seed_winner}: fit16={parent_fit:.6f} fast4={parent_fast:.6f}", flush=True)
+
+    # 4. 2-Stage Racing (1+6)-EvoPress over ALL 418 tensors!
+    rng = random.Random(2026)
+    free_tensors = [nm for nm in all_418 if nm not in locked_kv]
+    attn_free = [nm for nm in free_tensors if ".attn_" in nm]
+    ffn_free = [nm for nm in free_tensors if ".ffn_" in nm]
+    special_free = ["token_embd.weight", "output.weight"]
+
+    def _mutate_budget_preserving(base: Dict[str, int]) -> Dict[str, int]:
+        cand = dict(base)
+        n_swaps = 2 if rng.random() < 0.25 else 1
+        for _ in range(n_swaps):
+            # Choose upgrade target (with higher probability on special & attn to explore bottlenecks!)
+            r = rng.random()
+            if r < 0.12:
+                pool = special_free
+            elif r < 0.50:
+                pool = attn_free
+            else:
+                pool = ffn_free
+            up_cands = [nm for nm in pool if _tensor_menu(nm).index(cand[nm]) + 1 < len(_tensor_menu(nm))]
+            if not up_cands:
+                up_cands = [nm for nm in free_tensors if _tensor_menu(nm).index(cand[nm]) + 1 < len(_tensor_menu(nm))]
+            if not up_cands:
+                break
+            u_nm = rng.choice(up_cands)
+            u_menu = _tensor_menu(u_nm)
+            cand[u_nm] = u_menu[u_menu.index(cand[u_nm]) + 1]
+
+            # Downgrade random other tensors until strictly <= budget_418_bytes
+            guard = 0
+            while _alloc_bytes(cand) > budget_418_bytes and guard < 40:
+                guard += 1
+                excess = _alloc_bytes(cand) - budget_418_bytes
+                dn_cands = [nm for nm in free_tensors if nm != u_nm and _tensor_menu(nm).index(cand[nm]) > 0]
+                if not dn_cands:
+                    return dict(base)
+                # Prefer candidates whose 1-step downgrade covers excess cleanly (same byte class) 65% of time
+                if rng.random() < 0.65:
+                    good_dn = [
+                        nm for nm in dn_cands
+                        if (bytes_bank[nm][cand[nm]] - bytes_bank[nm][_tensor_menu(nm)[_tensor_menu(nm).index(cand[nm]) - 1]]) >= excess * 0.4
+                    ]
+                    d_nm = rng.choice(good_dn) if good_dn else rng.choice(dn_cands)
+                else:
+                    d_nm = rng.choice(dn_cands)
+                d_menu = _tensor_menu(d_nm)
+                cand[d_nm] = d_menu[d_menu.index(cand[d_nm]) - 1]
+
+        if _alloc_bytes(cand) > budget_418_bytes:
+            return dict(base)
+
+        # Greedy top-up if random downgrade freed spare bytes (> 20 MB)
+        rem = budget_418_bytes - _alloc_bytes(cand)
+        if rem > 15 * 1024 * 1024:
+            # Randomly pick 1 affordable upgrade (preserves exploration diversity!)
+            aff = []
+            for nm in free_tensors:
+                m = _tensor_menu(nm)
+                im = m.index(cand[nm])
+                if im + 1 < len(m):
+                    db = bytes_bank[nm][m[im + 1]] - bytes_bank[nm][m[im]]
+                    if 0 < db <= rem:
+                        aff.append((nm, m[im + 1]))
+            if aff:
+                nm_t, q_t = rng.choice(aff)
+                cand[nm_t] = q_t
+        return cand
+
+    t_evo = time.time()
+    evo_budget_s = float(args.evo_seconds)
+    max_gens = int(args.max_gens)
+    lam = int(args.lam)
+    n_accepted = 0
+    n_evals = 0
+    evo_log: List[Dict[str, Any]] = []
+
+    for gen in range(1, max_gens + 1):
+        if time.time() - t_evo > evo_budget_s:
+            print(f"[evopress] Reached wall budget {evo_budget_s:.0f}s at gen {gen-1}", flush=True)
+            break
+        best_off = None
+        best_off_fast = float("inf")
+        for _ in range(lam):
+            off = _mutate_budget_preserving(parent)
+            if off == parent:
+                continue
+            f4 = _eval_fitness(off, fast=True)
+            n_evals += 1
+            if f4 < best_off_fast:
+                best_off_fast = f4
+                best_off = off
+
+        # Race winner against parent on FULL 16-seq multi-domain M-OPKL!
+        if best_off is not None and best_off_fast <= parent_fast + 0.0004:
+            f16 = _eval_fitness(best_off, fast=False)
+            n_evals += 1
+            if f16 < parent_fit:
+                diff_n = sum(1 for k in all_418 if best_off[k] != parent[k])
+                parent = best_off
+                parent_fit = f16
+                parent_fast = best_off_fast
+                n_accepted += 1
+                print(
+                    f"[evopress] gen={gen:3d} ACCEPT #{n_accepted:2d} (Δt={diff_n}) fit16={parent_fit:.6f} "
+                    f"fast4={parent_fast:.6f} bytes={_alloc_bytes(parent)/1024**3:.4f}GiB ({time.time()-t_evo:.1f}s)",
+                    flush=True,
+                )
+        if gen % 20 == 0:
+            _apply_alloc(parent)
+            v_now = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4)
+            evo_log.append({"gen": gen, "accepted": n_accepted, "fit16": parent_fit, "val64": v_now})
+            print(f"[evopress] CHECKPOINT gen={gen} evals={n_evals} val64={v_now}", flush=True)
+
+    # Final evaluation of winning allocation on full val_64
+    _apply_alloc(parent)
+    final_val = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4)
+    print(f"[evopress] FINAL WINNER ({n_accepted} accepts, {n_evals} evals): val64={final_val}", flush=True)
+
+    # Free GPU model + RAM bank BEFORE assembling GGUF and running llama-server smoke test
+    del model, tmp_params, w_refs, raw_bank
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Assemble exact stock GGUF `Muse-Glimmer-1.5-30B-Nagi-Apex-Stage2.gguf` (streaming directly from candidate bank!)
+    providers: Dict[str, Tuple[int, Any]] = {}
+    for nm, qid in parent.items():
+        fname, off, nb = manifest[nm][str(qid)]
+        providers[nm] = (qid, (bank_dir / fname, off, nb))
+
+    stage2_gguf = out_dir / "Muse-Glimmer-1.5-30B-Nagi-Apex-Stage2.gguf"
+    asm_stats = assemble_mixed_gguf(bf16_path, stage2_gguf, providers)
+    print(f"[evopress] Assembled Stage2 GGUF: {asm_stats}", flush=True)
+    assert asm_stats["gib"] <= float(args.target_gib) + 0.005, f"Stage2 exceeded size cap: {asm_stats}"
+
+    # Verify stock llama-server smoke test!
+    smoke = _smoke_test_llama_server(stage2_gguf, port=18922)
+
+    q_counts = Counter(TYPE_NAMES[q] for q in parent.values())
+    u_val64 = prep_meta["unsloth_val_64"]
+    kl_vs_u = round(100.0 * (u_val64["kl"]["overall"] - final_val["kl"]["overall"]) / max(1e-9, u_val64["kl"]["overall"]), 2)
+    flip_vs_u = round(final_val["flip_pct"]["overall"] - u_val64["flip_pct"]["overall"], 3)
+    summary = {
+        "stage": "apex_evopress",
+        "stage2_gguf": str(stage2_gguf),
+        "asm_stats": asm_stats,
+        "qtype_counts": dict(q_counts),
+        "token_embd_qtype": TYPE_NAMES[parent["token_embd.weight"]],
+        "output_qtype": TYPE_NAMES[parent["output.weight"]],
+        "seed_winner": seed_winner,
+        "seed_kkt_val64": kkt_val,
+        "seed_unsloth_upgraded_val64": uns_val,
+        "final_val64": final_val,
+        "unsloth_val64": u_val64,
+        "kl_drop_vs_unsloth_pct": kl_vs_u,
+        "flip_delta_vs_unsloth_pp": flip_vs_u,
+        "n_accepted": n_accepted,
+        "n_evals": n_evals,
+        "smoke": smoke,
+        "evo_log": evo_log,
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "best_alloc.json").write_text(json.dumps({nm: TYPE_NAMES[q] for nm, q in parent.items()}, indent=2))
+    (out_dir / "evopress_summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"[evopress] DONE in {summary['wall_s']}s | KL vs Unsloth: {kl_vs_u:+.2f}% | Flip vs Unsloth: {flip_vs_u:+.3f}pp",
+        flush=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# STAGE 3: QEP + AWQ CAUCHY-SCHWARZ GAUGE + BLOCK-ACTORDER SCHUR LDLQ
+# ---------------------------------------------------------------------------
+
+def _scale_ggml_row_scales_inplace(
+    raw_bytes: np.ndarray, qtype_id: int, out_f: int, in_f: int, row_mult: np.ndarray
+) -> np.ndarray:
+    """Scale every row j of a quantized GGML tensor by row_mult[j] via FP16 super-scale d (and dmin for Q4_K/Q5_K)."""
+    bsz, bbytes = BLOCK_SPECS_ALL[qtype_id]
+    n_blk_row = in_f // bsz
+    blocks = np.ascontiguousarray(raw_bytes, dtype=np.uint8).reshape(out_f * n_blk_row, bbytes)
+    mult_blk = np.repeat(row_mult.astype(np.float32), n_blk_row)
+    if qtype_id in HOMOGENEOUS_SPECS:
+        d_old = unpack_super_d(blocks, qtype_id)
+        return pack_super_d_inplace(blocks, qtype_id, d_old * mult_blk).reshape(-1)
+    if qtype_id in BIHOMOGENEOUS_SPECS:
+        _, _, d_off, dm_off, _, _ = BIHOMOGENEOUS_SPECS[qtype_id]
+        out = blocks.copy()
+        d_old = np.ascontiguousarray(out[:, d_off : d_off + 2]).view(np.float16).astype(np.float32).reshape(-1)
+        dm_old = np.ascontiguousarray(out[:, dm_off : dm_off + 2]).view(np.float16).astype(np.float32).reshape(-1)
+        out[:, d_off : d_off + 2] = (d_old * mult_blk).astype(np.float16).reshape(-1, 1).view(np.uint8)
+        out[:, dm_off : dm_off + 2] = (dm_old * mult_blk).astype(np.float16).reshape(-1, 1).view(np.uint8)
+        return out.reshape(-1)
+    raise ValueError(f"Unsupported qtype_id for row scaling: {qtype_id}")
+
+
+def cmd_qep_ldlq(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    out_dir = Path(args.out)
+    prep_dir = Path(args.prep_dir)
+    stage2_gguf = Path(args.stage2_gguf)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    prep_meta = json.loads((prep_dir / "prep_summary.json").read_text())
+    bf16_path = Path(prep_meta["bf16_path"])
+    kv, bf16_tidx = read_gguf_index(bf16_path)
+    _, s2_tidx = read_gguf_index(stage2_gguf)
+
+    arch = str(kv.get("general.architecture", "muse-glimmer"))
+    n_layer = int(kv.get(f"{arch}.block_count", 52))
+    n_head = int(kv.get(f"{arch}.attention.head_count", 32))
+    n_head_kv = int(kv.get(f"{arch}.attention.head_count_kv", 2))
+    head_dim = int(kv.get(f"{arch}.attention.key_length", 128))
+    rms_eps = float(kv.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5))
+    post_norm_eps = 1e-8
+    rope_theta = float(kv.get(f"{arch}.rope.freq_base_swa", kv.get(f"{arch}.rope.freq_base", 500000.0)))
+    kq_scale = 1.0 / math.sqrt(float(head_dim))
+
+    train_t = torch.load(prep_dir / "teacher_train_1024.pt", map_location="cpu", weights_only=True)
+    val_bundle = torch.load(prep_dir / "teacher_val_64.pt", map_location="cpu", weights_only=True)
+    val_t = val_bundle["val"]
+    val_slices = val_bundle["slices"]
+
+    # Pick n_cal (default 256) evenly spaced train seqs + 16 balanced held-out val seqs for strict layer gating!
+    n_tr = train_t["input_ids"].shape[0]
+    n_cal = min(int(args.n_cal), n_tr)
+    cal_idxs = [int((i * n_tr) // n_cal) for i in range(n_cal)]
+    tr_ids = train_t["input_ids"][cal_idxs]  # (n_cal, T)
+
+    val_idxs = []
+    for a, b in val_slices.values():
+        k_d = min(b - a, 6)
+        val_idxs.extend(list(range(a, a + k_d)))
+    val_idxs = val_idxs[:16]
+    vl_ids = val_t["input_ids"][val_idxs]  # (16, T)
+    n_val = vl_ids.shape[0]
+    seq_len = tr_ids.shape[1]
+
+    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
+    pos = torch.arange(seq_len, dtype=torch.float32, device=device)
+    freqs = torch.outer(pos, inv_freq)
+    cos_rope = freqs.cos()[None, None, :, :]
+    sin_rope = freqs.sin()[None, None, :, :]
+
+    f_bf16 = open(bf16_path, "rb")
+    f_s2 = open(stage2_gguf, "rb")
+
+    def _load_bf16_mat(nm: str) -> torch.Tensor:
+        info = bf16_tidx[nm]
+        raw = read_tensor_raw(f_bf16, info)
+        out_f, in_f = int(info.dims_gguf[1]), int(info.dims_gguf[0])
+        return torch.from_numpy(raw.view(np.uint16).copy()).view(torch.bfloat16).reshape(out_f, in_f).to(device)
+
+    def _load_f32_vec(fh: Any, tidx: Any, nm: str) -> torch.Tensor:
+        info = tidx[nm]
+        raw = read_tensor_raw(fh, info)
+        return torch.from_numpy(raw.view(np.float32).copy()).to(device)
+
+    def _load_s2_mat(nm: str) -> Tuple[int, np.ndarray, torch.Tensor]:
+        info = s2_tidx[nm]
+        raw = read_tensor_raw(f_s2, info)
+        out_f, in_f = int(info.dims_gguf[1]), int(info.dims_gguf[0])
+        w_q = dequantize_blocks_torch(raw, info.qtype_id, device=device, out_dtype=torch.bfloat16).reshape(out_f, in_f)
+        return info.qtype_id, raw, w_q
+
+    # Build initial hidden states X_bf16 & X_q on GPU (~7.4 GB total!)
+    print(f"[qep-ldlq] Initializing hidden states for {n_cal} train + {n_val} val seqs...", flush=True)
+    with torch.no_grad():
+        emb_bf = _load_bf16_mat("token_embd.weight")
+        X_bf = _rms_norm(F.embedding(tr_ids.to(device), emb_bf), None, rms_eps)
+        Xv_bf = _rms_norm(F.embedding(vl_ids.to(device), emb_bf), None, rms_eps)
+        del emb_bf
+        _, _, emb_s2 = _load_s2_mat("token_embd.weight")
+        X_q = _rms_norm(F.embedding(tr_ids.to(device), emb_s2), None, rms_eps)
+        Xv_q = _rms_norm(F.embedding(vl_ids.to(device), emb_s2), None, rms_eps)
+        del emb_s2
+        torch.cuda.empty_cache()
+
+    alpha_qep = float(args.alpha_qep)
+    bs_prop = 8
+    patched_tensors: Dict[str, np.ndarray] = {}
+    layer_stats: List[Dict[str, Any]] = []
+    n_ldlq_wins = 0
+    n_awq_wins = 0
+    n_total_mats = 0
+
+    @torch.no_grad()
+    def _val_mse_rel(W_q: torch.Tensor, Xv_in_q: torch.Tensor, W_bf: torch.Tensor, Xv_in_bf: torch.Tensor) -> float:
+        num = 0.0
+        den = 0.0
+        for s in range(0, n_val, 4):
+            yb = F.linear(Xv_in_bf[s : s + 4], W_bf)
+            yq = F.linear(Xv_in_q[s : s + 4], W_q.to(Xv_in_q.dtype))
+            num += float((yq - yb).float().square().sum().item())
+            den += float(yb.float().square().sum().item())
+        return num / max(den, 1e-12)
+
+    @torch.no_grad()
+    def _optimize_coupled_norm_group(
+        norm_name: str,
+        mat_names: List[str],
+        X_in_bf: torch.Tensor,
+        X_in_q: torch.Tensor,
+        Xv_in_bf: torch.Tensor,
+        Xv_in_q: torch.Tensor,
+        damp_frac: float = 0.01,
+    ) -> Tuple[torch.Tensor, Dict[str, Tuple[np.ndarray, torch.Tensor]], Dict[str, Any]]:
+        """Optimize FP32 RMSNorm + coupled matrices with QEP + AWQ Gauge (gamma in {0, 0.25}) + Block-LDLQ."""
+        nonlocal n_ldlq_wins, n_awq_wins, n_total_mats
+        norm_bf = _load_f32_vec(f_bf16, bf16_tidx, norm_name)
+        norm_cur = _load_f32_vec(f_s2, s2_tidx, norm_name)
+        d_in = norm_bf.shape[0]
+
+        # Accumulate exact H_q and C_cross after RMSNorm across all n_cal * T tokens!
+        H_q = torch.zeros((d_in, d_in), device=device, dtype=torch.float32)
+        C_cr = torch.zeros((d_in, d_in), device=device, dtype=torch.float32)
+        n_tok = n_cal * seq_len
+        for s in range(0, n_cal, bs_prop):
+            hb = _rms_norm(X_in_bf[s : s + bs_prop], norm_bf, rms_eps).reshape(-1, d_in)
+            hq = _rms_norm(X_in_q[s : s + bs_prop], norm_cur, rms_eps).reshape(-1, d_in)
+            H_q.addmm_(hq.float().T, hq.float())
+            C_cr.addmm_(hb.float().T, hq.float())
+        H_q.div_(float(n_tok))
+        C_cr.div_(float(n_tok))
+
+        # Validation post-norm inputs
+        hv_bf = _rms_norm(Xv_in_bf, norm_bf, rms_eps)
+        hv_q = _rms_norm(Xv_in_q, norm_cur, rms_eps)
+
+        W_bfs = {nm: _load_bf16_mat(nm) for nm in mat_names}
+        s2_data = {nm: _load_s2_mat(nm) for nm in mat_names}  # (qid, raw, W_s2)
+
+        # Compute QEP targets once (for gamma=0 space)
+        W_tgts = {}
+        for nm in mat_names:
+            W_tgts[nm], _ = compute_qep_target(W_bfs[nm], H_q, C_cr, alpha_qep=alpha_qep, damp_frac=damp_frac)
+
+        # Evaluate Stage2 baseline & gamma=0.0 LDLQ per matrix!
+        s2_errs = {nm: _val_mse_rel(s2_data[nm][2], hv_q, W_bfs[nm], hv_bf) for nm in mat_names}
+        g0_res: Dict[str, Tuple[np.ndarray, torch.Tensor, float]] = {}
+        for nm in mat_names:
+            qid = s2_data[nm][0]
+            if qid in SUPPORTED_LDLQ_QTYPES:
+                rb, wq = quantize_tensor_ldlq_ggml(W_tgts[nm], H_q, qid, damp_frac=damp_frac, use_block_order=True)
+                err = _val_mse_rel(wq, hv_q, W_bfs[nm], hv_bf)
+                g0_res[nm] = (rb, wq.to(torch.bfloat16), err)
+            else:
+                g0_res[nm] = (s2_data[nm][1], s2_data[nm][2], s2_errs[nm])
+
+        # Best un-gauged choice (per-matrix strict min of LDLQ vs Stage2!)
+        best_g0_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+        best_g0_sum = 0.0
+        for nm in mat_names:
+            if g0_res[nm][2] < s2_errs[nm]:
+                best_g0_mats[nm] = (g0_res[nm][0], g0_res[nm][1])
+                best_g0_sum += g0_res[nm][2]
+            else:
+                best_g0_mats[nm] = (s2_data[nm][1], s2_data[nm][2])
+                best_g0_sum += s2_errs[nm]
+
+        # Test AWQ Cauchy-Schwarz Gauge (gamma=0.25) on FP32 RMSNorm (ZERO error cost on norm!)
+        a_rms = H_q.diagonal().clamp_min(1e-8).sqrt()
+        # Joint weight column RMS weighted across matrices in the group (excluding Q8_0 K/V which are already lossless)
+        w_sq_acc = torch.zeros(d_in, device=device, dtype=torch.float32)
+        n_low = 0
+        for nm in mat_names:
+            if s2_data[nm][0] != TYPE_Q8_0:
+                w_sq_acc.add_(W_bfs[nm].float().square().mean(dim=0))
+                n_low += 1
+        use_awq = False
+        chosen_norm = norm_cur
+        chosen_mats = best_g0_mats
+        final_sum = best_g0_sum
+
+        if n_low > 0:
+            w_rms = (w_sq_acc / n_low).sqrt()
+            s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
+            H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
+            norm_awq = norm_cur / s_vec
+            hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
+
+            awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+            awq_sum = 0.0
+            for nm in mat_names:
+                qid = s2_data[nm][0]
+                if qid in SUPPORTED_LDLQ_QTYPES:
+                    W_sc = W_tgts[nm] * s_vec[None, :]
+                    rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
+                    err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
+                    awq_mats[nm] = (rb, wq.to(torch.bfloat16))
+                    awq_sum += err
+                else:
+                    # Un-supported format can't accept s_vec cleanly -> disqualify AWQ
+                    awq_sum = float("inf")
+                    break
+
+            if awq_sum < best_g0_sum * 0.995:
+                use_awq = True
+                chosen_norm = norm_awq
+                chosen_mats = awq_mats
+                final_sum = awq_sum
+                n_awq_wins += 1
+
+        # Record accepted patches!
+        if use_awq:
+            patched_tensors[norm_name] = chosen_norm.detach().cpu().numpy().astype(np.float32)
+            for nm in mat_names:
+                patched_tensors[nm] = chosen_mats[nm][0]
+                n_ldlq_wins += 1
+                n_total_mats += 1
+        else:
+            for nm in mat_names:
+                n_total_mats += 1
+                if g0_res[nm][2] < s2_errs[nm]:
+                    patched_tensors[nm] = g0_res[nm][0]
+                    n_ldlq_wins += 1
+
+        s2_sum = sum(s2_errs.values())
+        info_d = {
+            "s2_sum": round(s2_sum, 5),
+            "final_sum": round(final_sum, 5),
+            "cut_pct": round(100.0 * (s2_sum - final_sum) / max(s2_sum, 1e-12), 2),
+            "awq": use_awq,
+        }
+        del H_q, C_cr, W_bfs, W_tgts, s2_data, g0_res
+        return chosen_norm, chosen_mats, info_d
+
+    # Walk all 52 layers sequentially!
+    with torch.no_grad():
+        for il in range(n_layer):
+            tl = time.time()
+            p = f"blk.{il}"
+            is_swa = (il % 4 != 3)
+
+            # ---- Group A: attn_norm <-> {wq, wk, wv, wgate} ----
+            attn_names = [f"{p}.attn_q.weight", f"{p}.attn_k.weight", f"{p}.attn_v.weight", f"{p}.attn_gate.weight"]
+            attn_norm_q, attn_mats, info_a = _optimize_coupled_norm_group(
+                f"{p}.attn_norm.weight", attn_names, X_bf, X_q, Xv_bf, Xv_q, damp_frac=0.01
+            )
+
+            # ---- Group B: Propagate attention & optimize attn_output (wo, d_in=4096) ----
+            attn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_norm.weight")
+            q_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_q_norm.weight")
+            k_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_k_norm.weight")
+            post_attn_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_attention_norm.weight")
+
+            wq_bf, wk_bf, wv_bf, wg_bf = (_load_bf16_mat(nm) for nm in attn_names)
+            wq_q, wk_q, wv_q, wg_q = (attn_mats[nm][1] for nm in attn_names)
+
+            def _attn_pre_o(x_in: torch.Tensor, nrm: torch.Tensor, wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wg: torch.Tensor) -> torch.Tensor:
+                b_c, t_c, _ = x_in.shape
+                ai = _rms_norm(x_in, nrm, rms_eps)
+                q = _rms_norm(F.linear(ai, wq).view(b_c, t_c, n_head, head_dim), q_norm, rms_eps).transpose(1, 2)
+                k = _rms_norm(F.linear(ai, wk).view(b_c, t_c, n_head_kv, head_dim), k_norm, rms_eps).transpose(1, 2)
+                v = F.linear(ai, wv).view(b_c, t_c, n_head_kv, head_dim).transpose(1, 2)
+                if is_swa:
+                    q = _apply_rope_norm(q, cos_rope, sin_rope)
+                    k = _apply_rope_norm(k, cos_rope, sin_rope)
+                ao = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=kq_scale, enable_gqa=True)
+                ao = ao.transpose(1, 2).contiguous().view(b_c, t_c, n_head * head_dim)
+                gate = torch.sigmoid(F.linear(ai, wg).float()).to(ao.dtype)
+                return ao * gate
+
+            d_o = n_head * head_dim
+            H_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
+            C_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
+            for s in range(0, n_cal, bs_prop):
+                ob = _attn_pre_o(X_bf[s : s + bs_prop], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf).reshape(-1, d_o)
+                oq = _attn_pre_o(X_q[s : s + bs_prop], attn_norm_q, wq_q, wk_q, wv_q, wg_q).reshape(-1, d_o)
+                H_o.addmm_(oq.float().T, oq.float())
+                C_o.addmm_(ob.float().T, oq.float())
+            H_o.div_(float(n_cal * seq_len))
+            C_o.div_(float(n_cal * seq_len))
+
+            ov_bf = torch.cat([_attn_pre_o(Xv_bf[s : s + 4], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf) for s in range(0, n_val, 4)], dim=0)
+            ov_q = torch.cat([_attn_pre_o(Xv_q[s : s + 4], attn_norm_q, wq_q, wk_q, wv_q, wg_q) for s in range(0, n_val, 4)], dim=0)
+
+            wo_nm = f"{p}.attn_output.weight"
+            wo_bf = _load_bf16_mat(wo_nm)
+            wo_qid, wo_s2_raw, wo_s2 = _load_s2_mat(wo_nm)
+            wo_s2_err = _val_mse_rel(wo_s2, ov_q, wo_bf, ov_bf)
+            wo_tgt, _ = compute_qep_target(wo_bf, H_o, C_o, alpha_qep=alpha_qep, damp_frac=0.01)
+            wo_rb, wo_ldlq = quantize_tensor_ldlq_ggml(wo_tgt, H_o, wo_qid, damp_frac=0.01, use_block_order=True)
+            wo_err = _val_mse_rel(wo_ldlq, ov_q, wo_bf, ov_bf)
+            n_total_mats += 1
+            if wo_err < wo_s2_err:
+                patched_tensors[wo_nm] = wo_rb
+                wo_win = wo_ldlq.to(torch.bfloat16)
+                n_ldlq_wins += 1
+            else:
+                wo_win = wo_s2
+                wo_err = wo_s2_err
+
+            # Update residual stream X_bf, X_q after attention!
+            for s in range(0, n_cal, bs_prop):
+                ob = _attn_pre_o(X_bf[s : s + bs_prop], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
+                oq = _attn_pre_o(X_q[s : s + bs_prop], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
+                X_bf[s : s + bs_prop].add_(_rms_norm(F.linear(ob, wo_bf), post_attn_norm, post_norm_eps))
+                X_q[s : s + bs_prop].add_(_rms_norm(F.linear(oq, wo_win), post_attn_norm, post_norm_eps))
+            Xv_bf.add_(_rms_norm(F.linear(ov_bf, wo_bf), post_attn_norm, post_norm_eps))
+            Xv_q.add_(_rms_norm(F.linear(ov_q, wo_win), post_attn_norm, post_norm_eps))
+            del H_o, C_o, ov_bf, ov_q, wq_bf, wk_bf, wv_bf, wg_bf, wq_q, wk_q, wv_q, wg_q, wo_bf, wo_s2, wo_ldlq, wo_win, attn_mats
+
+            # ---- Group C: ffn_norm <-> {ffn_gate, ffn_up} ----
+            ffn_in_names = [f"{p}.ffn_gate.weight", f"{p}.ffn_up.weight"]
+            ffn_norm_q, ffn_mats, info_c = _optimize_coupled_norm_group(
+                f"{p}.ffn_norm.weight", ffn_in_names, X_bf, X_q, Xv_bf, Xv_q, damp_frac=0.01
+            )
+
+            # ---- Group D: ffn_up (row-scale) <-> ffn_down (d_in=19968) ----
+            ffn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.ffn_norm.weight")
+            post_ffn_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_ffw_norm.weight")
+            fg_bf = _load_bf16_mat(ffn_in_names[0])
+            fu_bf = _load_bf16_mat(ffn_in_names[1])
+            fg_q = ffn_mats[ffn_in_names[0]][1]
+            fu_raw_win, fu_q = ffn_mats[ffn_in_names[1]]
+            fu_qid = s2_tidx[ffn_in_names[1]].qtype_id
+
+            fd_nm = f"{p}.ffn_down.weight"
+            fd_bf = _load_bf16_mat(fd_nm)
+            fd_qid, _, fd_s2 = _load_s2_mat(fd_nm)
+            d_ff = fd_bf.shape[1]
+
+            H_d = torch.zeros((d_ff, d_ff), device=device, dtype=torch.float32)
+            C_d = torch.zeros((d_ff, d_ff), device=device, dtype=torch.float32)
+            for s in range(0, n_cal, bs_prop):
+                hb_in = _rms_norm(X_bf[s : s + bs_prop], ffn_norm_bf, rms_eps)
+                hq_in = _rms_norm(X_q[s : s + bs_prop], ffn_norm_q, rms_eps)
+                mid_b = (F.silu(F.linear(hb_in, fg_bf)) * F.linear(hb_in, fu_bf)).reshape(-1, d_ff)
+                mid_q = (F.silu(F.linear(hq_in, fg_q)) * F.linear(hq_in, fu_q)).reshape(-1, d_ff)
+                H_d.addmm_(mid_q.float().T, mid_q.float())
+                C_d.addmm_(mid_b.float().T, mid_q.float())
+            H_d.div_(float(n_cal * seq_len))
+            C_d.div_(float(n_cal * seq_len))
+
+            mv_bf = torch.cat([
+                F.silu(F.linear(_rms_norm(Xv_bf[s : s + 4], ffn_norm_bf, rms_eps), fg_bf))
+                * F.linear(_rms_norm(Xv_bf[s : s + 4], ffn_norm_bf, rms_eps), fu_bf)
+                for s in range(0, n_val, 4)
+            ], dim=0)
+            mv_q = torch.cat([
+                F.silu(F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fg_q))
+                * F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fu_q)
+                for s in range(0, n_val, 4)
+            ], dim=0)
+
+            fd_s2_err = _val_mse_rel(fd_s2, mv_q, fd_bf, mv_bf)
+            fd_tgt, eff_ad = compute_qep_target(fd_bf, H_d, C_d, alpha_qep=alpha_qep, damp_frac=0.02)
+            fd_rb, fd_ldlq = quantize_tensor_ldlq_ggml(fd_tgt, H_d, fd_qid, damp_frac=0.02, use_block_order=True)
+            fd_err = _val_mse_rel(fd_ldlq, mv_q, fd_bf, mv_bf)
+
+            fd_best_rb = fd_rb if fd_err < fd_s2_err else None
+            fd_best_w = fd_ldlq.to(torch.bfloat16) if fd_err < fd_s2_err else fd_s2
+            fd_best_err = min(fd_err, fd_s2_err)
+            fd_awq_used = False
+
+            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) with EXACT FP16 row-scaling check!
+            a_rms_d = H_d.diagonal().clamp_min(1e-8).sqrt()
+            w_rms_d = fd_bf.float().square().mean(dim=0).sqrt()
+            s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
+            H_d_awq = H_d / (s_d[:, None] * s_d[None, :])
+            fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d_awq, fd_qid, damp_frac=0.02, use_block_order=True)
+            # Apply EXACT FP16 row-scale 1/s_d to fu_raw_win and re-dequantize to measure ZERO-approximation val error!
+            fu_scaled_raw = _scale_ggml_row_scales_inplace(fu_raw_win, fu_qid, fu_bf.shape[0], fu_bf.shape[1], (1.0 / s_d).cpu().numpy())
+            fu_scaled_q = dequantize_blocks_torch(fu_scaled_raw, fu_qid, device=device, out_dtype=torch.bfloat16).reshape(fu_bf.shape)
+            mv_q_awq = torch.cat([
+                F.silu(F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fg_q))
+                * F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fu_scaled_q)
+                for s in range(0, n_val, 4)
+            ], dim=0)
+            fd_err_awq = _val_mse_rel(fd_ldlq_awq, mv_q_awq, fd_bf, mv_bf)
+
+            n_total_mats += 1
+            if fd_err_awq < fd_best_err * 0.995:
+                fd_awq_used = True
+                fd_best_rb = fd_rb_awq
+                fd_best_w = fd_ldlq_awq.to(torch.bfloat16)
+                fd_best_err = fd_err_awq
+                fu_q = fu_scaled_q
+                patched_tensors[ffn_in_names[1]] = fu_scaled_raw
+                patched_tensors[fd_nm] = fd_rb_awq
+                mv_q_final = mv_q_awq
+                n_ldlq_wins += 1
+                n_awq_wins += 1
+            else:
+                mv_q_final = mv_q
+                if fd_best_rb is not None:
+                    patched_tensors[fd_nm] = fd_best_rb
+                    n_ldlq_wins += 1
+
+            # Update residual stream X_bf, X_q after FFN!
+            for s in range(0, n_cal, bs_prop):
+                hb_in = _rms_norm(X_bf[s : s + bs_prop], ffn_norm_bf, rms_eps)
+                hq_in = _rms_norm(X_q[s : s + bs_prop], ffn_norm_q, rms_eps)
+                mid_b = F.silu(F.linear(hb_in, fg_bf)) * F.linear(hb_in, fu_bf)
+                mid_q = F.silu(F.linear(hq_in, fg_q)) * F.linear(hq_in, fu_q)
+                X_bf[s : s + bs_prop].add_(_rms_norm(F.linear(mid_b, fd_bf), post_ffn_norm, post_norm_eps))
+                X_q[s : s + bs_prop].add_(_rms_norm(F.linear(mid_q, fd_best_w), post_ffn_norm, post_norm_eps))
+            Xv_bf.add_(_rms_norm(F.linear(mv_bf, fd_bf), post_ffn_norm, post_norm_eps))
+            Xv_q.add_(_rms_norm(F.linear(mv_q_final, fd_best_w), post_ffn_norm, post_norm_eps))
+
+            row_stat = {
+                "il": il,
+                "attn": info_a,
+                "wo_cut_pct": round(100.0 * (wo_s2_err - wo_err) / max(wo_s2_err, 1e-12), 2),
+                "ffn_in": info_c,
+                "fd_s2": round(fd_s2_err, 5),
+                "fd_best": round(fd_best_err, 5),
+                "fd_cut_pct": round(100.0 * (fd_s2_err - fd_best_err) / max(fd_s2_err, 1e-12), 2),
+                "fd_awq": fd_awq_used,
+                "s": round(time.time() - tl, 1),
+            }
+            layer_stats.append(row_stat)
+            if il % 4 == 0 or il == n_layer - 1:
+                print(
+                    f"[qep-ldlq] L{il:02d} ({row_stat['s']}s): attn={info_a['cut_pct']:+.1f}%(awq={info_a['awq']}) "
+                    f"wo={row_stat['wo_cut_pct']:+.1f}% ffn_in={info_c['cut_pct']:+.1f}%(awq={info_c['awq']}) "
+                    f"fd={row_stat['fd_cut_pct']:+.1f}%(awq={fd_awq_used})",
+                    flush=True,
+                )
+            del H_d, C_d, H_d_awq, fd_bf, fd_s2, fd_tgt, fd_ldlq, fd_ldlq_awq, fd_best_w, fg_bf, fu_bf, fg_q, fu_q, fu_scaled_q, mv_bf, mv_q, mv_q_awq, ffn_mats
+            torch.cuda.empty_cache()
+
+        # ---- Group E: Final output_norm (FP32) <-> output.weight (202,048 x 6,656) ----
+        print("[qep-ldlq] Optimizing final output_norm <-> output.weight (202,048 rows, chunked)...", flush=True)
+        _, _, info_lm = _optimize_coupled_norm_group(
+            "output_norm.weight", ["output.weight"], X_bf, X_q, Xv_bf, Xv_q, damp_frac=0.01
+        )
+        print(f"[qep-ldlq] LM-Head result: {info_lm}", flush=True)
+
+    f_bf16.close()
+    f_s2.close()
+    del X_bf, X_q, Xv_bf, Xv_q
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Patch all winning tensors in-place onto Stage2.gguf -> Stage3.gguf (0-byte size diff!)
+    stage3_gguf = out_dir / "Muse-Glimmer-1.5-30B-Nagi-Apex-Stage3.gguf"
+    p_stats = patch_gguf_inplace(stage2_gguf, stage3_gguf, patched_tensors)
+    print(f"[qep-ldlq] Patched Stage3 GGUF: {p_stats} (wins={n_ldlq_wins}/{n_total_mats}, awq_wins={n_awq_wins})", flush=True)
+
+    # Evaluate Stage3 on full 64-seq held-out val!
+    s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
+    s3_val = _eval_model_on_targets(s3_model, val_t, val_slices, device=device, bs=4)
+    del s3_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    smoke = _smoke_test_llama_server(stage3_gguf, port=18923)
+    u_val64 = prep_meta["unsloth_val_64"]
+    kl_vs_u = round(100.0 * (u_val64["kl"]["overall"] - s3_val["kl"]["overall"]) / max(1e-9, u_val64["kl"]["overall"]), 2)
+    flip_vs_u = round(s3_val["flip_pct"]["overall"] - u_val64["flip_pct"]["overall"], 3)
+
+    summary = {
+        "stage": "apex_qep_ldlq",
+        "stage2_gguf": str(stage2_gguf),
+        "stage3_gguf": str(stage3_gguf),
+        "n_cal": n_cal,
+        "alpha_qep": alpha_qep,
+        "ldlq_wins": n_ldlq_wins,
+        "total_mats": n_total_mats,
+        "awq_wins": n_awq_wins,
+        "lm_head_info": info_lm,
+        "patch_stats": p_stats,
+        "stage3_val64": s3_val,
+        "unsloth_val64": u_val64,
+        "kl_drop_vs_unsloth_pct": kl_vs_u,
+        "flip_delta_vs_unsloth_pp": flip_vs_u,
+        "smoke": smoke,
+        "layer_stats": layer_stats,
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "qep_ldlq_summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"[qep-ldlq] DONE in {summary['wall_s']}s | Stage3 val64={s3_val} | "
+        f"KL vs Unsloth: {kl_vs_u:+.2f}% | Flip vs Unsloth: {flip_vs_u:+.3f}pp",
+        flush=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# STAGE 4: HIGH-SNR POST-RCO M-OPKL (1.05M tok, <1 epoch + Polyak Sub-Scale Sweeps)
+# ---------------------------------------------------------------------------
+
+def cmd_post_rco(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    out_dir = Path(args.out)
+    prep_dir = Path(args.prep_dir)
+    src_gguf = Path(args.src_gguf)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    prep_meta = json.loads((prep_dir / "prep_summary.json").read_text())
+    train_t = torch.load(prep_dir / "teacher_train_1024.pt", map_location="cpu", weights_only=True)
+    val_bundle = torch.load(prep_dir / "teacher_val_64.pt", map_location="cpu", weights_only=True)
+    val_t = val_bundle["val"]
+    val_slices = val_bundle["slices"]
+
+    lambda_margin = float(args.lambda_margin)
+    margin_cap = float(args.margin_cap)
+
+    model = MuseGlimmerGGUFModel(
+        src_gguf,
+        device=device,
+        trainable=True,
+        train_lmhead_subscales=True,
+        bottleneck_mode=True,
+        train_lattice_codes=False,
+    )
+    model.gradient_checkpointing = True
+
+    init_val = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)
+    print(f"[apex-postrco] INIT ({src_gguf.name}) val64={init_val}", flush=True)
+
+    scale_params: List[nn.Parameter] = []
+    norm_params: List[nn.Parameter] = list(model.gguf_norm_map.values())
+    iq_sub_mods: List[Tuple[str, nn.Module]] = []
+    for nm, mod in model.gguf_linear_map.items():
+        scale_params.append(mod.d_mult)
+        if hasattr(mod, "dmin_mult"):
+            scale_params.append(mod.dmin_mult)
+        if hasattr(mod, "ls"):
+            mod.ls.requires_grad_(False)
+            iq_sub_mods.append((nm, mod))
+
+    opt = torch.optim.AdamW(
+        [
+            {"params": scale_params, "lr": args.lr_scale, "weight_decay": 0.0},
+            {"params": norm_params, "lr": args.lr_norm, "weight_decay": 0.0},
+        ],
+        betas=(0.9, 0.98),
+        eps=1e-6,
+    )
+
+    total_steps = int(args.steps)
+    polish_steps = int(args.polish_steps)
+    grad_accum = int(args.grad_accum)
+    n_train = train_t["input_ids"].shape[0]
+    rng = np.random.default_rng(2026)
+    # Permute 1,024 train sequences so we visit DISTINCT sequences with ZERO repeats (<1 epoch!)
+    perm = rng.permutation(n_train)
+    cursor = 0
+
+    def _next_batch(k: int) -> List[int]:
+        nonlocal cursor, perm
+        out_i = []
+        for _ in range(k):
+            if cursor >= n_train:
+                perm = rng.permutation(n_train)
+                cursor = 0
+            out_i.append(int(perm[cursor]))
+            cursor += 1
+        return out_i
+
+    def _snap() -> Dict[str, torch.Tensor]:
+        return {k: p.detach().cpu().clone() for k, p in model.named_parameters()}
+
+    def _restore(sn: Dict[str, torch.Tensor]) -> None:
+        with torch.no_grad():
+            for k, p in model.named_parameters():
+                if k in sn:
+                    p.copy_(sn[k].to(device))
+
+    fast_val_idxs = []
+    for a, b in val_slices.values():
+        fast_val_idxs.extend(list(range(a, min(b, a + 4))))
+
+    def _polyak_sub_sweep(cur_step: int) -> int:
+        if not iq_sub_mods:
+            return 0
+        t_sw = time.time()
+        opt.zero_grad(set_to_none=True)
+        g_acc: Dict[str, torch.Tensor] = {}
+        handles = []
+        for nm, mod in iq_sub_mods:
+            mod.ls.requires_grad_(True)
+            buf = torch.zeros_like(mod.ls, dtype=torch.bfloat16)
+            g_acc[nm] = buf
+
+            def _mk(b_t: torch.Tensor):
+                def _hk(param: torch.Tensor) -> None:
+                    if param.grad is not None:
+                        b_t.add_(param.grad.to(torch.bfloat16))
+                        param.grad = None
+                return _hk
+
+            handles.append(mod.ls.register_post_accumulate_grad_hook(_mk(buf)))
+
+        sw_seqs = int(args.sweep_seqs)
+        loss_sw = 0.0
+        for idx in _next_batch(sw_seqs):
+            x = train_t["input_ids"][idx : idx + 1].to(device)
+            logits = model(x)[:, :-1, :]
+            tot, _, _, _ = _mopkl_loss_and_metrics(
+                logits,
+                train_t["top_idx"][idx : idx + 1].to(device, dtype=torch.long),
+                train_t["top_prob"][idx : idx + 1].to(device),
+                train_t["tail_prob"][idx : idx + 1].to(device),
+                lambda_margin=lambda_margin,
+                margin_cap=margin_cap,
+            )
+            (tot / sw_seqs).backward()
+            loss_sw += float(tot.item()) / sw_seqs
+
+        for h in handles:
+            h.remove()
+        opt.zero_grad(set_to_none=True)
+        for _, mod in iq_sub_mods:
+            mod.ls.grad = None
+            mod.ls.requires_grad_(False)
+
+        cands: Dict[str, Dict[str, torch.Tensor]] = {}
+        for nm, mod in iq_sub_mods:
+            c = collect_subscale_polyak_candidates(mod, g_acc.pop(nm), max_frac=0.015)
+            if c is not None:
+                cands[nm] = c
+        torch.cuda.empty_cache()
+
+        vb = _eval_model_on_targets(model, val_t, val_slices, device=device, indices=fast_val_idxs, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)["composite"]
+        model.train()
+        for mult in (1.0, 0.33, 0.10):
+            alpha_try = 0.25 * mult
+            thr, _, _ = global_polyak_threshold(cands, loss_budget=alpha_try * loss_sw)
+            if thr is None:
+                continue
+            rbs = []
+            fl_try = 0
+            for nm, c in cands.items():
+                mod = model.gguf_linear_map[nm]
+                nf, rb = apply_subscale_polyak_candidates(mod, c, thr)
+                fl_try += nf
+                if rb is not None:
+                    rbs.append((mod, rb))
+            if fl_try == 0:
+                continue
+            va = _eval_model_on_targets(model, val_t, val_slices, device=device, indices=fast_val_idxs, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)["composite"]
+            model.train()
+            if va < vb:
+                print(f"[polyak-sub] step={cur_step} ACCEPTED flips={fl_try} alpha={alpha_try:.3f} fast_comp {vb:.6f}->{va:.6f} ({time.time()-t_sw:.1f}s)", flush=True)
+                return fl_try
+            for mod, rb in rbs:
+                rollback_subscale_flips(mod, rb)
+            print(f"[polyak-sub] step={cur_step} backtrack alpha={alpha_try:.3f} flips={fl_try} ({vb:.6f}->{va:.6f})", flush=True)
+        return 0
+
+    best_score = init_val["composite"]
+    best_step = 0
+    best_snap = _snap()
+    history = [{"step": 0, "val64": init_val}]
+    total_sub_flips = 0
+    sweep_steps = {40, 80} if total_steps >= 80 else set()
+
+    model.train()
+    for step in range(1, total_steps + polish_steps + 1):
+        in_polish = step > total_steps
+        if not in_polish:
+            lr_mult = step / 10.0 if step <= 10 else 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * (step - 10) / max(1, total_steps - 10)))
+        else:
+            lr_mult = 0.15 * 0.5 * (1.0 + math.cos(math.pi * (step - total_steps) / max(1, polish_steps)))
+
+        opt.param_groups[0]["lr"] = args.lr_scale * lr_mult
+        opt.param_groups[1]["lr"] = args.lr_norm * lr_mult
+        opt.zero_grad(set_to_none=True)
+
+        loss_acc, kl_acc, m_acc = 0.0, 0.0, 0.0
+        for idx in _next_batch(grad_accum):
+            x = train_t["input_ids"][idx : idx + 1].to(device)
+            logits = model(x)[:, :-1, :]
+            tot, kl_v, m_v, _ = _mopkl_loss_and_metrics(
+                logits,
+                train_t["top_idx"][idx : idx + 1].to(device, dtype=torch.long),
+                train_t["top_prob"][idx : idx + 1].to(device),
+                train_t["tail_prob"][idx : idx + 1].to(device),
+                lambda_margin=lambda_margin,
+                margin_cap=margin_cap,
+            )
+            (tot / grad_accum).backward()
+            loss_acc += float(tot.item()) / grad_accum
+            kl_acc += float(kl_v.item()) / grad_accum
+            m_acc += float(m_v.item()) / grad_accum
+
+        torch.nn.utils.clip_grad_norm_(scale_params + norm_params, max_norm=1.0)
+        opt.step()
+        with torch.no_grad():
+            for mod in model.gguf_linear_map.values():
+                mod.d_mult.clamp_(0.5, 2.0)
+                if hasattr(mod, "dmin_mult"):
+                    mod.dmin_mult.clamp_(0.5, 2.0)
+
+        if step in sweep_steps:
+            total_sub_flips += _polyak_sub_sweep(step)
+
+        if step % 20 == 0 or step == total_steps + polish_steps:
+            vm = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)
+            model.train()
+            history.append({"step": step, "train_kl": round(kl_acc, 6), "val64": vm, "cum_sub_flips": total_sub_flips})
+            print(f"[apex-postrco] step={step}/{total_steps+polish_steps} train_kl={kl_acc:.5f} val64={vm}", flush=True)
+            if vm["composite"] < best_score:
+                best_score = vm["composite"]
+                best_step = step
+                best_snap = _snap()
+            if vm["kl"]["overall"] > max(1.5 * init_val["kl"]["overall"], init_val["kl"]["overall"] + 0.03):
+                raise RuntimeError(f"Fail-fast divergence at step {step}: {vm}")
+
+    _restore(best_snap)
+    final_val = _eval_model_on_targets(model, val_t, val_slices, device=device, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)
+    dst_gguf = out_dir / (args.dst_name or "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf")
+    patched = model.export_patched_tensors()
+    p_stats = patch_gguf_inplace(src_gguf, dst_gguf, patched)
+    print(f"[apex-postrco] BEST RESTORED (step={best_step}): val64={final_val} patched={p_stats}", flush=True)
+
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    verify_res = _verify_pytorch_vs_llamacpp(dst_gguf, device=device, port=18924)
+    smoke = _smoke_test_llama_server(dst_gguf, port=18925)
+    u_val64 = prep_meta["unsloth_val_64"]
+    kl_vs_u = round(100.0 * (u_val64["kl"]["overall"] - final_val["kl"]["overall"]) / max(1e-9, u_val64["kl"]["overall"]), 2)
+    flip_vs_u = round(final_val["flip_pct"]["overall"] - u_val64["flip_pct"]["overall"], 3)
+
+    summary = {
+        "stage": "apex_post_rco",
+        "src_gguf": str(src_gguf),
+        "dst_gguf": str(dst_gguf),
+        "best_step": best_step,
+        "total_sub_flips": total_sub_flips,
+        "init_val64": init_val,
+        "final_val64": final_val,
+        "unsloth_val64": u_val64,
+        "kl_drop_vs_unsloth_pct": kl_vs_u,
+        "flip_delta_vs_unsloth_pp": flip_vs_u,
+        "patch_stats": p_stats,
+        "verify_logits": verify_res,
+        "smoke": smoke,
+        "history": history,
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "post_rco_summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"[apex-postrco] DONE in {summary['wall_s']}s | KL vs Unsloth: {kl_vs_u:+.2f}% | Flip vs Unsloth: {flip_vs_u:+.3f}pp",
+        flush=True,
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Nagi-Apex v1 SOTA Compiler for Muse-Glimmer-1.5-30B")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p1 = sub.add_parser("prep")
+    p1.add_argument("--out", required=True)
+    p1.add_argument("--cache", default="/results/cache")
+    p1.add_argument("--cal-seqs", type=int, default=1024)
+    p1.add_argument("--seq-len", type=int, default=1024)
+    p1.add_argument("--im-chunks", type=int, default=192)
+    p1.set_defaults(func=cmd_prep)
+
+    p2a = sub.add_parser("cand-bank")
+    p2a.add_argument("--out", required=True)
+    p2a.add_argument("--prep-dir", required=True)
+    p2a.add_argument("--threads", type=int, default=16)
+    p2a.set_defaults(func=cmd_cand_bank)
+
+    p2b = sub.add_parser("evopress")
+    p2b.add_argument("--out", required=True)
+    p2b.add_argument("--prep-dir", required=True)
+    p2b.add_argument("--bank-dir", required=True)
+    p2b.add_argument("--target-gib", type=float, default=10.65)
+    p2b.add_argument("--evo-seconds", type=float, default=660.0)
+    p2b.add_argument("--max-gens", type=int, default=180)
+    p2b.add_argument("--lam", type=int, default=6)
+    p2b.set_defaults(func=cmd_evopress)
+
+    p3 = sub.add_parser("qep-ldlq")
+    p3.add_argument("--out", required=True)
+    p3.add_argument("--prep-dir", required=True)
+    p3.add_argument("--stage2-gguf", required=True)
+    p3.add_argument("--n-cal", type=int, default=256)
+    p3.add_argument("--alpha-qep", type=float, default=0.50)
+    p3.set_defaults(func=cmd_qep_ldlq)
+
+    p4 = sub.add_parser("post-rco")
+    p4.add_argument("--out", required=True)
+    p4.add_argument("--prep-dir", required=True)
+    p4.add_argument("--src-gguf", required=True)
+    p4.add_argument("--dst-name", default="Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf")
+    p4.add_argument("--steps", type=int, default=120)
+    p4.add_argument("--polish-steps", type=int, default=20)
+    p4.add_argument("--grad-accum", type=int, default=4)
+    p4.add_argument("--lr-scale", type=float, default=3e-4)
+    p4.add_argument("--lr-norm", type=float, default=1e-4)
+    p4.add_argument("--lambda-margin", type=float, default=0.20)
+    p4.add_argument("--margin-cap", type=float, default=2.0)
+    p4.add_argument("--sweep-seqs", type=int, default=16)
+    p4.set_defaults(func=cmd_post_rco)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

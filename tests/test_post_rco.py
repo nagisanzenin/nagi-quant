@@ -55,9 +55,9 @@ def _make_valid_random_blocks(qtype_id: int, n_blocks: int, seed: int = 42) -> n
     return raw
 
 
-def test_all_13_formats_zero_diff_init_and_bit_exact_scale_patch() -> None:
+def test_all_15_formats_zero_diff_init_and_bit_exact_scale_patch() -> None:
     all_qtypes = list(HOMOGENEOUS_SPECS.keys()) + list(BIHOMOGENEOUS_SPECS.keys())
-    assert len(all_qtypes) == 13
+    assert len(all_qtypes) == 15
     assert TYPE_Q2_0 in all_qtypes and TYPE_Q4_K in all_qtypes and TYPE_Q5_K in all_qtypes
     assert HOMOGENEOUS_SPECS[TYPE_Q2_0] == (64, 18, 0)
     device = torch.device("cpu")

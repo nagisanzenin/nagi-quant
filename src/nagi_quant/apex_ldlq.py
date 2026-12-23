@@ -245,10 +245,9 @@ def _proj_iq2_parity_h(
     scores = db_abs.square()[:, None] * h_gn2[None, :] - 2.0 * db_abs[:, None] * dot
     cand_g_even = scores.argmin(dim=-1)
 
-    # Branchless odd-parity minimum-penalty flip (zero GPU-CPU sync!)
-    pen = 4.0 * db_abs[:, None, None] * abs_h[:, None, :] * grid[None, :, :]  # (M, K, 8)
-    min_pen, min_j = pen.min(dim=-1)
-    best_g_odd = (scores + min_pen).argmin(dim=-1)
+    # Branchless odd-parity minimum-penalty flip (zero GPU-CPU sync, factor out positive 4*db_abs!)
+    min_raw, min_j = (abs_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+    best_g_odd = (scores + (4.0 * db_abs)[:, None] * min_raw).argmin(dim=-1)
     flip_j = min_j.gather(1, best_g_odd[:, None]).squeeze(1)
 
     cand_g = torch.where(odd, best_g_odd, cand_g_even)
@@ -300,9 +299,8 @@ def _proj_iq3_xxs_h(
         ec, eg = sc_e.min(dim=-1)
         even_g.append(eg)
         even_cost.append(ec)
-        pen = 4.0 * db_abs[:, None, None] * ya_h[:, None, :] * grid[None, :, :]
-        mp, mj = pen.min(dim=-1)
-        oc, og = (sc_e + mp).min(dim=-1)
+        min_raw, mj = (ya_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+        oc, og = (sc_e + (4.0 * db_abs)[:, None] * min_raw).min(dim=-1)
         oj = mj.gather(1, og[:, None]).squeeze(1)
         odd_cost.append(oc)
         odd_g.append(og)
@@ -382,9 +380,8 @@ def _proj_iq2_parity_batched_init(
         hg2 = h_gn2[t0:t1, :].unsqueeze(0).expand(M, -1, -1).reshape(M * nt, -1)
         scores = db_abs.square()[:, None] * hg2 - 2.0 * db_abs[:, None] * dot
         cand_g_even = scores.argmin(dim=-1)
-        pen = 4.0 * db_abs[:, None, None] * abs_h[:, None, :] * grid[None, :, :]
-        min_pen, min_j = pen.min(dim=-1)
-        best_g_odd = (scores + min_pen).argmin(dim=-1)
+        min_raw, min_j = (abs_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+        best_g_odd = (scores + (4.0 * db_abs)[:, None] * min_raw).argmin(dim=-1)
         flip_j = min_j.gather(1, best_g_odd[:, None]).squeeze(1)
         cand_g = torch.where(odd, best_g_odd, cand_g_even)
         flip_mask = torch.zeros_like(neg)
@@ -435,9 +432,8 @@ def _proj_iq3_xxs_batched_init(
             ec, eg = sc_e.min(dim=-1)
             even_g.append(eg)
             even_cost.append(ec)
-            pen = 4.0 * db_abs[:, None, None] * ya_h[:, None, :] * grid[None, :, :]
-            mp, mj = pen.min(dim=-1)
-            oc, og = (sc_e + mp).min(dim=-1)
+            min_raw, mj = (ya_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+            oc, og = (sc_e + (4.0 * db_abs)[:, None] * min_raw).min(dim=-1)
             oj = mj.gather(1, og[:, None]).squeeze(1)
             odd_cost.append(oc)
             odd_g.append(og)
@@ -482,9 +478,8 @@ def _proj_iq2_parity_chunk(
     hg2 = h_gn2.unsqueeze(0).expand(M, -1, -1).reshape(M * nt, -1)
     scores = db_abs.square()[:, None] * hg2 - 2.0 * db_abs[:, None] * dot
     cand_g_even = scores.argmin(dim=-1)
-    pen = 4.0 * db_abs[:, None, None] * abs_h[:, None, :] * grid[None, :, :]
-    min_pen, min_j = pen.min(dim=-1)
-    best_g_odd = (scores + min_pen).argmin(dim=-1)
+    min_raw, min_j = (abs_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+    best_g_odd = (scores + (4.0 * db_abs)[:, None] * min_raw).argmin(dim=-1)
     flip_j = min_j.gather(1, best_g_odd[:, None]).squeeze(1)
     cand_g = torch.where(odd, best_g_odd, cand_g_even)
     flip_mask = torch.zeros_like(neg)
@@ -527,9 +522,8 @@ def _proj_iq3_xxs_chunk(
         ec, eg = sc_e.min(dim=-1)
         even_g.append(eg)
         even_cost.append(ec)
-        pen = 4.0 * db_abs[:, None, None] * ya_h[:, None, :] * grid[None, :, :]
-        mp, mj = pen.min(dim=-1)
-        oc, og = (sc_e + mp).min(dim=-1)
+        min_raw, mj = (ya_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+        oc, og = (sc_e + (4.0 * db_abs)[:, None] * min_raw).min(dim=-1)
         oj = mj.gather(1, og[:, None]).squeeze(1)
         odd_cost.append(oc)
         odd_g.append(og)
@@ -694,29 +688,41 @@ def quantize_tensor_ldlq_ggml(
     eye_t_batch = torch.eye(t_w_pre, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_tup_pre, -1, -1) if (is_iq_lattice and not use_sb32) else None
     eye_32_batch = torch.eye(32, device=dev, dtype=torch.float32).unsqueeze(0).expand(8, -1, -1) if use_sb32 else None
 
-    M_bb_list: List[torch.Tensor] = []
-    h_s_list: List[torch.Tensor] = []
-    U_outer_list: List[Optional[torch.Tensor]] = []
+    # Batched diagonal block inversion (1 cuSOLVER launch instead of n_blk!) + TF32 GEMM for U_outer!
+    U_bb_all = torch.stack([U[b * bsz : (b + 1) * bsz, b * bsz : (b + 1) * bsz] for b in range(n_blk)], dim=0)
+    M_bb_all = torch.linalg.solve_triangular(U_bb_all, eye_b.unsqueeze(0).expand(n_blk, -1, -1), upper=True)
+    h_s_all = (M_bb_all * M_bb_all).sum(dim=-1).clamp_min(1e-12)  # (n_blk, bsz)
+
+    M_bb_list: List[torch.Tensor] = [M_bb_all[b] for b in range(n_blk)]
+    h_s_list: List[torch.Tensor] = [h_s_all[b] for b in range(n_blk)]
+    U_outer_list: List[Optional[torch.Tensor]] = [
+        (M_bb_all[b] @ U[b * bsz : (b + 1) * bsz, (b + 1) * bsz :]) if (b + 1) * bsz < K else None
+        for b in range(n_blk)
+    ]
     tup_ht_list: List[torch.Tensor] = []
     tup_uinv_list: List[List[Optional[torch.Tensor]]] = []
     sb32_ht_list: List[torch.Tensor] = []
     sb32_uinv_list: List[List[Optional[torch.Tensor]]] = []
-    for b in range(n_blk):
-        c0, c1 = b * bsz, (b + 1) * bsz
-        U_bb = U[c0:c1, c0:c1]
-        M_bb = torch.linalg.solve_triangular(U_bb, eye_b, upper=True)
-        M_bb_list.append(M_bb)
-        h_s_list.append((M_bb @ M_bb.T).diagonal().clamp_min(1e-12))
-        U_outer_list.append(torch.linalg.solve_triangular(U_bb, U[c0:c1, c1:], upper=True) if c1 < K else None)
-        if use_sb32:
-            U_sb = torch.stack([U_bb[s * 32 : (s + 1) * 32, s * 32 : (s + 1) * 32] for s in range(8)], dim=0)
-            M_sb = torch.linalg.solve_triangular(U_sb, eye_32_batch, upper=True)
-            sb32_ht_list.append((M_sb * M_sb).sum(dim=-1).clamp_min(1e-12))  # (8, 32)
-            sb32_uinv_list.append([M_sb[s] @ U_bb[s * 32 : (s + 1) * 32, (s + 1) * 32 :] if s < 7 else None for s in range(8)])
-        elif is_iq_lattice:
+    if use_sb32:
+        U_sb_all = torch.stack(
+            [U_bb_all[:, s * 32 : (s + 1) * 32, s * 32 : (s + 1) * 32] for s in range(8)], dim=1
+        )  # (n_blk, 8, 32, 32)
+        M_sb_all = torch.linalg.solve_triangular(
+            U_sb_all.reshape(n_blk * 8, 32, 32),
+            torch.eye(32, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_blk * 8, -1, -1),
+            upper=True,
+        ).reshape(n_blk, 8, 32, 32)
+        ht_sb_all = (M_sb_all * M_sb_all).sum(dim=-1).clamp_min(1e-12)  # (n_blk, 8, 32)
+        for b in range(n_blk):
+            sb32_ht_list.append(ht_sb_all[b])
+            U_bb = U_bb_all[b]
+            sb32_uinv_list.append([M_sb_all[b, s] @ U_bb[s * 32 : (s + 1) * 32, (s + 1) * 32 :] if s < 7 else None for s in range(8)])
+    elif is_iq_lattice:
+        for b in range(n_blk):
+            U_bb = U_bb_all[b]
             U_tt_b = torch.stack([U_bb[t * t_w_pre : (t + 1) * t_w_pre, t * t_w_pre : (t + 1) * t_w_pre] for t in range(n_tup_pre)], dim=0)
             M_tt_b = torch.linalg.solve_triangular(U_tt_b, eye_t_batch, upper=True)
-            tup_ht_list.append((M_tt_b * M_tt_b).sum(dim=-1).clamp_min(1e-12))  # (n_tup, t_w)
+            tup_ht_list.append((M_tt_b * M_tt_b).sum(dim=-1).clamp_min(1e-12))
             tup_uinv_list.append([M_tt_b[t] @ U_bb[t * t_w_pre : (t + 1) * t_w_pre, (t + 1) * t_w_pre :] if (t + 1) * t_w_pre < 256 else None for t in range(n_tup_pre)])
 
     # Precompute format constants ONCE outside all loops (zero GPU-CPU sync inside block loop!)

@@ -1089,6 +1089,10 @@ def _scale_ggml_row_scales_inplace(
 
 def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     t0 = time.time()
+    # Enable Hopper TF32 Tensor Cores (~15x faster H_d/C_d & Schur GEMMs; cuSOLVER Cholesky stays full IEEE FP32!)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     out_dir = Path(args.out)
     prep_dir = Path(args.prep_dir)
     stage2_gguf = Path(args.stage2_gguf)
@@ -1356,12 +1360,15 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             is_swa = (il % 4 != 3)
 
             # ---- Group A: attn_norm <-> {wq, wk, wv, wgate} ----
+            t_a0 = time.time()
             attn_names = [f"{p}.attn_q.weight", f"{p}.attn_k.weight", f"{p}.attn_v.weight", f"{p}.attn_gate.weight"]
             attn_norm_q, attn_mats, info_a = _optimize_coupled_norm_group(
                 f"{p}.attn_norm.weight", attn_names, X_bf, X_q, Xv_bf, Xv_q, damp_frac=0.01
             )
+            t_a = time.time() - t_a0
 
             # ---- Group B: Propagate attention & optimize attn_output (wo, d_in=4096) ----
+            t_b0 = time.time()
             attn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_norm.weight")
             q_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_q_norm.weight")
             k_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_k_norm.weight")
@@ -1430,14 +1437,18 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             Xv_bf.add_(_rms_norm(F.linear(ov_bf, wo_bf), post_attn_norm, post_norm_eps))
             Xv_q.add_(_rms_norm(F.linear(ov_q, wo_win), post_attn_norm, post_norm_eps))
             del H_o, C_o, ob_all, oq_all, ov_bf, ov_q, wq_bf, wk_bf, wv_bf, wg_bf, wq_q, wk_q, wv_q, wg_q, wo_bf, wo_s2, wo_ldlq, wo_win, attn_mats
+            t_b = time.time() - t_b0
 
             # ---- Group C: ffn_norm <-> {ffn_gate, ffn_up} ----
+            t_c0 = time.time()
             ffn_in_names = [f"{p}.ffn_gate.weight", f"{p}.ffn_up.weight"]
             ffn_norm_q, ffn_mats, info_c = _optimize_coupled_norm_group(
                 f"{p}.ffn_norm.weight", ffn_in_names, X_bf, X_q, Xv_bf, Xv_q, damp_frac=0.01
             )
+            t_c = time.time() - t_c0
 
             # ---- Group D: ffn_up (row-scale) <-> ffn_down (d_in=19968) ----
+            t_d0 = time.time()
             ffn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.ffn_norm.weight")
             post_ffn_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_ffw_norm.weight")
             fg_bf = _load_bf16_mat(ffn_in_names[0])
@@ -1546,8 +1557,10 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             }
             layer_stats.append(row_stat)
             if il % 2 == 0 or il == n_layer - 1:
+                t_d = time.time() - t_d0
+                dt_str = f" [a={t_a:.1f} b={t_b:.1f} c={t_c:.1f} d={t_d:.1f}]" if il <= 4 else ""
                 print(
-                    f"[qep-ldlq] L{il:02d} ({row_stat['s']}s): attn={info_a['cut_pct']:+.1f}%(awq={info_a['awq']}) "
+                    f"[qep-ldlq] L{il:02d} ({row_stat['s']}s{dt_str}): attn={info_a['cut_pct']:+.1f}%(awq={info_a['awq']}) "
                     f"wo={row_stat['wo_cut_pct']:+.1f}% ffn_in={info_c['cut_pct']:+.1f}%(awq={info_c['awq']}) "
                     f"fd={row_stat['fd_cut_pct']:+.1f}%(awq={fd_awq_used})",
                     flush=True,

@@ -149,8 +149,9 @@ def apex_prep(job: str, bundle_b64: str, cal_seqs: int = 1024, im_chunks: int = 
     scaledown_window=2,
     single_use_containers=True,
 )
-def apex_cand_bank(job: str, bundle_b64: str, prep_dir: str, threads: int = 16) -> Dict[str, object]:
-    cmd = f"python -m nagi_quant.run_apex cand-bank --out $OUT --prep-dir /results/{prep_dir} --threads {threads}"
+def apex_cand_bank(job: str, bundle_b64: str, prep_dir: str, threads: int = 16, reuse_bank: str = "") -> Dict[str, object]:
+    rb = f" --reuse-bank '{reuse_bank}'" if reuse_bank else ""
+    cmd = f"python -m nagi_quant.run_apex cand-bank --out $OUT --prep-dir /results/{prep_dir} --threads {threads}{rb}"
     return _exec_bounded(job, bundle_b64, cmd, 2550, "CPU-16c-64G-apex-cand-bank")
 
 
@@ -207,10 +208,12 @@ def apex_qep_ldlq(
     stage2_gguf: str,
     n_cal: int = 256,
     alpha_qep: float = 0.50,
+    embd_out_override: str = "",
 ) -> Dict[str, object]:
+    eo = f" --embd-out-override '{embd_out_override}'" if embd_out_override else ""
     cmd = (
         f"python -m nagi_quant.run_apex qep-ldlq --out $OUT --prep-dir /results/{prep_dir} "
-        f"--stage2-gguf '{stage2_gguf}' --n-cal {n_cal} --alpha-qep {alpha_qep}"
+        f"--stage2-gguf '{stage2_gguf}' --n-cal {n_cal} --alpha-qep {alpha_qep}{eo}"
     )
     return _exec_bounded(job, bundle_b64, cmd, 1980, "H200-8c-64G-apex-qep-ldlq")
 
@@ -283,11 +286,13 @@ def main(
     cal_seqs: int = 1024,
     im_chunks: int = 96,
     reuse_corpus: str = "",
+    reuse_bank: str = "",
     target_gib: float = 10.65,
     evo_seconds: float = 660.0,
     max_gens: int = 180,
     n_cal: int = 256,
     alpha_qep: float = 0.50,
+    embd_out_override: str = "",
     steps: int = 120,
     polish_steps: int = 20,
 ) -> None:
@@ -296,7 +301,7 @@ def main(
     if action == "prep":
         res = apex_prep.remote(job=job, bundle_b64=b64, cal_seqs=cal_seqs, im_chunks=im_chunks, reuse_corpus=reuse_corpus)
     elif action == "cand_bank":
-        res = apex_cand_bank.remote(job=job, bundle_b64=b64, prep_dir=prep_dir)
+        res = apex_cand_bank.remote(job=job, bundle_b64=b64, prep_dir=prep_dir, reuse_bank=reuse_bank)
     elif action == "evopress":
         res = apex_evopress.remote(
             job=job, bundle_b64=b64, prep_dir=prep_dir, bank_dir=bank_dir,
@@ -305,7 +310,7 @@ def main(
     elif action == "qep_ldlq":
         res = apex_qep_ldlq.remote(
             job=job, bundle_b64=b64, prep_dir=prep_dir, stage2_gguf=stage2_gguf,
-            n_cal=n_cal, alpha_qep=alpha_qep,
+            n_cal=n_cal, alpha_qep=alpha_qep, embd_out_override=embd_out_override,
         )
     elif action == "post_rco":
         res = apex_post_rco.remote(

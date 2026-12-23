@@ -49,6 +49,7 @@ from nagi_quant.post_rco_codecs import (
     TYPE_F16,
     TYPE_F32,
     TYPE_IQ2_S,
+    TYPE_IQ2_XS,
     TYPE_IQ2_XXS,
     TYPE_IQ3_S,
     TYPE_IQ3_XXS,
@@ -94,8 +95,8 @@ from nagi_quant.run_post_rco import (
 # Exact 418-tensor format menus (ordered ascending by bpw)
 EMBD_MENU = [TYPE_Q2_K, TYPE_Q3_K, TYPE_IQ4_XS]
 OUTPUT_MENU = [TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K, TYPE_Q5_K]
-ATTN_MENU = [TYPE_IQ2_XXS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K, TYPE_Q5_K]
-FFN_MENU = [TYPE_IQ2_XXS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K]
+ATTN_MENU = [TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K, TYPE_Q5_K]
+FFN_MENU = [TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q4_K]
 KV_LOCKED = [TYPE_Q8_0]
 
 NAME_TO_QTYPE = {v: k for k, v in TYPE_NAMES.items()}
@@ -521,10 +522,12 @@ def cmd_cand_bank(args: argparse.Namespace) -> None:
     q_bin = _find_bin("llama-quantize")
     threads = str(args.threads)
 
-    # 7 targeted stock `llama-quantize --pure` runs covering EVERY needed (tensor, qtype) candidate!
+    # 8 targeted stock `llama-quantize --pure` runs covering EVERY needed (tensor, qtype) candidate!
+    # Note: llama-quantize `--pure IQ2_S` emits IQ2_XS (id=17), while `--tensor-type 'blk\..*\.weight=IQ2_S'` emits true IQ2_S (id=22)!
     specs = [
         ("cand_IQ2_XXS.gguf", ["--pure", "--token-embedding-type", "Q2_K", "--output-tensor-type", "IQ3_XXS"], "IQ2_XXS"),
         ("cand_IQ2_S.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "IQ3_S"], "IQ2_S"),
+        ("cand_IQ2_S_true.gguf", ["--pure", "--tensor-type", r"blk\..*(attn_(q|k|v|output|gate)|ffn_(gate|up|down))\.weight=IQ2_S", "--token-embedding-type", "Q3_K", "--output-tensor-type", "IQ3_S"], "IQ2_S"),
         ("cand_IQ3_XXS.gguf", ["--pure", "--token-embedding-type", "IQ4_XS", "--output-tensor-type", "IQ4_XS"], "IQ3_XXS"),
         ("cand_IQ3_S.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "Q4_K"], "IQ3_S"),
         ("cand_IQ4_XS.gguf", ["--pure", "--token-embedding-type", "Q3_K", "--output-tensor-type", "Q5_K"], "IQ4_XS"),
@@ -543,9 +546,29 @@ def cmd_cand_bank(args: argparse.Namespace) -> None:
         ),
     ]
 
+    reuse_dirs = [Path(p.strip()) for p in str(getattr(args, "reuse_bank", "")).split(",") if p.strip()]
     timings: Dict[str, float] = {}
-    bank_files: List[str] = []
+    bank_files: List[Tuple[str, Path]] = []
     for fname, extra_flags, base_q in specs:
+        # Reuse already-completed GGUF from any prior bank dir if valid & complete!
+        reused_src = None
+        for rdir in reuse_dirs:
+            cand_p = rdir / fname
+            if cand_p.exists():
+                try:
+                    _, tidx_chk = read_gguf_index(cand_p)
+                    max_end = max(info.data_offset + info.n_bytes for info in tidx_chk.values())
+                    if len(tidx_chk) >= 730 and cand_p.stat().st_size >= max_end:
+                        reused_src = cand_p
+                        break
+                except Exception as ex:
+                    print(f"[cand-bank] Existing {cand_p} incomplete/corrupt ({ex}), ignoring...", flush=True)
+        if reused_src is not None:
+            print(f"[cand-bank] Reusing complete {reused_src} ({reused_src.stat().st_size/1024**3:.3f} GiB)", flush=True)
+            timings[fname] = 0.0
+            bank_files.append((fname, reused_src))
+            continue
+
         dst = out_dir / fname
         ts = time.time()
         cmd = [q_bin, "--imatrix", str(im_path)] + extra_flags + [str(bf16_path), str(dst), base_q, threads]
@@ -553,19 +576,19 @@ def cmd_cand_bank(args: argparse.Namespace) -> None:
         subprocess.run(cmd, check=True)
         dt = round(time.time() - ts, 2)
         timings[fname] = dt
-        bank_files.append(fname)
+        bank_files.append((fname, dst))
         print(f"[cand-bank] Built {fname} ({dst.stat().st_size/1024**3:.3f} GiB) in {dt}s", flush=True)
 
-    # Index all 7 GGUFs and verify complete coverage of all 418 tensors across their exact menus!
+    # Index all 7 GGUFs (storing absolute path so EvoPress reads cleanly across bank dirs!)
     manifest: Dict[str, Dict[str, List[Any]]] = {}
-    for fname in bank_files:
-        _, tidx = read_gguf_index(out_dir / fname)
+    for fname, fpath in bank_files:
+        _, tidx = read_gguf_index(fpath)
         for nm, info in tidx.items():
             if nm not in manifest:
                 manifest[nm] = {}
             qkey = str(info.qtype_id)
             if qkey not in manifest[nm]:
-                manifest[nm][qkey] = [fname, int(info.data_offset), int(info.n_bytes)]
+                manifest[nm][qkey] = [str(fpath), int(info.data_offset), int(info.n_bytes)]
 
     missing = []
     for nm in _all_418_tensor_names(52):
@@ -579,7 +602,7 @@ def cmd_cand_bank(args: argparse.Namespace) -> None:
         "stage": "apex_cand_bank",
         "bf16_path": str(bf16_path),
         "imatrix_path": str(im_path),
-        "files": bank_files,
+        "files": [str(fp) for _, fp in bank_files],
         "timings_s": timings,
         "wall_s": round(time.time() - t0, 2),
     }
@@ -719,12 +742,13 @@ def cmd_evopress(args: argparse.Namespace) -> None:
     for nm in all_418:
         for qid in _tensor_menu(nm):
             fname, off, nb = manifest[nm][str(qid)]
-            by_file.setdefault(fname, []).append((nm, qid, off, nb))
+            fpath_str = fname if os.path.isabs(fname) else str(bank_dir / fname)
+            by_file.setdefault(fpath_str, []).append((nm, qid, off, nb))
 
     with torch.no_grad():
-        for fname, items in by_file.items():
+        for fpath_str, items in by_file.items():
             items.sort(key=lambda x: x[2])
-            with open(bank_dir / fname, "rb") as fh:
+            with open(fpath_str, "rb") as fh:
                 for nm, qid, off, nb in items:
                     fh.seek(off)
                     raw = np.frombuffer(fh.read(nb), dtype=np.uint8).copy()
@@ -742,7 +766,7 @@ def cmd_evopress(args: argparse.Namespace) -> None:
                     dist = float(((diff2 @ fc) * fr).sum().item() / fsum)
                     kkt_cands[nm].append((qid, nb, dist))
                     del w_q, diff2
-            print(f"  [bank] loaded & scored {fname} ({len(items)} tensors, {time.time()-t_load:.1f}s)", flush=True)
+            print(f"  [bank] loaded & scored {Path(fpath_str).name} ({len(items)} tensors, {time.time()-t_load:.1f}s)", flush=True)
 
     # Free Fisher tensors
     f_row.clear()
@@ -992,7 +1016,8 @@ def cmd_evopress(args: argparse.Namespace) -> None:
     providers: Dict[str, Tuple[int, Any]] = {}
     for nm, qid in parent.items():
         fname, off, nb = manifest[nm][str(qid)]
-        providers[nm] = (qid, (bank_dir / fname, off, nb))
+        src_p = Path(fname) if os.path.isabs(fname) else (bank_dir / fname)
+        providers[nm] = (qid, (src_p, off, nb))
 
     stage2_gguf = out_dir / "Muse-Glimmer-1.5-30B-Nagi-Apex-Stage2.gguf"
     asm_stats = assemble_mixed_gguf(bf16_path, stage2_gguf, providers)
@@ -1088,11 +1113,21 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     val_t = val_bundle["val"]
     val_slices = val_bundle["slices"]
 
-    # Pick n_cal (default 256) evenly spaced train seqs + 16 balanced held-out val seqs for strict layer gating!
+    # Pick n_cal (default 256) strictly balanced 50% FineWeb + 50% On-Policy multi-domain seqs!
+    # In prep_v2, train_t[0..501] alternates [fw, onp] (251 onp at odd idx 1,3,...,501); [502..n_tr-1] is fw.
     n_tr = train_t["input_ids"].shape[0]
     n_cal = min(int(args.n_cal), n_tr)
-    cal_idxs = [int((i * n_tr) // n_cal) for i in range(n_cal)]
+    onp_pool = list(range(1, min(n_tr, 502), 2))
+    fw_pool = list(range(0, min(n_tr, 502), 2)) + list(range(502, n_tr))
+    n_onp_pick = min(len(onp_pool), n_cal // 2)
+    n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
+    cal_idxs = sorted(
+        [onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)]
+        + [fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)]
+    )
+    n_cal = len(cal_idxs)
     tr_ids = train_t["input_ids"][cal_idxs]  # (n_cal, T)
+    print(f"[qep-ldlq] Selected {n_cal} balanced calibration seqs (onp={n_onp_pick}, fw={n_fw_pick})", flush=True)
 
     val_idxs = []
     for a, b in val_slices.values():
@@ -1111,6 +1146,10 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
     f_bf16 = open(bf16_path, "rb")
     f_s2 = open(stage2_gguf, "rb")
+    override_gguf = Path(args.embd_out_override) if getattr(args, "embd_out_override", "") else None
+    f_ovr = open(override_gguf, "rb") if (override_gguf and override_gguf.exists()) else None
+    _, ovr_tidx = read_gguf_index(override_gguf) if f_ovr is not None else ({}, {})
+    use_ovr_special = f_ovr is not None and "token_embd.weight" in ovr_tidx and "output.weight" in ovr_tidx
 
     def _load_bf16_mat(nm: str) -> torch.Tensor:
         info = bf16_tidx[nm]
@@ -1124,20 +1163,25 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         return torch.from_numpy(raw.view(np.float32).copy()).to(device)
 
     def _load_s2_mat(nm: str) -> Tuple[int, np.ndarray, torch.Tensor]:
-        info = s2_tidx[nm]
-        raw = read_tensor_raw(f_s2, info)
+        if use_ovr_special and nm in ("token_embd.weight", "output.weight"):
+            info = ovr_tidx[nm]
+            raw = read_tensor_raw(f_ovr, info)
+        else:
+            info = s2_tidx[nm]
+            raw = read_tensor_raw(f_s2, info)
         out_f, in_f = int(info.dims_gguf[1]), int(info.dims_gguf[0])
         w_q = dequantize_blocks_torch(raw, info.qtype_id, device=device, out_dtype=torch.bfloat16).reshape(out_f, in_f)
         return info.qtype_id, raw, w_q
 
     # Build initial hidden states X_bf16 & X_q on GPU (~7.4 GB total!)
-    print(f"[qep-ldlq] Initializing hidden states for {n_cal} train + {n_val} val seqs...", flush=True)
+    print(f"[qep-ldlq] Initializing hidden states for {n_cal} train + {n_val} val seqs (ovr_special={use_ovr_special})...", flush=True)
     with torch.no_grad():
         emb_bf = _load_bf16_mat("token_embd.weight")
         X_bf = _rms_norm(F.embedding(tr_ids.to(device), emb_bf), None, rms_eps)
         Xv_bf = _rms_norm(F.embedding(vl_ids.to(device), emb_bf), None, rms_eps)
         del emb_bf
-        _, _, emb_s2 = _load_s2_mat("token_embd.weight")
+        emb_qid, emb_raw, emb_s2 = _load_s2_mat("token_embd.weight")
+        print(f"[qep-ldlq] token_embd.weight qtype={TYPE_NAMES[emb_qid]} ({emb_raw.nbytes/1e6:.2f} MB)", flush=True)
         X_q = _rms_norm(F.embedding(tr_ids.to(device), emb_s2), None, rms_eps)
         Xv_q = _rms_norm(F.embedding(vl_ids.to(device), emb_s2), None, rms_eps)
         del emb_s2
@@ -1145,7 +1189,9 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
     alpha_qep = float(args.alpha_qep)
     bs_prop = 8
-    patched_tensors: Dict[str, np.ndarray] = {}
+    patched_tensors: Dict[str, Tuple[int, np.ndarray]] = {}
+    if use_ovr_special:
+        patched_tensors["token_embd.weight"] = (emb_qid, emb_raw)
     layer_stats: List[Dict[str, Any]] = []
     n_ldlq_wins = 0
     n_awq_wins = 0
@@ -1243,45 +1289,49 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             w_rms = (w_sq_acc / n_low).sqrt()
             cs_ratio = float(((a_rms * w_rms).sum().square() / (a_rms.square().sum() * w_rms.square().sum()).clamp_min(1e-18)).item())
             if cs_ratio < 0.94:
-                s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
-                H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
-                norm_awq = norm_cur / s_vec
-                hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
+                for gam in (0.25, 0.50):
+                    s_vec = compute_awq_gauge(a_rms, w_rms, gamma=gam, s_min=0.25, s_max=4.0)
+                    H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
+                    norm_awq = norm_cur / s_vec
+                    hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
 
-                awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
-                awq_sum = 0.0
-                for nm in mat_names:
-                    qid = s2_data[nm][0]
-                    if qid in SUPPORTED_LDLQ_QTYPES:
-                        W_sc = W_tgts[nm] * s_vec[None, :]
-                        rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
-                        err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
-                        awq_mats[nm] = (rb, wq.to(torch.bfloat16))
-                        awq_sum += err
-                    else:
-                        awq_sum = float("inf")
-                        break
+                    awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+                    awq_sum = 0.0
+                    for nm in mat_names:
+                        qid = s2_data[nm][0]
+                        if qid in SUPPORTED_LDLQ_QTYPES:
+                            W_sc = W_tgts[nm] * s_vec[None, :]
+                            rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
+                            err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
+                            awq_mats[nm] = (rb, wq.to(torch.bfloat16))
+                            awq_sum += err
+                        else:
+                            awq_sum = float("inf")
+                            break
 
-                if awq_sum < best_g0_sum * 0.995:
-                    use_awq = True
-                    chosen_norm = norm_awq
-                    chosen_mats = awq_mats
-                    final_sum = awq_sum
+                    if awq_sum < final_sum * 0.995:
+                        use_awq = True
+                        chosen_norm = norm_awq
+                        chosen_mats = awq_mats
+                        final_sum = awq_sum
+                if use_awq:
                     n_awq_wins += 1
 
         # Record accepted patches!
         if use_awq:
-            patched_tensors[norm_name] = chosen_norm.detach().cpu().numpy().astype(np.float32)
+            patched_tensors[norm_name] = (TYPE_F32, chosen_norm.detach().cpu().numpy().astype(np.float32).view(np.uint8))
             for nm in mat_names:
-                patched_tensors[nm] = chosen_mats[nm][0]
+                patched_tensors[nm] = (s2_data[nm][0], chosen_mats[nm][0])
                 n_ldlq_wins += 1
                 n_total_mats += 1
         else:
             for nm in mat_names:
                 n_total_mats += 1
                 if g0_res[nm][2] < s2_errs[nm]:
-                    patched_tensors[nm] = g0_res[nm][0]
+                    patched_tensors[nm] = (s2_data[nm][0], g0_res[nm][0])
                     n_ldlq_wins += 1
+                elif use_ovr_special and nm == "output.weight":
+                    patched_tensors[nm] = (s2_data[nm][0], s2_data[nm][1])
 
         s2_sum = sum(s2_errs.values())
         info_d = {
@@ -1352,7 +1402,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             wo_err = _val_mse_rel(wo_ldlq, ov_q, wo_bf, ov_bf)
             n_total_mats += 1
             if wo_err < wo_s2_err:
-                patched_tensors[wo_nm] = wo_rb
+                patched_tensors[wo_nm] = (wo_qid, wo_rb)
                 wo_win = wo_ldlq.to(torch.bfloat16)
                 n_ldlq_wins += 1
             else:
@@ -1450,13 +1500,13 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     fd_best_w = fd_ldlq_awq.to(torch.bfloat16)
                     fd_best_err = fd_err_awq
                     fu_q = fu_scaled_q
-                    patched_tensors[ffn_in_names[1]] = fu_scaled_raw
-                    patched_tensors[fd_nm] = fd_rb_awq
+                    patched_tensors[ffn_in_names[1]] = (fu_qid, fu_scaled_raw)
+                    patched_tensors[fd_nm] = (fd_qid, fd_rb_awq)
                     mv_q_final = mv_q_awq
                     n_ldlq_wins += 1
                     n_awq_wins += 1
             if not fd_awq_used and fd_best_rb is not None:
-                patched_tensors[fd_nm] = fd_best_rb
+                patched_tensors[fd_nm] = (fd_qid, fd_best_rb)
                 n_ldlq_wins += 1
 
             # Update residual stream X_bf, X_q after FFN!
@@ -1493,22 +1543,87 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             torch.cuda.empty_cache()
 
         # ---- Group E: Final output_norm (FP32) <-> output.weight (202,048 x 6,656) ----
-        print("[qep-ldlq] Optimizing final output_norm <-> output.weight (202,048 rows, chunked)...", flush=True)
-        _, _, info_lm = _optimize_coupled_norm_group(
-            "output_norm.weight", ["output.weight"], X_bf, X_q, Xv_bf, Xv_q, damp_frac=0.01
-        )
+        # Full 2D grid over alpha_qep in {0.0, 0.50, 0.85} x gamma in {0.0, 0.25, 0.50} on the 1.345B-param LM head!
+        print("[qep-ldlq] Optimizing final output_norm <-> output.weight (202,048 rows, full QEP x AWQ grid)...", flush=True)
+        lm_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, "output_norm.weight")
+        lm_norm_cur = _load_f32_vec(f_s2, s2_tidx, "output_norm.weight")
+        d_lm = lm_norm_bf.shape[0]
+        H_lm = torch.zeros((d_lm, d_lm), device=device, dtype=torch.float32)
+        C_lm = torch.zeros((d_lm, d_lm), device=device, dtype=torch.float32)
+        for s in range(0, n_cal, bs_prop):
+            hb = _rms_norm(X_bf[s : s + bs_prop], lm_norm_bf, rms_eps).reshape(-1, d_lm)
+            hq = _rms_norm(X_q[s : s + bs_prop], lm_norm_cur, rms_eps).reshape(-1, d_lm)
+            H_lm.addmm_(hq.float().T, hq.float())
+            C_lm.addmm_(hb.float().T, hq.float())
+        H_lm.div_(float(n_cal * seq_len))
+        C_lm.div_(float(n_cal * seq_len))
+
+        hv_lm_bf = _rms_norm(Xv_bf, lm_norm_bf, rms_eps)
+        hv_lm_q = _rms_norm(Xv_q, lm_norm_cur, rms_eps)
+        lm_bf = _load_bf16_mat("output.weight")
+        lm_qid, lm_s2_raw, lm_s2_w = _load_s2_mat("output.weight")
+        lm_s2_err = _val_mse_rel(lm_s2_w, hv_lm_q, lm_bf, hv_lm_bf)
+        a_rms_lm = H_lm.diagonal().clamp_min(1e-8).sqrt()
+        w_rms_lm = lm_bf.float().square().mean(dim=0).sqrt()
+
+        lm_best_err = lm_s2_err
+        lm_best_rb = lm_s2_raw
+        lm_best_norm = lm_norm_cur
+        lm_best_cfg = {"alpha_qep": -1.0, "gamma": 0.0, "qtype": TYPE_NAMES[lm_qid]}
+        for a_try in (0.0, 0.50, 0.85):
+            w_tgt_lm, eff_a_lm = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=a_try, damp_frac=0.01)
+            for g_try in (0.0, 0.25, 0.50):
+                if g_try == 0.0:
+                    s_lm = torch.ones(d_lm, device=device, dtype=torch.float32)
+                    H_try = H_lm
+                    n_try = lm_norm_cur
+                    hv_try = hv_lm_q
+                    W_try = w_tgt_lm
+                else:
+                    s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=g_try, s_min=0.25, s_max=4.0)
+                    H_try = H_lm / (s_lm[:, None] * s_lm[None, :])
+                    n_try = lm_norm_cur / s_lm
+                    hv_try = _rms_norm(Xv_q, n_try, rms_eps)
+                    W_try = w_tgt_lm * s_lm[None, :]
+                rb_try, wq_try = quantize_tensor_ldlq_ggml(W_try, H_try, lm_qid, damp_frac=0.01, use_block_order=True, row_chunk=32_768)
+                e_try = _val_mse_rel(wq_try, hv_try, lm_bf, hv_lm_bf)
+                print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={a_try:.2f}(eff={eff_a_lm:.2f}) gamma={g_try:.2f} -> val_mse={e_try:.5f} (stock_s2={lm_s2_err:.5f})", flush=True)
+                if e_try < lm_best_err:
+                    lm_best_err = e_try
+                    lm_best_rb = rb_try
+                    lm_best_norm = n_try
+                    lm_best_cfg = {"alpha_qep": a_try, "gamma": g_try, "qtype": TYPE_NAMES[lm_qid]}
+                del wq_try
+
+        n_total_mats += 1
+        if lm_best_err < lm_s2_err:
+            n_ldlq_wins += 1
+            if lm_best_cfg["gamma"] > 0.0:
+                n_awq_wins += 1
+                patched_tensors["output_norm.weight"] = (TYPE_F32, lm_best_norm.detach().cpu().numpy().astype(np.float32).view(np.uint8))
+        patched_tensors["output.weight"] = (lm_qid, lm_best_rb)
+        info_lm = {
+            "qtype": TYPE_NAMES[lm_qid],
+            "s2_mse": round(lm_s2_err, 5),
+            "final_mse": round(lm_best_err, 5),
+            "cut_pct": round(100.0 * (lm_s2_err - lm_best_err) / max(lm_s2_err, 1e-12), 2),
+            "best_cfg": lm_best_cfg,
+        }
+        del H_lm, C_lm, lm_bf, lm_s2_w, hv_lm_bf, hv_lm_q
         print(f"[qep-ldlq] LM-Head result: {info_lm}", flush=True)
 
     f_bf16.close()
     f_s2.close()
+    if f_ovr is not None:
+        f_ovr.close()
     del X_bf, X_q, Xv_bf, Xv_q
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Patch all winning tensors in-place onto Stage2.gguf -> Stage3.gguf (0-byte size diff!)
+    # Assemble Stage3.gguf via bit-exact assemble_mixed_gguf (supports qtype overrides like Q2_K->Q3_K & IQ4_XS->IQ3_S!)
     stage3_gguf = out_dir / "Muse-Glimmer-1.5-30B-Nagi-Apex-Stage3.gguf"
-    p_stats = patch_gguf_inplace(stage2_gguf, stage3_gguf, patched_tensors)
-    print(f"[qep-ldlq] Patched Stage3 GGUF: {p_stats} (wins={n_ldlq_wins}/{n_total_mats}, awq_wins={n_awq_wins})", flush=True)
+    p_stats = assemble_mixed_gguf(stage2_gguf, stage3_gguf, patched_tensors)
+    print(f"[qep-ldlq] Assembled Stage3 GGUF: {p_stats} (wins={n_ldlq_wins}/{n_total_mats}, awq_wins={n_awq_wins})", flush=True)
 
     # Evaluate Stage3 on full 64-seq held-out val!
     s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
@@ -1831,6 +1946,7 @@ def main() -> None:
     p2a.add_argument("--out", required=True)
     p2a.add_argument("--prep-dir", required=True)
     p2a.add_argument("--threads", type=int, default=16)
+    p2a.add_argument("--reuse-bank", default="")
     p2a.set_defaults(func=cmd_cand_bank)
 
     p2b = sub.add_parser("evopress")
@@ -1847,6 +1963,7 @@ def main() -> None:
     p3.add_argument("--out", required=True)
     p3.add_argument("--prep-dir", required=True)
     p3.add_argument("--stage2-gguf", required=True)
+    p3.add_argument("--embd-out-override", default="")
     p3.add_argument("--n-cal", type=int, default=256)
     p3.add_argument("--alpha-qep", type=float, default=0.50)
     p3.set_defaults(func=cmd_qep_ldlq)

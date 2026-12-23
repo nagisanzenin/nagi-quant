@@ -18,6 +18,7 @@ from nagi_quant.apex_ldlq import (
 from nagi_quant.post_rco_codecs import (
     BLOCK_SPECS_ALL,
     TYPE_IQ2_S,
+    TYPE_IQ2_XS,
     TYPE_IQ2_XXS,
     TYPE_IQ3_S,
     TYPE_IQ3_XXS,
@@ -82,7 +83,7 @@ def test_ldlq_beats_diagonal_and_qep_reduces_drift() -> None:
     H_full = (X_bf16.T @ X_bf16) / N
     H_diag = torch.diag(H_full.diagonal())
 
-    for qid in (TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS):
+    for qid in (TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_IQ4_XS):
         _, Q_diag = quantize_tensor_ldlq_ggml(W, H_diag, qid, damp_frac=0.01, use_block_order=False)
         _, Q_full = quantize_tensor_ldlq_ggml(W, H_full, qid, damp_frac=0.01, use_block_order=True)
         e_diag = ((Q_diag - W) @ X_bf16.T).square().sum().item()

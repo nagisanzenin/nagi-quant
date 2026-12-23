@@ -38,7 +38,9 @@ from nagi_quant.apex_ldlq import (
     assemble_mixed_gguf,
     compute_awq_gauge,
     compute_qep_target,
+    prepare_ldlq_cholesky,
     quantize_tensor_ldlq_ggml,
+    scale_ldlq_cholesky_awq,
     solve_kkt_knapsack,
 )
 from nagi_quant.post_rco_codecs import (
@@ -1243,10 +1245,12 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         W_bfs = {nm: _load_bf16_mat(nm) for nm in mat_names}
         s2_data = {nm: _load_s2_mat(nm) for nm in mat_names}  # (qid, raw, W_s2)
 
-        # Compute QEP targets once (for gamma=0 space)
+        # Compute QEP targets once & factorize H_q ONCE across the entire norm group!
         W_tgts = {}
         for nm in mat_names:
             W_tgts[nm], _ = compute_qep_target(W_bfs[nm], H_q, C_cr, alpha_qep=alpha_qep, damp_frac=damp_frac)
+        pc_256 = prepare_ldlq_cholesky(H_q, bsz=256, damp_frac=damp_frac, use_block_order=True)
+        pc_32 = prepare_ldlq_cholesky(H_q, bsz=32, damp_frac=damp_frac, use_block_order=True) if any(s2_data[nm][0] == TYPE_Q8_0 for nm in mat_names) else None
 
         # Evaluate Stage2 baseline & gamma=0.0 LDLQ per matrix!
         s2_errs = {nm: _val_mse_rel(s2_data[nm][2], hv_q, W_bfs[nm], hv_bf) for nm in mat_names}
@@ -1254,7 +1258,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         for nm in mat_names:
             qid = s2_data[nm][0]
             if qid in SUPPORTED_LDLQ_QTYPES:
-                rb, wq = quantize_tensor_ldlq_ggml(W_tgts[nm], H_q, qid, damp_frac=damp_frac, use_block_order=True)
+                pc = pc_32 if qid == TYPE_Q8_0 else pc_256
+                rb, wq = quantize_tensor_ldlq_ggml(W_tgts[nm], H_q, qid, damp_frac=damp_frac, use_block_order=True, subblock_ldlq=True, precomp=pc)
                 err = _val_mse_rel(wq, hv_q, W_bfs[nm], hv_bf)
                 g0_res[nm] = (rb, wq.to(torch.bfloat16), err)
             else:
@@ -1290,7 +1295,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             cs_ratio = float(((a_rms * w_rms).sum().square() / (a_rms.square().sum() * w_rms.square().sum()).clamp_min(1e-18)).item())
             if cs_ratio < 0.88:
                 s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
-                H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
+                pc_256_awq = scale_ldlq_cholesky_awq(pc_256, s_vec)
+                pc_32_awq = scale_ldlq_cholesky_awq(pc_32, s_vec) if pc_32 is not None else None
                 norm_awq = norm_cur / s_vec
                 hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
 
@@ -1300,7 +1306,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     qid = s2_data[nm][0]
                     if qid in SUPPORTED_LDLQ_QTYPES:
                         W_sc = W_tgts[nm] * s_vec[None, :]
-                        rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
+                        pc = pc_32_awq if qid == TYPE_Q8_0 else pc_256_awq
+                        rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_q, qid, damp_frac=damp_frac, use_block_order=True, subblock_ldlq=True, precomp=pc)
                         err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
                         awq_mats[nm] = (rb, wq.to(torch.bfloat16))
                         awq_sum += err
@@ -1404,7 +1411,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             wo_qid, wo_s2_raw, wo_s2 = _load_s2_mat(wo_nm)
             wo_s2_err = _val_mse_rel(wo_s2, ov_q, wo_bf, ov_bf)
             wo_tgt, _ = compute_qep_target(wo_bf, H_o, C_o, alpha_qep=alpha_qep, damp_frac=0.01)
-            wo_rb, wo_ldlq = quantize_tensor_ldlq_ggml(wo_tgt, H_o, wo_qid, damp_frac=0.01, use_block_order=True)
+            wo_rb, wo_ldlq = quantize_tensor_ldlq_ggml(wo_tgt, H_o, wo_qid, damp_frac=0.01, use_block_order=True, subblock_ldlq=True)
             wo_err = _val_mse_rel(wo_ldlq, ov_q, wo_bf, ov_bf)
             n_total_mats += 1
             if wo_err < wo_s2_err:
@@ -1469,7 +1476,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
             fd_s2_err = _val_mse_rel(fd_s2, mv_q, fd_bf, mv_bf)
             fd_tgt, eff_ad = compute_qep_target(fd_bf, H_d, C_d, alpha_qep=alpha_qep, damp_frac=0.02)
-            fd_rb, fd_ldlq = quantize_tensor_ldlq_ggml(fd_tgt, H_d, fd_qid, damp_frac=0.02, use_block_order=True)
+            pc_fd = prepare_ldlq_cholesky(H_d, bsz=256, damp_frac=0.02, use_block_order=True)
+            fd_rb, fd_ldlq = quantize_tensor_ldlq_ggml(fd_tgt, H_d, fd_qid, damp_frac=0.02, use_block_order=True, subblock_ldlq=True, precomp=pc_fd)
             fd_err = _val_mse_rel(fd_ldlq, mv_q, fd_bf, mv_bf)
 
             fd_best_rb = fd_rb if fd_err < fd_s2_err else None
@@ -1477,7 +1485,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             fd_best_err = min(fd_err, fd_s2_err)
             fd_awq_used = False
 
-            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) when Theorem 6e cs_ratio < 0.95 & non-8D lattice!
+            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) with analytic U_awq = U * s (0 extra 19968x19968 Cholesky!)
             a_rms_d = H_d.diagonal().clamp_min(1e-8).sqrt()
             w_rms_d = fd_bf.float().square().mean(dim=0).sqrt()
             cs_d = float(((a_rms_d * w_rms_d).sum().square() / (a_rms_d.square().sum() * w_rms_d.square().sum()).clamp_min(1e-18)).item())
@@ -1489,8 +1497,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             n_total_mats += 1
             if cs_d < 0.92 and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
                 s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
-                H_d_awq = H_d / (s_d[:, None] * s_d[None, :])
-                fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d_awq, fd_qid, damp_frac=0.02, use_block_order=True)
+                pc_fd_awq = scale_ldlq_cholesky_awq(pc_fd, s_d)
+                fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d, fd_qid, damp_frac=0.02, use_block_order=True, subblock_ldlq=True, precomp=pc_fd_awq)
                 fu_scaled_raw = _scale_ggml_row_scales_inplace(fu_raw_win, fu_qid, fu_bf.shape[0], fu_bf.shape[1], (1.0 / s_d).cpu().numpy())
                 fu_scaled_q = dequantize_blocks_torch(fu_scaled_raw, fu_qid, device=device, out_dtype=torch.bfloat16).reshape(fu_bf.shape)
                 mv_q_awq = torch.cat([
@@ -1575,22 +1583,22 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         lm_best_rb = lm_s2_raw
         lm_best_norm = lm_norm_cur
         lm_best_cfg = {"alpha_qep": -1.0, "gamma": 0.0, "qtype": TYPE_NAMES[lm_qid]}
+        pc_lm = prepare_ldlq_cholesky(H_lm, bsz=256, damp_frac=0.01, use_block_order=True)
         for a_try in (0.0, 0.50, 0.85):
             w_tgt_lm, eff_a_lm = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=a_try, damp_frac=0.01)
             for g_try in (0.0, 0.25):
                 if g_try == 0.0:
-                    s_lm = torch.ones(d_lm, device=device, dtype=torch.float32)
-                    H_try = H_lm
+                    pc_try = pc_lm
                     n_try = lm_norm_cur
                     hv_try = hv_lm_q
                     W_try = w_tgt_lm
                 else:
                     s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=g_try, s_min=0.25, s_max=4.0)
-                    H_try = H_lm / (s_lm[:, None] * s_lm[None, :])
+                    pc_try = scale_ldlq_cholesky_awq(pc_lm, s_lm)
                     n_try = lm_norm_cur / s_lm
                     hv_try = _rms_norm(Xv_q, n_try, rms_eps)
                     W_try = w_tgt_lm * s_lm[None, :]
-                rb_try, wq_try = quantize_tensor_ldlq_ggml(W_try, H_try, lm_qid, damp_frac=0.01, use_block_order=True, row_chunk=32_768)
+                rb_try, wq_try = quantize_tensor_ldlq_ggml(W_try, H_lm, lm_qid, damp_frac=0.01, use_block_order=True, row_chunk=32_768, subblock_ldlq=True, precomp=pc_try)
                 e_try = _val_mse_rel(wq_try, hv_try, lm_bf, hv_lm_bf)
                 print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={a_try:.2f}(eff={eff_a_lm:.2f}) gamma={g_try:.2f} -> val_mse={e_try:.5f} (stock_s2={lm_s2_err:.5f})", flush=True)
                 if e_try < lm_best_err:

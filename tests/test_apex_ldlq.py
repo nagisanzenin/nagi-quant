@@ -31,8 +31,9 @@ from nagi_quant.post_rco_codecs import (
 )
 
 
+@pytest.mark.parametrize("subblock_ldlq", [False, True])
 @pytest.mark.parametrize("qtype_id", list(SUPPORTED_LDLQ_QTYPES))
-def test_ldlq_bitexact_roundtrip_vs_gguf_quants(qtype_id: int) -> None:
+def test_ldlq_bitexact_roundtrip_vs_gguf_quants(qtype_id: int, subblock_ldlq: bool) -> None:
     """Every packed byte emitted by quantize_tensor_ldlq_ggml must match gguf.quants.dequantize to 0.0 FP32 error."""
     torch.manual_seed(123 + qtype_id)
     d_out, d_in = 32, 512
@@ -40,7 +41,7 @@ def test_ldlq_bitexact_roundtrip_vs_gguf_quants(qtype_id: int) -> None:
     X = torch.randn(1024, d_in)
     H = (X.T @ X) / 1024.0 + 0.01 * torch.eye(d_in)
 
-    raw_bytes, W_q_ret = quantize_tensor_ldlq_ggml(W, H, qtype_id, damp_frac=0.01, use_block_order=True)
+    raw_bytes, W_q_ret = quantize_tensor_ldlq_ggml(W, H, qtype_id, damp_frac=0.01, use_block_order=True, subblock_ldlq=subblock_ldlq)
     bsz, bbytes = BLOCK_SPECS_ALL[qtype_id]
     assert raw_bytes.dtype == np.uint8
     assert raw_bytes.size == (d_out * d_in // bsz) * bbytes

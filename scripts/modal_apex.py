@@ -192,7 +192,7 @@ def apex_evopress(
     cpu=8.0,
     memory=65536,
     volumes={"/results": vol},
-    timeout=1440,
+    timeout=1500,
     startup_timeout=180,
     retries=0,
     max_containers=1,
@@ -215,7 +215,7 @@ def apex_qep_ldlq(
         f"python -m nagi_quant.run_apex qep-ldlq --out $OUT --prep-dir /results/{prep_dir} "
         f"--stage2-gguf '{stage2_gguf}' --n-cal {n_cal} --alpha-qep {alpha_qep}{eo}"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 1320, "H200-8c-64G-apex-qep-ldlq")
+    return _exec_bounded(job, bundle_b64, cmd, 1380, "H200-8c-64G-apex-qep-ldlq")
 
 
 @app.function(

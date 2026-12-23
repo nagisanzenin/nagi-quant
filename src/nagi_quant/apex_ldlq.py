@@ -422,6 +422,7 @@ def quantize_tensor_ldlq_ggml(
 
             elif qtype_id == TYPE_IQ4_XS:
                 kvals = tbl["kvalues_iq4nl"]
+                mids = 0.5 * (kvals[:-1] + kvals[1:])
                 W8 = W_blk.reshape(M, 8, 32)
                 h8 = h_s.reshape(1, 8, 32)
                 s_raw = W8.abs().amax(dim=-1).clamp_min(1e-12) / 120.0
@@ -429,7 +430,7 @@ def quantize_tensor_ldlq_ggml(
                 ls = torch.round(s_raw / d[:, None]).clamp(1.0, 31.0)
                 for _ in range(2):
                     dl = (d[:, None] * ls).unsqueeze(-1)
-                    idx = ((W8 / dl.clamp_min(1e-12)).unsqueeze(-1) - kvals).abs().argmin(dim=-1)
+                    idx = torch.bucketize(W8 / dl.clamp_min(1e-12), mids)
                     q = kvals[idx]
                     dl_opt = (h8 * W8 * q).sum(dim=-1) / (h8 * q.square()).sum(dim=-1).clamp_min(1e-18)
                     d_new = (dl_opt.abs().amax(dim=-1) / 31.0).clamp_min(1e-12)
@@ -438,20 +439,22 @@ def quantize_tensor_ldlq_ggml(
                     d = ((h_s[None, :] * W_blk * cq).sum(dim=-1) / (h_s[None, :] * cq.square()).sum(dim=-1).clamp_min(1e-18)).to(torch.float16).float()
 
                 dl_col = (d[:, None] * ls).repeat_interleave(32, dim=-1)
+                U_norm = U_bb / U_bb.diagonal().clamp_min(1e-12)[:, None]
                 W_cur = W_blk.clone()
                 Q_idx = torch.empty((M, 256), device=dev, dtype=torch.int64)
                 Q_val = torch.empty((M, 256), device=dev, dtype=torch.float32)
                 for j in range(256):
                     wj = W_cur[:, j]
                     dlj = dl_col[:, j]
-                    safe_dl = torch.where(dlj.abs() > 1e-12, dlj, torch.ones_like(dlj))
-                    ij = ((wj / safe_dl).unsqueeze(-1) - kvals).abs().argmin(dim=-1)
-                    qj = torch.where(dlj.abs() > 1e-12, kvals[ij], torch.zeros_like(wj))
+                    valid_d = dlj.abs() > 1e-12
+                    safe_dl = torch.where(valid_d, dlj, torch.ones_like(dlj))
+                    ij = torch.bucketize(wj / safe_dl, mids)
+                    qj = torch.where(valid_d, kvals[ij], torch.zeros_like(wj))
                     Q_idx[:, j] = ij
                     Q_val[:, j] = qj
                     if j + 1 < 256:
-                        ej = (wj - dlj * qj) / U_bb[j, j]
-                        W_cur[:, j + 1 :] -= ej[:, None] * U_bb[j, j + 1 :][None, :]
+                        ej = wj - dlj * qj
+                        W_cur[:, j + 1 :].addr_(ej, U_norm[j, j + 1 :], alpha=-1.0)
 
                 Q_unit = ls.repeat_interleave(32, dim=-1) * Q_val
                 WM = W_blk @ M_bb
@@ -493,6 +496,7 @@ def quantize_tensor_ldlq_ggml(
 
                 dl_col = (d[:, None] * sc).repeat_interleave(32, dim=-1)
                 ml_col = (dmin[:, None] * mn).repeat_interleave(32, dim=-1)
+                U_norm = U_bb / U_bb.diagonal().clamp_min(1e-12)[:, None]
                 W_cur = W_blk.clone()
                 Q_u = torch.empty((M, 256), device=dev, dtype=torch.float32)
                 for j in range(256):
@@ -503,8 +507,8 @@ def quantize_tensor_ldlq_ggml(
                     qj = torch.where(dlj > 1e-12, torch.round((wj + mlj) / safe_dl).clamp(0.0, qmax), torch.zeros_like(wj))
                     Q_u[:, j] = qj
                     if j + 1 < 256:
-                        ej = (wj - (dlj * qj - mlj)) / U_bb[j, j]
-                        W_cur[:, j + 1 :] -= ej[:, None] * U_bb[j, j + 1 :][None, :]
+                        ej = wj - (dlj * qj - mlj)
+                        W_cur[:, j + 1 :].addr_(ej, U_norm[j, j + 1 :], alpha=-1.0)
 
                 A_pos = (sc.repeat_interleave(32, dim=-1) * Q_u) @ M_bb
                 A_neg = (-mn.repeat_interleave(32, dim=-1)) @ M_bb

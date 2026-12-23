@@ -129,8 +129,9 @@ def _exec_bounded(job: str, bundle_b64: str, cmd: str, work_s: int, hw_label: st
     scaledown_window=2,
     single_use_containers=True,
 )
-def apex_prep(job: str, bundle_b64: str, cal_seqs: int = 1024, im_chunks: int = 192) -> Dict[str, object]:
-    cmd = f"python -m nagi_quant.run_apex prep --out $OUT --cache /results/cache --cal-seqs {cal_seqs} --seq-len 1024 --im-chunks {im_chunks}"
+def apex_prep(job: str, bundle_b64: str, cal_seqs: int = 1024, im_chunks: int = 96, reuse_corpus: str = "") -> Dict[str, object]:
+    rc = f" --reuse-corpus '{reuse_corpus}'" if reuse_corpus else ""
+    cmd = f"python -m nagi_quant.run_apex prep --out $OUT --cache /results/cache --cal-seqs {cal_seqs} --seq-len 1024 --im-chunks {im_chunks}{rc}"
     return _exec_bounded(job, bundle_b64, cmd, 1380, "H200-8c-64G-apex-prep")
 
 
@@ -280,7 +281,8 @@ def main(
     dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
     specs: str = "",
     cal_seqs: int = 1024,
-    im_chunks: int = 192,
+    im_chunks: int = 96,
+    reuse_corpus: str = "",
     target_gib: float = 10.65,
     evo_seconds: float = 660.0,
     max_gens: int = 180,
@@ -292,7 +294,7 @@ def main(
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
     if action == "prep":
-        res = apex_prep.remote(job=job, bundle_b64=b64, cal_seqs=cal_seqs, im_chunks=im_chunks)
+        res = apex_prep.remote(job=job, bundle_b64=b64, cal_seqs=cal_seqs, im_chunks=im_chunks, reuse_corpus=reuse_corpus)
     elif action == "cand_bank":
         res = apex_cand_bank.remote(job=job, bundle_b64=b64, prep_dir=prep_dir)
     elif action == "evopress":

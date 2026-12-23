@@ -262,29 +262,76 @@ def cmd_prep(args: argparse.Namespace) -> None:
         fw_texts = [str(r["text"]) for _, r in zip(range(1500), ds_fw)]
         fw_p.write_text(json.dumps(fw_texts))
 
-    print(f"[apex-prep] Booting BF16 llama-server for {len(rollout_prompts)} multi-domain self-rollouts...", flush=True)
-    t_roll = time.time()
-    srv, log_path = _start_llama_server(bf16_path, port=18920, ctx_size=2048, parallel=32, reasoning_effort="low")
     domain_texts: Dict[str, List[str]] = {"code": [], "math": [], "science": [], "instruct": [], "fineweb": []}
     domain_tokens: Dict[str, List[int]] = {"code": [], "math": [], "science": [], "instruct": [], "fineweb": []}
-    try:
-        p_texts = [p for _, p in rollout_prompts]
-        cs, rs, _ = _chat_batch(18920, p_texts, max_tokens=950, concurrency=32, temperature=0.7, top_p=0.95, top_k=64)
-        for (dom, p), c, r in zip(rollout_prompts, cs, rs):
-            full = f"User: {p}\n\nAssistant:\n{r}\n{c}\n" if r else f"User: {p}\n\nAssistant:\n{c}\n"
-            domain_texts[dom].append(full)
-            domain_tokens[dom].extend(_tokenize_server(18920, full, add_special=True))
 
-        for txt in fw_texts[200:]:
-            domain_texts["fineweb"].append(txt)
-            domain_tokens["fineweb"].extend(_tokenize_server(18920, txt, add_special=True))
-            if len(domain_tokens["fineweb"]) > 640_000:
-                break
-    except Exception:
-        _stop_llama_server(srv, log_path, dump_tail=True)
-        raise
+    reuse_p = Path(args.reuse_corpus) if getattr(args, "reuse_corpus", "") else None
+    if reuse_p and reuse_p.exists():
+        print(f"[apex-prep] Reusing saved rollout corpus {reuse_p} ({reuse_p.stat().st_size/1e6:.2f} MB) -> 0s rollouts!", flush=True)
+        t_roll = time.time()
+        full_txt = reuse_p.read_text(encoding="utf-8")
+        fw_heads = {t.strip()[:60] for t in fw_texts if len(t.strip()) >= 60}
+        chunks_raw = full_txt.split("\n\nUser: ")
+        parsed_onp: List[str] = []
+        for idx_c, part in enumerate(chunks_raw):
+            seg = part if idx_c == 0 else ("User: " + part)
+            if not seg.startswith("User: "):
+                continue
+            # Strip any interleaved FineWeb doc appended after the rollout
+            paras = seg.split("\n\n")
+            kept = []
+            for p_blk in paras:
+                if len(kept) >= 2 and p_blk.strip()[:60] in fw_heads:
+                    break
+                kept.append(p_blk)
+            parsed_onp.append("\n\n".join(kept))
+        for doc in parsed_onp:
+            if "Python function to solve this task" in doc:
+                domain_texts["code"].append(doc)
+            elif "Solve step by step and give the final numerical answer" in doc:
+                domain_texts["math"].append(doc)
+            elif "Answer this science question" in doc:
+                domain_texts["science"].append(doc)
+            else:
+                domain_texts["instruct"].append(doc)
+
+        srv, log_path = _start_llama_server(bf16_path, port=18920, ctx_size=2048, parallel=4, reasoning_effort="low")
+        try:
+            for dom in ("code", "math", "science", "instruct"):
+                for doc in domain_texts[dom]:
+                    domain_tokens[dom].extend(_tokenize_server(18920, doc, add_special=True))
+            for txt in fw_texts[200:]:
+                domain_texts["fineweb"].append(txt)
+                domain_tokens["fineweb"].extend(_tokenize_server(18920, txt, add_special=True))
+                if len(domain_tokens["fineweb"]) > 640_000:
+                    break
+        except Exception:
+            _stop_llama_server(srv, log_path, dump_tail=True)
+            raise
+        else:
+            _stop_llama_server(srv, log_path, dump_tail=False)
     else:
-        _stop_llama_server(srv, log_path, dump_tail=False)
+        print(f"[apex-prep] Booting BF16 llama-server for {len(rollout_prompts)} multi-domain self-rollouts...", flush=True)
+        t_roll = time.time()
+        srv, log_path = _start_llama_server(bf16_path, port=18920, ctx_size=2048, parallel=32, reasoning_effort="low")
+        try:
+            p_texts = [p for _, p in rollout_prompts]
+            cs, rs, _ = _chat_batch(18920, p_texts, max_tokens=950, concurrency=32, temperature=0.7, top_p=0.95, top_k=64)
+            for (dom, p), c, r in zip(rollout_prompts, cs, rs):
+                full = f"User: {p}\n\nAssistant:\n{r}\n{c}\n" if r else f"User: {p}\n\nAssistant:\n{c}\n"
+                domain_texts[dom].append(full)
+                domain_tokens[dom].extend(_tokenize_server(18920, full, add_special=True))
+
+            for txt in fw_texts[200:]:
+                domain_texts["fineweb"].append(txt)
+                domain_tokens["fineweb"].extend(_tokenize_server(18920, txt, add_special=True))
+                if len(domain_tokens["fineweb"]) > 640_000:
+                    break
+        except Exception:
+            _stop_llama_server(srv, log_path, dump_tail=True)
+            raise
+        else:
+            _stop_llama_server(srv, log_path, dump_tail=False)
 
     seq_len = int(args.seq_len)
     n_train = int(args.cal_seqs)  # default 1024
@@ -348,24 +395,27 @@ def cmd_prep(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    # Write High-SNR 50/50 multi-domain raw text corpus for stock `llama-imatrix --chunks 192 -c 1024`
+    # Write High-SNR 50/50 multi-domain raw text corpus for stock `llama-imatrix`
     im_corpus = out_dir / "imatrix_corpus.txt"
-    onp_texts_head = (
-        domain_texts["code"][: max(1, len(domain_texts["code"]) - 30)]
-        + domain_texts["math"][: max(1, len(domain_texts["math"]) - 20)]
-        + domain_texts["science"][: max(1, len(domain_texts["science"]) - 20)]
-        + domain_texts["instruct"]
-    )
-    fw_texts_head = domain_texts["fineweb"][: max(1, len(domain_texts["fineweb"]) - 40)]
-    interleaved_txt: List[str] = []
-    for i in range(max(len(fw_texts_head), len(onp_texts_head))):
-        if i < len(fw_texts_head):
-            interleaved_txt.append(fw_texts_head[i][:3200])
-        if i < len(onp_texts_head):
-            interleaved_txt.append(onp_texts_head[i][:3200])
-    im_corpus.write_text("\n\n".join(interleaved_txt), encoding="utf-8")
+    if reuse_p and reuse_p.exists():
+        shutil.copy2(reuse_p, im_corpus)
+    else:
+        onp_texts_head = (
+            domain_texts["code"][: max(1, len(domain_texts["code"]) - 30)]
+            + domain_texts["math"][: max(1, len(domain_texts["math"]) - 20)]
+            + domain_texts["science"][: max(1, len(domain_texts["science"]) - 20)]
+            + domain_texts["instruct"]
+        )
+        fw_texts_head = domain_texts["fineweb"][: max(1, len(domain_texts["fineweb"]) - 40)]
+        interleaved_txt: List[str] = []
+        for i in range(max(len(fw_texts_head), len(onp_texts_head))):
+            if i < len(fw_texts_head):
+                interleaved_txt.append(fw_texts_head[i][:3200])
+            if i < len(onp_texts_head):
+                interleaved_txt.append(onp_texts_head[i][:3200])
+        im_corpus.write_text("\n\n".join(interleaved_txt), encoding="utf-8")
 
-    # Compute 192x1024 High-SNR On-Policy imatrix on H200 using stock llama-imatrix!
+    # Compute High-SNR On-Policy imatrix on H200 using stock llama-imatrix!
     im_bin = _find_bin("llama-imatrix")
     im_out = out_dir / "im_apex_onpolicy.gguf"
     t_im = time.time()
@@ -379,7 +429,7 @@ def cmd_prep(args: argparse.Namespace) -> None:
         "-c", "1024",
         "-b", "1024",
         "-ub", "1024",
-        "--output-frequency", "500",
+        "--output-frequency", "32",
     ]
     print(f"[apex-prep] Running stock llama-imatrix ({args.im_chunks}x1024)...", flush=True)
     subprocess.run(im_cmd, check=True)
@@ -1191,32 +1241,33 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
         if n_low > 0:
             w_rms = (w_sq_acc / n_low).sqrt()
-            s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
-            H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
-            norm_awq = norm_cur / s_vec
-            hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
+            cs_ratio = float(((a_rms * w_rms).sum().square() / (a_rms.square().sum() * w_rms.square().sum()).clamp_min(1e-18)).item())
+            if cs_ratio < 0.94:
+                s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
+                H_awq = H_q / (s_vec[:, None] * s_vec[None, :])
+                norm_awq = norm_cur / s_vec
+                hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
 
-            awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
-            awq_sum = 0.0
-            for nm in mat_names:
-                qid = s2_data[nm][0]
-                if qid in SUPPORTED_LDLQ_QTYPES:
-                    W_sc = W_tgts[nm] * s_vec[None, :]
-                    rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
-                    err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
-                    awq_mats[nm] = (rb, wq.to(torch.bfloat16))
-                    awq_sum += err
-                else:
-                    # Un-supported format can't accept s_vec cleanly -> disqualify AWQ
-                    awq_sum = float("inf")
-                    break
+                awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+                awq_sum = 0.0
+                for nm in mat_names:
+                    qid = s2_data[nm][0]
+                    if qid in SUPPORTED_LDLQ_QTYPES:
+                        W_sc = W_tgts[nm] * s_vec[None, :]
+                        rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_awq, qid, damp_frac=damp_frac, use_block_order=True)
+                        err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
+                        awq_mats[nm] = (rb, wq.to(torch.bfloat16))
+                        awq_sum += err
+                    else:
+                        awq_sum = float("inf")
+                        break
 
-            if awq_sum < best_g0_sum * 0.995:
-                use_awq = True
-                chosen_norm = norm_awq
-                chosen_mats = awq_mats
-                final_sum = awq_sum
-                n_awq_wins += 1
+                if awq_sum < best_g0_sum * 0.995:
+                    use_awq = True
+                    chosen_norm = norm_awq
+                    chosen_mats = awq_mats
+                    final_sum = awq_sum
+                    n_awq_wins += 1
 
         # Record accepted patches!
         if use_awq:
@@ -1371,39 +1422,42 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             fd_best_err = min(fd_err, fd_s2_err)
             fd_awq_used = False
 
-            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) with EXACT FP16 row-scaling check!
+            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) when Theorem 6e cs_ratio < 0.95 & non-8D lattice!
             a_rms_d = H_d.diagonal().clamp_min(1e-8).sqrt()
             w_rms_d = fd_bf.float().square().mean(dim=0).sqrt()
-            s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
-            H_d_awq = H_d / (s_d[:, None] * s_d[None, :])
-            fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d_awq, fd_qid, damp_frac=0.02, use_block_order=True)
-            # Apply EXACT FP16 row-scale 1/s_d to fu_raw_win and re-dequantize to measure ZERO-approximation val error!
-            fu_scaled_raw = _scale_ggml_row_scales_inplace(fu_raw_win, fu_qid, fu_bf.shape[0], fu_bf.shape[1], (1.0 / s_d).cpu().numpy())
-            fu_scaled_q = dequantize_blocks_torch(fu_scaled_raw, fu_qid, device=device, out_dtype=torch.bfloat16).reshape(fu_bf.shape)
-            mv_q_awq = torch.cat([
-                F.silu(F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fg_q))
-                * F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fu_scaled_q)
-                for s in range(0, n_val, 4)
-            ], dim=0)
-            fd_err_awq = _val_mse_rel(fd_ldlq_awq, mv_q_awq, fd_bf, mv_bf)
-
+            cs_d = float(((a_rms_d * w_rms_d).sum().square() / (a_rms_d.square().sum() * w_rms_d.square().sum()).clamp_min(1e-18)).item())
+            fd_ldlq_awq = None
+            H_d_awq = None
+            fu_scaled_q = None
+            mv_q_awq = None
+            mv_q_final = mv_q
             n_total_mats += 1
-            if fd_err_awq < fd_best_err * 0.995:
-                fd_awq_used = True
-                fd_best_rb = fd_rb_awq
-                fd_best_w = fd_ldlq_awq.to(torch.bfloat16)
-                fd_best_err = fd_err_awq
-                fu_q = fu_scaled_q
-                patched_tensors[ffn_in_names[1]] = fu_scaled_raw
-                patched_tensors[fd_nm] = fd_rb_awq
-                mv_q_final = mv_q_awq
-                n_ldlq_wins += 1
-                n_awq_wins += 1
-            else:
-                mv_q_final = mv_q
-                if fd_best_rb is not None:
-                    patched_tensors[fd_nm] = fd_best_rb
+            if cs_d < 0.95 and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
+                s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
+                H_d_awq = H_d / (s_d[:, None] * s_d[None, :])
+                fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d_awq, fd_qid, damp_frac=0.02, use_block_order=True)
+                fu_scaled_raw = _scale_ggml_row_scales_inplace(fu_raw_win, fu_qid, fu_bf.shape[0], fu_bf.shape[1], (1.0 / s_d).cpu().numpy())
+                fu_scaled_q = dequantize_blocks_torch(fu_scaled_raw, fu_qid, device=device, out_dtype=torch.bfloat16).reshape(fu_bf.shape)
+                mv_q_awq = torch.cat([
+                    F.silu(F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fg_q))
+                    * F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fu_scaled_q)
+                    for s in range(0, n_val, 4)
+                ], dim=0)
+                fd_err_awq = _val_mse_rel(fd_ldlq_awq, mv_q_awq, fd_bf, mv_bf)
+                if fd_err_awq < fd_best_err * 0.995:
+                    fd_awq_used = True
+                    fd_best_rb = fd_rb_awq
+                    fd_best_w = fd_ldlq_awq.to(torch.bfloat16)
+                    fd_best_err = fd_err_awq
+                    fu_q = fu_scaled_q
+                    patched_tensors[ffn_in_names[1]] = fu_scaled_raw
+                    patched_tensors[fd_nm] = fd_rb_awq
+                    mv_q_final = mv_q_awq
                     n_ldlq_wins += 1
+                    n_awq_wins += 1
+            if not fd_awq_used and fd_best_rb is not None:
+                patched_tensors[fd_nm] = fd_best_rb
+                n_ldlq_wins += 1
 
             # Update residual stream X_bf, X_q after FFN!
             for s in range(0, n_cal, bs_prop):
@@ -1770,6 +1824,7 @@ def main() -> None:
     p1.add_argument("--cal-seqs", type=int, default=1024)
     p1.add_argument("--seq-len", type=int, default=1024)
     p1.add_argument("--im-chunks", type=int, default=192)
+    p1.add_argument("--reuse-corpus", default="")
     p1.set_defaults(func=cmd_prep)
 
     p2a = sub.add_parser("cand-bank")

@@ -1512,13 +1512,14 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         pc: Optional[Dict[str, torch.Tensor]] = None,
         row_chunk: int = 32_768,
         W_bf_ref: Optional[torch.Tensor] = None,
+        force_sb32: bool = False,
     ) -> Tuple[np.ndarray, torch.Tensor, Tuple[float, float, float]]:
-        """Run LDLQ + optional Inversion-Free Asymmetric CDQuant (selecting alpha_asym in {0.0, cdq_alpha} via dual val!)."""
+        """Run LDLQ + optional Inversion-Free Asymmetric CDQuant (selecting alpha_asym via dual val!)."""
         nonlocal n_cdq_wins
         w_eval_ref = W_bf_ref if W_bf_ref is not None else W_bf
         rb0, wq0 = quantize_tensor_ldlq_ggml(
             W_tgt, H_q, qid, damp_frac=damp_frac, use_block_order=True,
-            row_chunk=row_chunk, subblock_ldlq=_use_sb32_for(qid), precomp=pc,
+            row_chunk=row_chunk, subblock_ldlq=(True if force_sb32 else _use_sb32_for(qid)), precomp=pc,
         )
         m0 = _val_mse_domains(wq0, xv_q_in, w_eval_ref, xv_bf_in)
         if cdq_passes <= 0 or qid not in CDQUANT_SUPPORTED_QTYPES:
@@ -1883,7 +1884,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             fd_alpha_qep = 0.0 if cdq_passes > 0 else alpha_qep
             fd_tgt, _ = compute_qep_target(fd_bf, H_d, C_d, alpha_qep=fd_alpha_qep, damp_frac=0.02)
             pc_fd = prepare_ldlq_cholesky(H_d, bsz=256, damp_frac=0.02, use_block_order=True)
-            fd_rb, fd_ldlq, fd_m = _quant_and_cdq(fd_bf, fd_tgt, H_d, C_d, fd_qid, 0.02, mv_q, mv_bf, pc=pc_fd)
+            fd_rb, fd_ldlq, fd_m = _quant_and_cdq(fd_bf, fd_tgt, H_d, C_d, fd_qid, 0.02, mv_q, mv_bf, pc=pc_fd, force_sb32=True)
             fd_err = fd_m[0]
 
             if fd_qid == TYPE_IQ4_XS and fd_s2_qid == TYPE_Q4_K:
@@ -1905,7 +1906,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             mv_q_awq = None
             mv_q_final = mv_q
             n_total_mats += 1
-            probe_fd_awq = (cs_d < 0.88 and (il <= 4 or il >= n_layer - 5 or cs_d < 0.80))
+            probe_fd_awq = (cs_d < 0.88 and (il <= 1 or il >= n_layer - 2))
             if probe_fd_awq and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
                 s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
                 pc_fd_awq = scale_ldlq_cholesky_awq(pc_fd, s_d)
@@ -1921,7 +1922,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 ], dim=0)
                 fd_rb_awq, fd_ldlq_awq, fd_m_awq = _quant_and_cdq(
                     fd_bf * s_d[None, :], fd_tgt * s_d[None, :], H_d_awq, C_d_awq, fd_qid, 0.02,
-                    mv_q_awq, mv_bf, pc=pc_fd_awq, W_bf_ref=fd_bf,
+                    mv_q_awq, mv_bf, pc=pc_fd_awq, W_bf_ref=fd_bf, force_sb32=True,
                 )
                 del H_d_awq, C_d_awq
                 if fd_m_awq[0] < fd_best_m[0] * 0.995 and fd_m_awq[1] <= fd_best_m[1] * 1.002 and fd_m_awq[2] <= fd_best_m[2] * 1.002:

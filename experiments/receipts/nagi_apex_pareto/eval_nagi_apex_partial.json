@@ -1,0 +1,20 @@
+{
+  "label": "nagi_apex",
+  "gguf": "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
+  "math500_ok": 383,
+  "math500_pct": 76.6,
+  "humaneval_ok": 159,
+  "humaneval_pct": 96.95,
+  "mmlu_pro_stem_ok": 166,
+  "mmlu_pro_stem_pct": 83.0,
+  "strict_json_pct": null,
+  "fenced_json_pct": null,
+  "gsm8k_ok": null,
+  "gsm8k_pct": null,
+  "timings_s": {
+    "math500": 600.21,
+    "humaneval": 163.23,
+    "mmlu_pro_stem": 241.14
+  },
+  "wall_s": 1056.12
+}

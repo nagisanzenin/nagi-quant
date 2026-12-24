@@ -1,0 +1,311 @@
+{
+  "stage": "apex_post_rco",
+  "src_gguf": "/results/nagi_apex_pareto_v1/stage3/Muse-Glimmer-1.5-30B-Nagi-Apex-Stage3.gguf",
+  "dst_gguf": "/results/nagi_apex_postrco_v1/Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
+  "best_step": 120,
+  "total_sub_flips": 178,
+  "init_val64": {
+    "kl": {
+      "overall": 0.042707,
+      "fineweb": 0.050076,
+      "code": 0.036561,
+      "math_science": 0.040011
+    },
+    "margin": {
+      "overall": 0.177035,
+      "fineweb": 0.201649,
+      "code": 0.163746,
+      "math_science": 0.160786
+    },
+    "flip_pct": {
+      "overall": 7.087,
+      "fineweb": 9.307,
+      "code": 5.684,
+      "math_science": 5.826
+    },
+    "composite": 0.078114
+  },
+  "final_val64": {
+    "kl": {
+      "overall": 0.037251,
+      "fineweb": 0.045082,
+      "code": 0.030127,
+      "math_science": 0.034977
+    },
+    "margin": {
+      "overall": 0.144276,
+      "fineweb": 0.166985,
+      "code": 0.127289,
+      "math_science": 0.134013
+    },
+    "flip_pct": {
+      "overall": 6.67,
+      "fineweb": 8.684,
+      "code": 5.264,
+      "math_science": 5.66
+    },
+    "composite": 0.066106
+  },
+  "unsloth_val64": {
+    "kl": {
+      "overall": 0.040947,
+      "fineweb": 0.048304,
+      "code": 0.032014,
+      "math_science": 0.041053
+    },
+    "margin": {
+      "overall": 0.154319,
+      "fineweb": 0.174234,
+      "code": 0.124531,
+      "math_science": 0.16021
+    },
+    "flip_pct": {
+      "overall": 7.188,
+      "fineweb": 9.242,
+      "code": 5.455,
+      "math_science": 6.457
+    },
+    "composite": 0.071811
+  },
+  "kl_drop_vs_unsloth_pct": 9.03,
+  "domain_kl_drop_vs_unsloth_pct": {
+    "fineweb": 6.67,
+    "code": 5.89,
+    "math_science": 14.8
+  },
+  "flip_delta_vs_unsloth_pp": -0.518,
+  "strict_pareto_all3": true,
+  "hard_pareto_gate": false,
+  "patch_stats": {
+    "src_bytes": 11491469024,
+    "dst_bytes": 11491469024,
+    "tensors_patched": 730,
+    "patched_total_bytes": 10900487936,
+    "changed_bytes": 62278279,
+    "changed_bytes_pct": 0.5713
+  },
+  "verify_logits": {
+    "ok": true,
+    "matches": 3,
+    "total": 3,
+    "max_lp_diff": 0.0113,
+    "checks": [
+      {
+        "prompt": "The capital of France is",
+        "lcpp_top_id": 13796,
+        "pt_top_id": 13796,
+        "lcpp_lp": -0.4836,
+        "pt_lp_at_lcpp": -0.4723,
+        "abs_lp_diff": 0.0113,
+        "top1_match": true
+      },
+      {
+        "prompt": "def fibonacci(n):\n    if n <= 1:\n  ",
+        "lcpp_top_id": 105436,
+        "pt_top_id": 105436,
+        "lcpp_lp": -0.0059,
+        "pt_lp_at_lcpp": -0.0063,
+        "abs_lp_diff": 0.0003,
+        "top1_match": true
+      },
+      {
+        "prompt": "Solve step by step: What is 17 * 23",
+        "lcpp_top_id": 220,
+        "pt_top_id": 220,
+        "lcpp_lp": -0.4888,
+        "pt_lp_at_lcpp": -0.4871,
+        "abs_lp_diff": 0.0017,
+        "top1_match": true
+      }
+    ]
+  },
+  "smoke": {
+    "ok": true,
+    "content": "391",
+    "reasoning": "What is 17 * 23? Answer with just the number.\n\nWe need just number. 17*23 = 391.\n\nProbably output just 391",
+    "tokens": 43
+  },
+  "history": [
+    {
+      "step": 0,
+      "val64": {
+        "kl": {
+          "overall": 0.042707,
+          "fineweb": 0.050076,
+          "code": 0.036561,
+          "math_science": 0.040011
+        },
+        "margin": {
+          "overall": 0.177035,
+          "fineweb": 0.201649,
+          "code": 0.163746,
+          "math_science": 0.160786
+        },
+        "flip_pct": {
+          "overall": 7.087,
+          "fineweb": 9.307,
+          "code": 5.684,
+          "math_science": 5.826
+        },
+        "composite": 0.078114
+      }
+    },
+    {
+      "step": 20,
+      "train_kl": 0.030915,
+      "val64": {
+        "kl": {
+          "overall": 0.039406,
+          "fineweb": 0.047333,
+          "code": 0.032711,
+          "math_science": 0.036589
+        },
+        "margin": {
+          "overall": 0.160636,
+          "fineweb": 0.187629,
+          "code": 0.143803,
+          "math_science": 0.145076
+        },
+        "flip_pct": {
+          "overall": 6.888,
+          "fineweb": 8.952,
+          "code": 5.655,
+          "math_science": 5.645
+        },
+        "composite": 0.071533
+      },
+      "cum_sub_flips": 0
+    },
+    {
+      "step": 40,
+      "train_kl": 0.071847,
+      "val64": {
+        "kl": {
+          "overall": 0.03815,
+          "fineweb": 0.045969,
+          "code": 0.031623,
+          "math_science": 0.035294
+        },
+        "margin": {
+          "overall": 0.151614,
+          "fineweb": 0.175849,
+          "code": 0.137804,
+          "math_science": 0.136343
+        },
+        "flip_pct": {
+          "overall": 6.777,
+          "fineweb": 8.732,
+          "code": 5.508,
+          "math_science": 5.699
+        },
+        "composite": 0.068473
+      },
+      "cum_sub_flips": 178
+    },
+    {
+      "step": 60,
+      "train_kl": 0.03606,
+      "val64": {
+        "kl": {
+          "overall": 0.037513,
+          "fineweb": 0.045493,
+          "code": 0.030846,
+          "math_science": 0.034604
+        },
+        "margin": {
+          "overall": 0.146562,
+          "fineweb": 0.170172,
+          "code": 0.132119,
+          "math_science": 0.132671
+        },
+        "flip_pct": {
+          "overall": 6.682,
+          "fineweb": 8.732,
+          "code": 5.337,
+          "math_science": 5.567
+        },
+        "composite": 0.066825
+      },
+      "cum_sub_flips": 178
+    },
+    {
+      "step": 80,
+      "train_kl": 0.033608,
+      "val64": {
+        "kl": {
+          "overall": 0.037408,
+          "fineweb": 0.045269,
+          "code": 0.030301,
+          "math_science": 0.035082
+        },
+        "margin": {
+          "overall": 0.145071,
+          "fineweb": 0.168183,
+          "code": 0.128243,
+          "math_science": 0.134164
+        },
+        "flip_pct": {
+          "overall": 6.71,
+          "fineweb": 8.688,
+          "code": 5.371,
+          "math_science": 5.674
+        },
+        "composite": 0.066422
+      },
+      "cum_sub_flips": 178
+    },
+    {
+      "step": 100,
+      "train_kl": 0.028605,
+      "val64": {
+        "kl": {
+          "overall": 0.037372,
+          "fineweb": 0.045234,
+          "code": 0.030249,
+          "math_science": 0.035061
+        },
+        "margin": {
+          "overall": 0.145351,
+          "fineweb": 0.168675,
+          "code": 0.128167,
+          "math_science": 0.134547
+        },
+        "flip_pct": {
+          "overall": 6.682,
+          "fineweb": 8.667,
+          "code": 5.264,
+          "math_science": 5.718
+        },
+        "composite": 0.066442
+      },
+      "cum_sub_flips": 178
+    },
+    {
+      "step": 120,
+      "train_kl": 0.062661,
+      "val64": {
+        "kl": {
+          "overall": 0.037251,
+          "fineweb": 0.045082,
+          "code": 0.030127,
+          "math_science": 0.034977
+        },
+        "margin": {
+          "overall": 0.144276,
+          "fineweb": 0.166985,
+          "code": 0.127289,
+          "math_science": 0.134013
+        },
+        "flip_pct": {
+          "overall": 6.67,
+          "fineweb": 8.684,
+          "code": 5.264,
+          "math_science": 5.66
+        },
+        "composite": 0.066106
+      },
+      "cum_sub_flips": 178
+    }
+  ],
+  "wall_s": 719.37
+}

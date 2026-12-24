@@ -123,3 +123,39 @@ def test_kkt_knapsack_gqa_kv_dominance() -> None:
     assert chosen["blk.0.attn_k.weight"] == TYPE_Q8_0
     assert chosen["blk.0.attn_q.weight"] == TYPE_IQ3_S
     assert tot_b <= 3500
+
+
+def test_plan_pareto_qtypes_protects_early_late_and_stays_smaller() -> None:
+    """Verify Pillar 7 zero-allocation-deficit planner upgrades K/V->Q8_0 while protecting blk.0..5, blk.47..51, output.weight."""
+    from types import SimpleNamespace
+    from nagi_quant.run_apex import plan_pareto_qtypes
+
+    # Synthetic 52-layer Unsloth UD-IQ2_XS-like tensor index
+    tidx = {"token_embd.weight": SimpleNamespace(qtype_id=11, n_elements=202048 * 6656)}
+    tidx["output.weight"] = SimpleNamespace(qtype_id=TYPE_Q4_K, n_elements=202048 * 6656)
+    for il in range(52):
+        for suf, nel, qid in [
+            ("attn_q", 4096 * 6656, TYPE_Q4_K if (il <= 5 or il >= 47) else TYPE_IQ3_S),
+            ("attn_k", 256 * 6656, TYPE_Q4_K),
+            ("attn_v", 256 * 6656, TYPE_Q4_K),
+            ("attn_output", 6656 * 4096, TYPE_Q4_K if (il <= 5 or il >= 47) else TYPE_IQ3_S),
+            ("attn_gate", 4096 * 6656, TYPE_IQ2_S),
+            ("ffn_gate", 19968 * 6656, TYPE_Q4_K if (il <= 5 or il >= 47 or il % 2 == 0) else TYPE_IQ3_XXS),
+            ("ffn_up", 19968 * 6656, TYPE_Q4_K if (il <= 5 or il >= 47 or il % 2 == 0) else TYPE_IQ3_XXS),
+            ("ffn_down", 6656 * 19968, TYPE_Q4_K if (il <= 5 or il >= 47) else TYPE_IQ3_S),
+        ]:
+            tidx[f"blk.{il}.{suf}.weight"] = SimpleNamespace(qtype_id=qid, n_elements=nel)
+
+    plan, info = plan_pareto_qtypes(tidx, n_layer=52, kv_to_q8=True, max_delta_bytes=-16 * 1024 * 1024)
+    # 1. Strictly smaller by >= 16 MiB!
+    assert info["net_delta_bytes"] <= -16 * 1024 * 1024
+    # 2. All 104 K/V upgraded to Q8_0!
+    assert info["n_kv_total_q8"] == 104
+    # 3. ZERO downgrades on blk.0..5, blk.47..51, or output.weight!
+    assert plan["output.weight"] == TYPE_Q4_K
+    for il in list(range(6)) + list(range(47, 52)):
+        for suf in ("attn_q", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
+            nm = f"blk.{il}.{suf}.weight"
+            assert plan[nm] == tidx[nm].qtype_id, f"Protected tensor {nm} was modified!"
+    # 4. Only mid-layer Q4_K -> IQ4_XS donors touched!
+    assert info["n_q4k_to_iq4xs"] > 0

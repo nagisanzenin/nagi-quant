@@ -1087,6 +1087,104 @@ def _scale_ggml_row_scales_inplace(
     raise ValueError(f"Unsupported qtype_id for row scaling: {qtype_id}")
 
 
+def plan_pareto_qtypes(
+    s2_tidx: Mapping[str, Any],
+    n_layer: int = 52,
+    kv_to_q8: bool = True,
+    max_delta_bytes: int = -16 * 1024 * 1024,
+) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    """Build Pillar 7 zero-allocation-deficit qtype plan anchored on SOTA A_U.
+
+    - Keeps `token_embd.weight`, `output.weight`, and all early (`blk.0..5`) & late (`blk.47..51`)
+      layers strictly at or above their A_U precision (zero early/late downgrades!).
+    - When `kv_to_q8=True`, upgrades GQA `attn_k`/`attn_v` tensors to lossless `Q8_0` (Theorem 6d),
+      paid for strictly by converting middle-layer `Q4_K` tensors (`blk.6..46`, closest to mid-depth
+      first) to `IQ4_XS` (`136 B` vs `144 B` per 256 weights; Bennett-optimal normal LUT under LDLQ),
+      guaranteeing `net_delta_bytes <= max_delta_bytes` (strictly smaller than Unsloth `10.7179 GiB`).
+    """
+    lin_names = [nm for nm in _all_418_tensor_names(n_layer) if nm != "token_embd.weight" and nm in s2_tidx]
+    plan: Dict[str, int] = {nm: int(s2_tidx[nm].qtype_id) for nm in lin_names}
+
+    def _nbytes(nm: str, qid: int) -> int:
+        bsz, bbytes = BLOCK_SPECS_ALL[qid]
+        return (int(s2_tidx[nm].n_elements) // bsz) * bbytes
+
+    if not kv_to_q8:
+        return plan, {"kv_to_q8": False, "n_kv_upgraded": 0, "n_q4k_to_iq4xs": 0, "net_delta_bytes": 0}
+
+    def _layer_idx(nm: str) -> int:
+        if nm.startswith("blk."):
+            return int(nm.split(".")[1])
+        return -1
+
+    # Pool of safe middle-layer Q4_K -> IQ4_XS donors (protects blk.0..5, blk.47..51, output.weight, K/V!)
+    donors: List[Tuple[float, int, str, int]] = []
+    for nm in lin_names:
+        il = _layer_idx(nm)
+        if il < 6 or il > n_layer - 6:
+            continue
+        if ".attn_k." in nm or ".attn_v." in nm:
+            continue
+        if plan[nm] == TYPE_Q4_K:
+            saving = _nbytes(nm, TYPE_Q4_K) - _nbytes(nm, TYPE_IQ4_XS)
+            # FFN before attn, middle-most layers first
+            is_attn = 1 if ".attn_" in nm else 0
+            donors.append((abs(il - (n_layer - 1) / 2.0), is_attn, nm, saving))
+    donors.sort(key=lambda x: (x[1], x[0], x[2]))
+
+    # Priority order for K/V -> Q8_0: Global NoPE (il % 4 == 3), early (<=11), late (>=40), then mid
+    kv_cands: List[Tuple[int, int, str, int]] = []
+    for nm in lin_names:
+        if (".attn_k." in nm or ".attn_v." in nm) and plan[nm] != TYPE_Q8_0:
+            il = _layer_idx(nm)
+            cost = _nbytes(nm, TYPE_Q8_0) - _nbytes(nm, plan[nm])
+            if il % 4 == 3 or il <= 5 or il >= n_layer - 6:
+                prio = 0
+            elif il <= 11 or il >= n_layer - 12:
+                prio = 1
+            else:
+                prio = 2
+            kv_cands.append((prio, il, nm, cost))
+    kv_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+
+    net_delta = 0
+    donor_cursor = 0
+    n_q4k_to_iq4xs = 0
+
+    def _free_bytes_until(target_delta: int) -> bool:
+        nonlocal net_delta, donor_cursor, n_q4k_to_iq4xs
+        while net_delta > target_delta and donor_cursor < len(donors):
+            _, _, d_nm, saving = donors[donor_cursor]
+            donor_cursor += 1
+            plan[d_nm] = TYPE_IQ4_XS
+            net_delta -= saving
+            n_q4k_to_iq4xs += 1
+        return net_delta <= target_delta
+
+    # First ensure we meet max_delta_bytes headroom
+    _free_bytes_until(max_delta_bytes)
+
+    n_kv_upgraded = 0
+    for _, _, kv_nm, cost in kv_cands:
+        # Check if remaining donors can cover this upgrade while staying <= max_delta_bytes
+        avail_savings = sum(d[3] for d in donors[donor_cursor:])
+        if net_delta + cost - avail_savings <= max_delta_bytes:
+            plan[kv_nm] = TYPE_Q8_0
+            net_delta += cost
+            n_kv_upgraded += 1
+            ok = _free_bytes_until(max_delta_bytes)
+            assert ok
+
+    return plan, {
+        "kv_to_q8": True,
+        "n_kv_upgraded": n_kv_upgraded,
+        "n_kv_total_q8": sum(1 for nm in lin_names if (".attn_k." in nm or ".attn_v." in nm) and plan[nm] == TYPE_Q8_0),
+        "n_q4k_to_iq4xs": n_q4k_to_iq4xs,
+        "net_delta_bytes": net_delta,
+        "net_delta_mb": round(net_delta / (1024**2), 2),
+    }
+
+
 def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     t0 = time.time()
     # Enable Hopper TF32 Tensor Cores (~15x faster H_d/C_d & Schur GEMMs; cuSOLVER Cholesky stays full IEEE FP32!)
@@ -1119,28 +1217,40 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     val_t = val_bundle["val"]
     val_slices = val_bundle["slices"]
 
-    # Pick n_cal (default 256) strictly balanced 50% FineWeb + 50% On-Policy multi-domain seqs!
-    # In prep_v2, train_t[0..501] alternates [fw, onp] (251 onp at odd idx 1,3,...,501); [502..n_tr-1] is fw.
+    # Plan target qtypes (Pillar 7: zero-allocation-deficit A_U + lossless GQA K/V=Q8_0 paid by mid-layer Q4_K->IQ4_XS!)
+    kv_to_q8 = bool(getattr(args, "kv_to_q8", False))
+    template_bf16 = bool(getattr(args, "template_bf16", False))
+    pareto_fw_tol = float(getattr(args, "pareto_fw_tol", 1.005))
+    awq_norm_thresh = float(getattr(args, "awq_norm_thresh", 0.78))
+    target_qtypes, qplan_info = plan_pareto_qtypes(s2_tidx, n_layer=n_layer, kv_to_q8=kv_to_q8)
+    print(f"[qep-ldlq] Target qtype plan: {qplan_info} (template_bf16={template_bf16}, fw_tol={pareto_fw_tol})", flush=True)
+
+    # Pick n_cal calibration seqs with configurable FineWeb ratio (default 75% FineWeb / 25% On-Policy for Pareto safety!)
     n_tr = train_t["input_ids"].shape[0]
     n_cal = min(int(args.n_cal), n_tr)
+    fw_frac = float(getattr(args, "fw_frac", 0.75))
     onp_pool = list(range(1, min(n_tr, 502), 2))
     fw_pool = list(range(0, min(n_tr, 502), 2)) + list(range(502, n_tr))
-    n_onp_pick = min(len(onp_pool), n_cal // 2)
+    n_fw_pick = min(len(fw_pool), int(round(n_cal * fw_frac)))
+    n_onp_pick = min(len(onp_pool), n_cal - n_fw_pick)
     n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
     cal_idxs = sorted(
-        [onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)]
-        + [fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)]
+        ([onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)] if n_onp_pick > 0 else [])
+        + ([fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)] if n_fw_pick > 0 else [])
     )
     n_cal = len(cal_idxs)
     tr_ids = train_t["input_ids"][cal_idxs]  # (n_cal, T)
-    print(f"[qep-ldlq] Selected {n_cal} balanced calibration seqs (onp={n_onp_pick}, fw={n_fw_pick})", flush=True)
+    print(f"[qep-ldlq] Selected {n_cal} calibration seqs (fw={n_fw_pick} [{100*n_fw_pick/n_cal:.1f}%], onp={n_onp_pick})", flush=True)
 
     val_idxs = []
-    for a, b in val_slices.values():
+    n_val_fw = 0
+    for dom_k, (a, b) in val_slices.items():
         k_d = min(b - a, 6)
+        if dom_k == "fineweb":
+            n_val_fw = k_d
         val_idxs.extend(list(range(a, a + k_d)))
     val_idxs = val_idxs[:16]
-    vl_ids = val_t["input_ids"][val_idxs]  # (16, T)
+    vl_ids = val_t["input_ids"][val_idxs]  # (16, T) -> [:n_val_fw] is FineWeb!
     n_val = vl_ids.shape[0]
     seq_len = tr_ids.shape[1]
 
@@ -1196,23 +1306,36 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     alpha_qep = float(args.alpha_qep)
     bs_prop = 8
     patched_tensors: Dict[str, Tuple[int, np.ndarray]] = {}
-    if use_ovr_special:
+    if use_ovr_special or template_bf16:
         patched_tensors["token_embd.weight"] = (emb_qid, emb_raw)
+    chosen_qids: Dict[str, int] = {}
     layer_stats: List[Dict[str, Any]] = []
     n_ldlq_wins = 0
+    n_iq4xs_wins = 0
+    n_iq4xs_total = 0
     n_awq_wins = 0
     n_total_mats = 0
 
     @torch.no_grad()
-    def _val_mse_rel(W_q: torch.Tensor, Xv_in_q: torch.Tensor, W_bf: torch.Tensor, Xv_in_bf: torch.Tensor) -> float:
-        num = 0.0
-        den = 0.0
+    def _val_mse_split(W_q: torch.Tensor, Xv_in_q: torch.Tensor, W_bf: torch.Tensor, Xv_in_bf: torch.Tensor) -> Tuple[float, float]:
+        """Return (overall_rel_mse, fineweb_rel_mse) across the 16 held-out val seqs (zero extra FLOPs!)."""
+        num_all, den_all = 0.0, 0.0
+        num_fw, den_fw = 0.0, 0.0
         for s in range(0, n_val, 4):
-            yb = F.linear(Xv_in_bf[s : s + 4], W_bf)
-            yq = F.linear(Xv_in_q[s : s + 4], W_q.to(Xv_in_q.dtype))
-            num += float((yq - yb).float().square().sum().item())
-            den += float(yb.float().square().sum().item())
-        return num / max(den, 1e-12)
+            e = min(n_val, s + 4)
+            yb = F.linear(Xv_in_bf[s:e], W_bf)
+            yq = F.linear(Xv_in_q[s:e], W_q.to(Xv_in_q.dtype))
+            diff2 = (yq - yb).float().square()
+            yb2 = yb.float().square()
+            num_all += float(diff2.sum().item())
+            den_all += float(yb2.sum().item())
+            if s < n_val_fw:
+                k_fw = min(e, n_val_fw) - s
+                num_fw += float(diff2[:k_fw].sum().item())
+                den_fw += float(yb2[:k_fw].sum().item())
+        all_rel = num_all / max(den_all, 1e-12)
+        fw_rel = (num_fw / max(den_fw, 1e-12)) if den_fw > 0.0 else all_rel
+        return all_rel, fw_rel
 
     @torch.no_grad()
     def _optimize_coupled_norm_group(
@@ -1224,8 +1347,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         Xv_in_q: torch.Tensor,
         damp_frac: float = 0.01,
     ) -> Tuple[torch.Tensor, Dict[str, Tuple[np.ndarray, torch.Tensor]], Dict[str, Any]]:
-        """Optimize FP32 RMSNorm + coupled matrices with QEP + AWQ Gauge (gamma in {0, 0.25}) + Block-LDLQ."""
-        nonlocal n_ldlq_wins, n_awq_wins, n_total_mats
+        """Optimize FP32 RMSNorm + coupled matrices with Pareto-safe QEP + AWQ Gauge + Block-LDLQ."""
+        nonlocal n_ldlq_wins, n_iq4xs_wins, n_iq4xs_total, n_awq_wins, n_total_mats
         norm_bf = _load_f32_vec(f_bf16, bf16_tidx, norm_name)
         norm_cur = _load_f32_vec(f_s2, s2_tidx, norm_name)
         d_in = norm_bf.shape[0]
@@ -1254,50 +1377,67 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         for nm in mat_names:
             W_tgts[nm], _ = compute_qep_target(W_bfs[nm], H_q, C_cr, alpha_qep=alpha_qep, damp_frac=damp_frac)
         pc_256 = prepare_ldlq_cholesky(H_q, bsz=256, damp_frac=damp_frac, use_block_order=True)
-        pc_32 = prepare_ldlq_cholesky(H_q, bsz=32, damp_frac=damp_frac, use_block_order=True) if any(s2_data[nm][0] == TYPE_Q8_0 for nm in mat_names) else None
+        pc_32 = prepare_ldlq_cholesky(H_q, bsz=32, damp_frac=damp_frac, use_block_order=True) if any(target_qtypes[nm] == TYPE_Q8_0 for nm in mat_names) else None
 
-        # Evaluate Stage2 baseline & gamma=0.0 LDLQ per matrix!
-        s2_errs = {nm: _val_mse_rel(s2_data[nm][2], hv_q, W_bfs[nm], hv_bf) for nm in mat_names}
-        g0_res: Dict[str, Tuple[np.ndarray, torch.Tensor, float]] = {}
+        # Evaluate Stage2/Unsloth baseline & gamma=0.0 LDLQ per matrix (overall + fineweb)!
+        s2_errs = {nm: _val_mse_split(s2_data[nm][2], hv_q, W_bfs[nm], hv_bf) for nm in mat_names}
+        g0_res: Dict[str, Tuple[int, np.ndarray, torch.Tensor, float, float]] = {}
         for nm in mat_names:
-            qid = s2_data[nm][0]
+            qid = target_qtypes[nm]
             if qid in SUPPORTED_LDLQ_QTYPES:
                 pc = pc_32 if qid == TYPE_Q8_0 else pc_256
                 rb, wq = quantize_tensor_ldlq_ggml(W_tgts[nm], H_q, qid, damp_frac=damp_frac, use_block_order=True, subblock_ldlq=True, precomp=pc)
-                err = _val_mse_rel(wq, hv_q, W_bfs[nm], hv_bf)
-                g0_res[nm] = (rb, wq.to(torch.bfloat16), err)
+                err_all, err_fw = _val_mse_split(wq, hv_q, W_bfs[nm], hv_bf)
+                g0_res[nm] = (qid, rb, wq.to(torch.bfloat16), err_all, err_fw)
             else:
-                g0_res[nm] = (s2_data[nm][1], s2_data[nm][2], s2_errs[nm])
+                g0_res[nm] = (s2_data[nm][0], s2_data[nm][1], s2_data[nm][2], s2_errs[nm][0], s2_errs[nm][1])
 
-        # Best un-gauged choice (per-matrix strict min of LDLQ vs Stage2!)
+        # Best un-gauged choice (Pareto FineWeb-safe for same-qtype; budget-mandated target_qid for upgraded/rebalanced tensors!)
         best_g0_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+        best_g0_qids: Dict[str, int] = {}
+        best_g0_won: Dict[str, bool] = {}
         best_g0_sum = 0.0
+        best_g0_fw_sum = 0.0
         for nm in mat_names:
-            if g0_res[nm][2] < s2_errs[nm]:
-                best_g0_mats[nm] = (g0_res[nm][0], g0_res[nm][1])
-                best_g0_sum += g0_res[nm][2]
+            t_qid, rb_g0, wq_g0, e_all, e_fw = g0_res[nm]
+            s2_all, s2_fw = s2_errs[nm]
+            qtype_changed = (t_qid != s2_data[nm][0])
+            pareto_win = (e_all < s2_all) and (e_fw <= s2_fw * pareto_fw_tol)
+            if t_qid == TYPE_IQ4_XS and s2_data[nm][0] == TYPE_Q4_K:
+                n_iq4xs_total += 1
+                if e_all < s2_all:
+                    n_iq4xs_wins += 1
+            if qtype_changed or pareto_win:
+                best_g0_mats[nm] = (rb_g0, wq_g0)
+                best_g0_qids[nm] = t_qid
+                best_g0_won[nm] = (e_all < s2_all)
+                best_g0_sum += e_all
+                best_g0_fw_sum += e_fw
             else:
                 best_g0_mats[nm] = (s2_data[nm][1], s2_data[nm][2])
-                best_g0_sum += s2_errs[nm]
+                best_g0_qids[nm] = s2_data[nm][0]
+                best_g0_won[nm] = False
+                best_g0_sum += s2_all
+                best_g0_fw_sum += s2_fw
 
-        # Test AWQ Cauchy-Schwarz Gauge (gamma=0.25) on FP32 RMSNorm (ZERO error cost on norm!)
+        # Test AWQ Cauchy-Schwarz Gauge (gamma=0.25) on FP32 RMSNorm (only on genuinely spiky norms cs_ratio < awq_norm_thresh!)
         a_rms = H_q.diagonal().clamp_min(1e-8).sqrt()
-        # Joint weight column RMS weighted across matrices in the group (excluding Q8_0 K/V which are already lossless)
         w_sq_acc = torch.zeros(d_in, device=device, dtype=torch.float32)
         n_low = 0
         for nm in mat_names:
-            if s2_data[nm][0] != TYPE_Q8_0:
+            if target_qtypes[nm] != TYPE_Q8_0:
                 w_sq_acc.add_(W_bfs[nm].float().square().mean(dim=0))
                 n_low += 1
         use_awq = False
         chosen_norm = norm_cur
         chosen_mats = best_g0_mats
+        final_qids = best_g0_qids
         final_sum = best_g0_sum
 
         if n_low > 0:
             w_rms = (w_sq_acc / n_low).sqrt()
             cs_ratio = float(((a_rms * w_rms).sum().square() / (a_rms.square().sum() * w_rms.square().sum()).clamp_min(1e-18)).item())
-            if cs_ratio < 0.88:
+            if cs_ratio < awq_norm_thresh:
                 s_vec = compute_awq_gauge(a_rms, w_rms, gamma=0.25, s_min=0.25, s_max=4.0)
                 pc_256_awq = scale_ldlq_cholesky_awq(pc_256, s_vec)
                 pc_32_awq = scale_ldlq_cholesky_awq(pc_32, s_vec) if pc_32 is not None else None
@@ -1305,44 +1445,50 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 hv_q_awq = _rms_norm(Xv_in_q, norm_awq, rms_eps)
 
                 awq_mats: Dict[str, Tuple[np.ndarray, torch.Tensor]] = {}
+                awq_qids: Dict[str, int] = {}
                 awq_sum = 0.0
+                awq_fw_sum = 0.0
                 for nm in mat_names:
-                    qid = s2_data[nm][0]
+                    qid = target_qtypes[nm]
                     if qid in SUPPORTED_LDLQ_QTYPES:
                         W_sc = W_tgts[nm] * s_vec[None, :]
                         pc = pc_32_awq if qid == TYPE_Q8_0 else pc_256_awq
                         rb, wq = quantize_tensor_ldlq_ggml(W_sc, H_q, qid, damp_frac=damp_frac, use_block_order=True, subblock_ldlq=True, precomp=pc)
-                        err = _val_mse_rel(wq, hv_q_awq, W_bfs[nm], hv_bf)
+                        e_all, e_fw = _val_mse_split(wq, hv_q_awq, W_bfs[nm], hv_bf)
                         awq_mats[nm] = (rb, wq.to(torch.bfloat16))
-                        awq_sum += err
+                        awq_qids[nm] = qid
+                        awq_sum += e_all
+                        awq_fw_sum += e_fw
                     else:
                         awq_sum = float("inf")
                         break
 
-                if awq_sum < final_sum * 0.995:
+                if awq_sum < final_sum * 0.995 and awq_fw_sum <= best_g0_fw_sum * 1.003:
                     use_awq = True
                     chosen_norm = norm_awq
                     chosen_mats = awq_mats
+                    final_qids = awq_qids
                     final_sum = awq_sum
                     n_awq_wins += 1
 
-        # Record accepted patches!
+        # Record accepted patches! When template_bf16=True, ALWAYS populate every linear matrix in patched_tensors.
         if use_awq:
             patched_tensors[norm_name] = (TYPE_F32, chosen_norm.detach().cpu().numpy().astype(np.float32).view(np.uint8))
             for nm in mat_names:
-                patched_tensors[nm] = (s2_data[nm][0], chosen_mats[nm][0])
+                patched_tensors[nm] = (final_qids[nm], chosen_mats[nm][0])
+                chosen_qids[nm] = final_qids[nm]
                 n_ldlq_wins += 1
                 n_total_mats += 1
         else:
             for nm in mat_names:
                 n_total_mats += 1
-                if g0_res[nm][2] < s2_errs[nm]:
-                    patched_tensors[nm] = (s2_data[nm][0], g0_res[nm][0])
+                chosen_qids[nm] = final_qids[nm]
+                if best_g0_won[nm]:
                     n_ldlq_wins += 1
-                elif use_ovr_special and nm == "output.weight":
-                    patched_tensors[nm] = (s2_data[nm][0], s2_data[nm][1])
+                if template_bf16 or best_g0_won[nm] or (final_qids[nm] != s2_data[nm][0]) or (use_ovr_special and nm == "output.weight"):
+                    patched_tensors[nm] = (final_qids[nm], chosen_mats[nm][0])
 
-        s2_sum = sum(s2_errs.values())
+        s2_sum = sum(v[0] for v in s2_errs.values())
         info_d = {
             "s2_sum": round(s2_sum, 5),
             "final_sum": round(final_sum, 5),
@@ -1415,19 +1561,30 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
             wo_nm = f"{p}.attn_output.weight"
             wo_bf = _load_bf16_mat(wo_nm)
-            wo_qid, wo_s2_raw, wo_s2 = _load_s2_mat(wo_nm)
-            wo_s2_err = _val_mse_rel(wo_s2, ov_q, wo_bf, ov_bf)
+            wo_s2_qid, wo_s2_raw, wo_s2 = _load_s2_mat(wo_nm)
+            wo_qid = target_qtypes[wo_nm]
+            wo_s2_err, wo_s2_fw = _val_mse_split(wo_s2, ov_q, wo_bf, ov_bf)
             wo_tgt, _ = compute_qep_target(wo_bf, H_o, C_o, alpha_qep=alpha_qep, damp_frac=0.01)
             wo_rb, wo_ldlq = quantize_tensor_ldlq_ggml(wo_tgt, H_o, wo_qid, damp_frac=0.01, use_block_order=True, subblock_ldlq=True)
-            wo_err = _val_mse_rel(wo_ldlq, ov_q, wo_bf, ov_bf)
+            wo_err, wo_fw = _val_mse_split(wo_ldlq, ov_q, wo_bf, ov_bf)
             n_total_mats += 1
-            if wo_err < wo_s2_err:
+            if wo_qid == TYPE_IQ4_XS and wo_s2_qid == TYPE_Q4_K:
+                n_iq4xs_total += 1
+                if wo_err < wo_s2_err:
+                    n_iq4xs_wins += 1
+            wo_accept = (wo_qid != wo_s2_qid) or (wo_err < wo_s2_err and wo_fw <= wo_s2_fw * pareto_fw_tol)
+            if wo_accept:
                 patched_tensors[wo_nm] = (wo_qid, wo_rb)
+                chosen_qids[wo_nm] = wo_qid
                 wo_win = wo_ldlq.to(torch.bfloat16)
-                n_ldlq_wins += 1
+                if wo_err < wo_s2_err:
+                    n_ldlq_wins += 1
             else:
                 wo_win = wo_s2
                 wo_err = wo_s2_err
+                chosen_qids[wo_nm] = wo_s2_qid
+                if template_bf16:
+                    patched_tensors[wo_nm] = (wo_s2_qid, wo_s2_raw)
 
             # Update residual stream X_bf, X_q from cached ob_all, oq_all (0 duplicate attn passes!)
             for s in range(0, n_cal, bs_prop):
@@ -1455,11 +1612,12 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             fu_bf = _load_bf16_mat(ffn_in_names[1])
             fg_q = ffn_mats[ffn_in_names[0]][1]
             fu_raw_win, fu_q = ffn_mats[ffn_in_names[1]]
-            fu_qid = s2_tidx[ffn_in_names[1]].qtype_id
+            fu_qid = chosen_qids[ffn_in_names[1]]
 
             fd_nm = f"{p}.ffn_down.weight"
             fd_bf = _load_bf16_mat(fd_nm)
-            fd_qid, _, fd_s2 = _load_s2_mat(fd_nm)
+            fd_s2_qid, fd_s2_raw, fd_s2 = _load_s2_mat(fd_nm)
+            fd_qid = target_qtypes[fd_nm]
             d_ff = fd_bf.shape[1]
 
             H_d = torch.zeros((d_ff, d_ff), device=device, dtype=torch.float32)
@@ -1485,18 +1643,24 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 for s in range(0, n_val, 4)
             ], dim=0)
 
-            fd_s2_err = _val_mse_rel(fd_s2, mv_q, fd_bf, mv_bf)
+            fd_s2_err, fd_s2_fw = _val_mse_split(fd_s2, mv_q, fd_bf, mv_bf)
             fd_tgt, eff_ad = compute_qep_target(fd_bf, H_d, C_d, alpha_qep=alpha_qep, damp_frac=0.02)
             pc_fd = prepare_ldlq_cholesky(H_d, bsz=256, damp_frac=0.02, use_block_order=True)
             fd_rb, fd_ldlq = quantize_tensor_ldlq_ggml(fd_tgt, H_d, fd_qid, damp_frac=0.02, use_block_order=True, subblock_ldlq=True, precomp=pc_fd)
-            fd_err = _val_mse_rel(fd_ldlq, mv_q, fd_bf, mv_bf)
+            fd_err, fd_fw = _val_mse_split(fd_ldlq, mv_q, fd_bf, mv_bf)
 
-            fd_best_rb = fd_rb if fd_err < fd_s2_err else None
-            fd_best_w = fd_ldlq.to(torch.bfloat16) if fd_err < fd_s2_err else fd_s2
-            fd_best_err = min(fd_err, fd_s2_err)
+            if fd_qid == TYPE_IQ4_XS and fd_s2_qid == TYPE_Q4_K:
+                n_iq4xs_total += 1
+                if fd_err < fd_s2_err:
+                    n_iq4xs_wins += 1
+            fd_accept = (fd_qid != fd_s2_qid) or (fd_err < fd_s2_err and fd_fw <= fd_s2_fw * pareto_fw_tol)
+            fd_best_rb = fd_rb if fd_accept else None
+            fd_best_w = fd_ldlq.to(torch.bfloat16) if fd_accept else fd_s2
+            fd_best_err = fd_err if fd_accept else fd_s2_err
+            fd_best_fw = fd_fw if fd_accept else fd_s2_fw
             fd_awq_used = False
 
-            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) with analytic U_awq = U * s (0 extra 19968x19968 Cholesky!)
+            # Test AWQ Cauchy-Schwarz Gauge on (ffn_up row-scales <-> ffn_down cols) on spiky/boundary layers (early <=16, late >=41, or cs_d < 0.85)
             a_rms_d = H_d.diagonal().clamp_min(1e-8).sqrt()
             w_rms_d = fd_bf.float().square().mean(dim=0).sqrt()
             cs_d = float(((a_rms_d * w_rms_d).sum().square() / (a_rms_d.square().sum() * w_rms_d.square().sum()).clamp_min(1e-18)).item())
@@ -1506,7 +1670,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             mv_q_awq = None
             mv_q_final = mv_q
             n_total_mats += 1
-            if cs_d < 0.92 and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
+            probe_fd_awq = (cs_d < 0.92 and (il <= 16 or il >= n_layer - 11 or cs_d < 0.85))
+            if probe_fd_awq and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
                 s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
                 pc_fd_awq = scale_ldlq_cholesky_awq(pc_fd, s_d)
                 fd_rb_awq, fd_ldlq_awq = quantize_tensor_ldlq_ggml(fd_tgt * s_d[None, :], H_d, fd_qid, damp_frac=0.02, use_block_order=True, subblock_ldlq=True, precomp=pc_fd_awq)
@@ -1517,8 +1682,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     * F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_q, rms_eps), fu_scaled_q)
                     for s in range(0, n_val, 4)
                 ], dim=0)
-                fd_err_awq = _val_mse_rel(fd_ldlq_awq, mv_q_awq, fd_bf, mv_bf)
-                if fd_err_awq < fd_best_err * 0.995:
+                fd_err_awq, fd_fw_awq = _val_mse_split(fd_ldlq_awq, mv_q_awq, fd_bf, mv_bf)
+                if fd_err_awq < fd_best_err * 0.995 and fd_fw_awq <= fd_best_fw * 1.003:
                     fd_awq_used = True
                     fd_best_rb = fd_rb_awq
                     fd_best_w = fd_ldlq_awq.to(torch.bfloat16)
@@ -1526,12 +1691,21 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     fu_q = fu_scaled_q
                     patched_tensors[ffn_in_names[1]] = (fu_qid, fu_scaled_raw)
                     patched_tensors[fd_nm] = (fd_qid, fd_rb_awq)
+                    chosen_qids[fd_nm] = fd_qid
                     mv_q_final = mv_q_awq
-                    n_ldlq_wins += 1
+                    if fd_err_awq < fd_s2_err:
+                        n_ldlq_wins += 1
                     n_awq_wins += 1
-            if not fd_awq_used and fd_best_rb is not None:
-                patched_tensors[fd_nm] = (fd_qid, fd_best_rb)
-                n_ldlq_wins += 1
+            if not fd_awq_used:
+                if fd_best_rb is not None:
+                    patched_tensors[fd_nm] = (fd_qid, fd_best_rb)
+                    chosen_qids[fd_nm] = fd_qid
+                    if fd_err < fd_s2_err:
+                        n_ldlq_wins += 1
+                else:
+                    chosen_qids[fd_nm] = fd_s2_qid
+                    if template_bf16:
+                        patched_tensors[fd_nm] = (fd_s2_qid, fd_s2_raw)
 
             # Update residual stream X_bf, X_q after FFN!
             for s in range(0, n_cal, bs_prop):
@@ -1587,39 +1761,53 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         hv_lm_bf = _rms_norm(Xv_bf, lm_norm_bf, rms_eps)
         hv_lm_q = _rms_norm(Xv_q, lm_norm_cur, rms_eps)
         lm_bf = _load_bf16_mat("output.weight")
-        lm_qid, lm_s2_raw, lm_s2_w = _load_s2_mat("output.weight")
-        lm_s2_err = _val_mse_rel(lm_s2_w, hv_lm_q, lm_bf, hv_lm_bf)
+        lm_s2_qid, lm_s2_raw, lm_s2_w = _load_s2_mat("output.weight")
+        lm_qid = target_qtypes["output.weight"]
+        lm_s2_err, lm_s2_fw = _val_mse_split(lm_s2_w, hv_lm_q, lm_bf, hv_lm_bf)
         a_rms_lm = H_lm.diagonal().clamp_min(1e-8).sqrt()
         w_rms_lm = lm_bf.float().square().mean(dim=0).sqrt()
 
         lm_best_err = lm_s2_err
+        lm_best_fw = lm_s2_fw
         lm_best_rb = lm_s2_raw
         lm_best_norm = lm_norm_cur
-        lm_best_cfg = {"alpha_qep": -1.0, "gamma": 0.0, "qtype": TYPE_NAMES[lm_qid]}
+        lm_best_cfg = {"alpha_qep": -1.0, "gamma": 0.0, "qtype": TYPE_NAMES[lm_s2_qid]}
+        lm_best_qid = lm_s2_qid
         pc_lm = prepare_ldlq_cholesky(H_lm, bsz=256, damp_frac=0.01, use_block_order=True)
-        for a_try in (0.0, 0.50, 0.85):
-            w_tgt_lm, eff_a_lm = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=a_try, damp_frac=0.01)
-            for g_try in (0.0, 0.25):
-                if g_try == 0.0:
-                    pc_try = pc_lm
-                    n_try = lm_norm_cur
-                    hv_try = hv_lm_q
-                    W_try = w_tgt_lm
-                else:
-                    s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=g_try, s_min=0.25, s_max=4.0)
-                    pc_try = scale_ldlq_cholesky_awq(pc_lm, s_lm)
-                    n_try = lm_norm_cur / s_lm
-                    hv_try = _rms_norm(Xv_q, n_try, rms_eps)
-                    W_try = w_tgt_lm * s_lm[None, :]
-                rb_try, wq_try = quantize_tensor_ldlq_ggml(W_try, H_lm, lm_qid, damp_frac=0.01, use_block_order=True, row_chunk=32_768, subblock_ldlq=True, precomp=pc_try)
-                e_try = _val_mse_rel(wq_try, hv_try, lm_bf, hv_lm_bf)
-                print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={a_try:.2f}(eff={eff_a_lm:.2f}) gamma={g_try:.2f} -> val_mse={e_try:.5f} (stock_s2={lm_s2_err:.5f})", flush=True)
-                if e_try < lm_best_err:
+        lm_alphas = (0.0, 0.35, 0.65) if alpha_qep <= 0.40 else (0.0, 0.50, 0.85)
+        best_a_for_awq = lm_alphas[0]
+        if lm_qid in SUPPORTED_LDLQ_QTYPES:
+            for a_try in lm_alphas:
+                w_tgt_lm, eff_a_lm = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=a_try, damp_frac=0.01)
+                rb_try, wq_try = quantize_tensor_ldlq_ggml(w_tgt_lm, H_lm, lm_qid, damp_frac=0.01, use_block_order=True, row_chunk=32_768, subblock_ldlq=True, precomp=pc_lm)
+                e_try, e_fw = _val_mse_split(wq_try, hv_lm_q, lm_bf, hv_lm_bf)
+                print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={a_try:.2f}(eff={eff_a_lm:.2f}) gamma=0.00 -> val_mse={e_try:.5f} fw={e_fw:.5f} (stock_s2={lm_s2_err:.5f}/{lm_s2_fw:.5f})", flush=True)
+                if e_try < lm_best_err and e_fw <= lm_s2_fw * 1.003:
                     lm_best_err = e_try
+                    lm_best_fw = e_fw
                     lm_best_rb = rb_try
-                    lm_best_norm = n_try
-                    lm_best_cfg = {"alpha_qep": a_try, "gamma": g_try, "qtype": TYPE_NAMES[lm_qid]}
+                    lm_best_norm = lm_norm_cur
+                    lm_best_qid = lm_qid
+                    lm_best_cfg = {"alpha_qep": a_try, "gamma": 0.0, "qtype": TYPE_NAMES[lm_qid]}
+                    best_a_for_awq = a_try
                 del wq_try
+            # Test AWQ gamma=0.25 ONLY on the winning alpha (saves 2 redundant 202K-row runs!)
+            w_tgt_lm, _ = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=best_a_for_awq, damp_frac=0.01)
+            s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=0.25, s_min=0.25, s_max=4.0)
+            pc_try = scale_ldlq_cholesky_awq(pc_lm, s_lm)
+            n_try = lm_norm_cur / s_lm
+            hv_try = _rms_norm(Xv_q, n_try, rms_eps)
+            rb_try, wq_try = quantize_tensor_ldlq_ggml(w_tgt_lm * s_lm[None, :], H_lm, lm_qid, damp_frac=0.01, use_block_order=True, row_chunk=32_768, subblock_ldlq=True, precomp=pc_try)
+            e_try, e_fw = _val_mse_split(wq_try, hv_try, lm_bf, hv_lm_bf)
+            print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={best_a_for_awq:.2f} gamma=0.25 -> val_mse={e_try:.5f} fw={e_fw:.5f}", flush=True)
+            if e_try < lm_best_err * 0.998 and e_fw <= lm_best_fw * 1.002:
+                lm_best_err = e_try
+                lm_best_fw = e_fw
+                lm_best_rb = rb_try
+                lm_best_norm = n_try
+                lm_best_qid = lm_qid
+                lm_best_cfg = {"alpha_qep": best_a_for_awq, "gamma": 0.25, "qtype": TYPE_NAMES[lm_qid]}
+            del wq_try
 
         n_total_mats += 1
         if lm_best_err < lm_s2_err:
@@ -1627,11 +1815,13 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             if lm_best_cfg["gamma"] > 0.0:
                 n_awq_wins += 1
                 patched_tensors["output_norm.weight"] = (TYPE_F32, lm_best_norm.detach().cpu().numpy().astype(np.float32).view(np.uint8))
-        patched_tensors["output.weight"] = (lm_qid, lm_best_rb)
+        patched_tensors["output.weight"] = (lm_best_qid, lm_best_rb)
         info_lm = {
-            "qtype": TYPE_NAMES[lm_qid],
+            "qtype": TYPE_NAMES[lm_best_qid],
             "s2_mse": round(lm_s2_err, 5),
+            "s2_fw_mse": round(lm_s2_fw, 5),
             "final_mse": round(lm_best_err, 5),
+            "final_fw_mse": round(lm_best_fw, 5),
             "cut_pct": round(100.0 * (lm_s2_err - lm_best_err) / max(lm_s2_err, 1e-12), 2),
             "best_cfg": lm_best_cfg,
         }
@@ -1646,10 +1836,15 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Assemble Stage3.gguf via bit-exact assemble_mixed_gguf (supports qtype overrides like Q2_K->Q3_K & IQ4_XS->IQ3_S!)
+    # Assemble Stage3.gguf via bit-exact assemble_mixed_gguf (uses clean upstream BF16 metadata when template_bf16=True!)
     stage3_gguf = out_dir / "Muse-Glimmer-1.5-30B-Nagi-Apex-Stage3.gguf"
-    p_stats = assemble_mixed_gguf(stage2_gguf, stage3_gguf, patched_tensors)
-    print(f"[qep-ldlq] Assembled Stage3 GGUF: {p_stats} (wins={n_ldlq_wins}/{n_total_mats}, awq_wins={n_awq_wins})", flush=True)
+    tmpl_src = bf16_path if template_bf16 else stage2_gguf
+    p_stats = assemble_mixed_gguf(tmpl_src, stage3_gguf, patched_tensors)
+    print(
+        f"[qep-ldlq] Assembled Stage3 GGUF: {p_stats} (wins={n_ldlq_wins}/{n_total_mats}, "
+        f"iq4xs_wins={n_iq4xs_wins}/{n_iq4xs_total}, awq_wins={n_awq_wins})",
+        flush=True,
+    )
 
     # Evaluate Stage3 on full 64-seq held-out val!
     s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
@@ -1658,9 +1853,10 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    smoke = _smoke_test_llama_server(stage3_gguf, port=18923)
+    smoke = {"skipped": True} if bool(getattr(args, "skip_smoke", False)) else _smoke_test_llama_server(stage3_gguf, port=18923)
     u_val64 = prep_meta["unsloth_val_64"]
     kl_vs_u = round(100.0 * (u_val64["kl"]["overall"] - s3_val["kl"]["overall"]) / max(1e-9, u_val64["kl"]["overall"]), 2)
+    fw_vs_u = round(100.0 * (u_val64["kl"]["fineweb"] - s3_val["kl"]["fineweb"]) / max(1e-9, u_val64["kl"]["fineweb"]), 2)
     flip_vs_u = round(s3_val["flip_pct"]["overall"] - u_val64["flip_pct"]["overall"], 3)
 
     summary = {
@@ -1668,8 +1864,12 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         "stage2_gguf": str(stage2_gguf),
         "stage3_gguf": str(stage3_gguf),
         "n_cal": n_cal,
+        "fw_frac": fw_frac,
         "alpha_qep": alpha_qep,
+        "qplan_info": qplan_info,
         "ldlq_wins": n_ldlq_wins,
+        "iq4xs_wins": n_iq4xs_wins,
+        "iq4xs_total": n_iq4xs_total,
         "total_mats": n_total_mats,
         "awq_wins": n_awq_wins,
         "lm_head_info": info_lm,
@@ -1677,6 +1877,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         "stage3_val64": s3_val,
         "unsloth_val64": u_val64,
         "kl_drop_vs_unsloth_pct": kl_vs_u,
+        "fineweb_drop_vs_unsloth_pct": fw_vs_u,
         "flip_delta_vs_unsloth_pp": flip_vs_u,
         "smoke": smoke,
         "layer_stats": layer_stats,
@@ -1685,7 +1886,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     (out_dir / "qep_ldlq_summary.json").write_text(json.dumps(summary, indent=2))
     print(
         f"[qep-ldlq] DONE in {summary['wall_s']}s | Stage3 val64={s3_val} | "
-        f"KL vs Unsloth: {kl_vs_u:+.2f}% | Flip vs Unsloth: {flip_vs_u:+.3f}pp",
+        f"KL vs Unsloth: {kl_vs_u:+.2f}% (FW: {fw_vs_u:+.2f}%) | Flip vs Unsloth: {flip_vs_u:+.3f}pp",
         flush=True,
     )
 
@@ -1835,8 +2036,11 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
                 cands[nm] = c
         torch.cuda.empty_cache()
 
-        vb = _eval_model_on_targets(model, val_t, val_slices, device=device, indices=fast_val_idxs, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)["composite"]
+        vb_d = _eval_model_on_targets(model, val_t, val_slices, device=device, indices=fast_val_idxs, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)
+        vb = vb_d["composite"]
+        vb_fw = vb_d["kl"].get("fineweb", vb_d["kl"]["overall"])
         model.train()
+        pareto_guard = bool(getattr(args, "pareto_guard", False))
         for mult in (1.0, 0.33, 0.10):
             alpha_try = 0.25 * mult
             thr, _, _ = global_polyak_threshold(cands, loss_budget=alpha_try * loss_sw)
@@ -1852,22 +2056,27 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
                     rbs.append((mod, rb))
             if fl_try == 0:
                 continue
-            va = _eval_model_on_targets(model, val_t, val_slices, device=device, indices=fast_val_idxs, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)["composite"]
+            va_d = _eval_model_on_targets(model, val_t, val_slices, device=device, indices=fast_val_idxs, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)
+            va = va_d["composite"]
+            va_fw = va_d["kl"].get("fineweb", va_d["kl"]["overall"])
             model.train()
-            if va < vb:
-                print(f"[polyak-sub] step={cur_step} ACCEPTED flips={fl_try} alpha={alpha_try:.3f} fast_comp {vb:.6f}->{va:.6f} ({time.time()-t_sw:.1f}s)", flush=True)
+            fw_ok = (not pareto_guard) or (va_fw <= vb_fw + 0.00015)
+            if va < vb and fw_ok:
+                print(f"[polyak-sub] step={cur_step} ACCEPTED flips={fl_try} alpha={alpha_try:.3f} fast_comp {vb:.6f}->{va:.6f} fw {vb_fw:.6f}->{va_fw:.6f} ({time.time()-t_sw:.1f}s)", flush=True)
                 return fl_try
             for mod, rb in rbs:
                 rollback_subscale_flips(mod, rb)
-            print(f"[polyak-sub] step={cur_step} backtrack alpha={alpha_try:.3f} flips={fl_try} ({vb:.6f}->{va:.6f})", flush=True)
+            print(f"[polyak-sub] step={cur_step} backtrack alpha={alpha_try:.3f} flips={fl_try} ({vb:.6f}->{va:.6f} fw {vb_fw:.6f}->{va_fw:.6f})", flush=True)
         return 0
 
+    pareto_guard = bool(getattr(args, "pareto_guard", False))
     best_score = init_val["composite"]
+    best_fw = init_val["kl"].get("fineweb", init_val["kl"]["overall"])
     best_step = 0
     best_snap = _snap()
     history = [{"step": 0, "val64": init_val}]
     total_sub_flips = 0
-    sweep_steps = {35, 70} if total_steps >= 80 else set()
+    sweep_steps = {30, 60} if total_steps == 80 else ({35, 70} if total_steps >= 80 else set())
     micro_bs = 2
 
     model.train()
@@ -1918,8 +2127,11 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
             model.train()
             history.append({"step": step, "train_kl": round(kl_acc, 6), "val64": vm, "cum_sub_flips": total_sub_flips})
             print(f"[apex-postrco] step={step}/{total_steps+polish_steps} train_kl={kl_acc:.5f} val64={vm}", flush=True)
-            if vm["composite"] < best_score:
+            vm_fw = vm["kl"].get("fineweb", vm["kl"]["overall"])
+            fw_safe = (not pareto_guard) or (vm_fw <= init_val["kl"].get("fineweb", init_val["kl"]["overall"]) + 0.00015 and vm_fw <= best_fw + 0.00035)
+            if vm["composite"] < best_score and fw_safe:
                 best_score = vm["composite"]
+                best_fw = min(best_fw, vm_fw)
                 best_step = step
                 best_snap = _snap()
             if vm["kl"]["overall"] > max(1.5 * init_val["kl"]["overall"], init_val["kl"]["overall"] + 0.03):
@@ -1940,7 +2152,22 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
     smoke = _smoke_test_llama_server(dst_gguf, port=18925)
     u_val64 = prep_meta["unsloth_val_64"]
     kl_vs_u = round(100.0 * (u_val64["kl"]["overall"] - final_val["kl"]["overall"]) / max(1e-9, u_val64["kl"]["overall"]), 2)
+    fw_vs_u = round(100.0 * (u_val64["kl"]["fineweb"] - final_val["kl"]["fineweb"]) / max(1e-9, u_val64["kl"]["fineweb"]), 2)
+    cd_vs_u = round(100.0 * (u_val64["kl"]["code"] - final_val["kl"]["code"]) / max(1e-9, u_val64["kl"]["code"]), 2)
+    ms_vs_u = round(100.0 * (u_val64["kl"]["math_science"] - final_val["kl"]["math_science"]) / max(1e-9, u_val64["kl"]["math_science"]), 2)
     flip_vs_u = round(final_val["flip_pct"]["overall"] - u_val64["flip_pct"]["overall"], 3)
+    strict_pareto_all3 = (
+        final_val["kl"]["fineweb"] < u_val64["kl"]["fineweb"]
+        and final_val["kl"]["code"] < u_val64["kl"]["code"]
+        and final_val["kl"]["math_science"] < u_val64["kl"]["math_science"]
+        and final_val["flip_pct"]["overall"] < u_val64["flip_pct"]["overall"]
+    )
+    hard_pareto_gate = (
+        final_val["kl"]["fineweb"] <= 0.0375
+        and final_val["kl"]["code"] <= 0.0250
+        and final_val["kl"]["math_science"] <= 0.0320
+        and final_val["flip_pct"]["overall"] <= 6.00
+    )
 
     summary = {
         "stage": "apex_post_rco",
@@ -1952,7 +2179,10 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
         "final_val64": final_val,
         "unsloth_val64": u_val64,
         "kl_drop_vs_unsloth_pct": kl_vs_u,
+        "domain_kl_drop_vs_unsloth_pct": {"fineweb": fw_vs_u, "code": cd_vs_u, "math_science": ms_vs_u},
         "flip_delta_vs_unsloth_pp": flip_vs_u,
+        "strict_pareto_all3": strict_pareto_all3,
+        "hard_pareto_gate": hard_pareto_gate,
         "patch_stats": p_stats,
         "verify_logits": verify_res,
         "smoke": smoke,
@@ -1961,9 +2191,90 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
     }
     (out_dir / "post_rco_summary.json").write_text(json.dumps(summary, indent=2))
     print(
-        f"[apex-postrco] DONE in {summary['wall_s']}s | KL vs Unsloth: {kl_vs_u:+.2f}% | Flip vs Unsloth: {flip_vs_u:+.3f}pp",
+        f"[apex-postrco] DONE in {summary['wall_s']}s | KL vs Unsloth: {kl_vs_u:+.2f}% "
+        f"(FW={fw_vs_u:+.2f}%, CD={cd_vs_u:+.2f}%, MS={ms_vs_u:+.2f}%) | "
+        f"Flip: {flip_vs_u:+.3f}pp | strict_pareto={strict_pareto_all3} hard_gate={hard_pareto_gate}",
         flush=True,
     )
+
+
+def cmd_apex_build(args: argparse.Namespace) -> None:
+    """Fused Stage 3 (Pareto QEP+AWQ+LDLQ on A_U+KV_Q8) -> Fail-Fast Gate -> Stage 4 (Pareto Post-RCO) in ONE H200 container."""
+    t0 = time.time()
+    out_dir = Path(args.out)
+    s3_dir = out_dir / "stage3"
+    s3_dir.mkdir(parents=True, exist_ok=True)
+
+    s3_args = argparse.Namespace(
+        out=str(s3_dir),
+        prep_dir=args.prep_dir,
+        stage2_gguf=args.stage2_gguf,
+        embd_out_override="",
+        n_cal=int(args.n_cal),
+        fw_frac=float(args.fw_frac),
+        alpha_qep=float(args.alpha_qep),
+        kv_to_q8=bool(args.kv_to_q8),
+        template_bf16=True,
+        pareto_fw_tol=float(args.pareto_fw_tol),
+        awq_norm_thresh=float(args.awq_norm_thresh),
+        skip_smoke=True,
+    )
+    cmd_qep_ldlq(s3_args)
+
+    s3_sum = json.loads((s3_dir / "qep_ldlq_summary.json").read_text())
+    s3_val = s3_sum["stage3_val64"]
+    u_val = s3_sum["unsloth_val64"]
+    s3_pareto_ok = (
+        s3_val["kl"]["fineweb"] < u_val["kl"]["fineweb"]
+        and s3_val["kl"]["code"] < u_val["kl"]["code"]
+        and s3_val["kl"]["math_science"] < u_val["kl"]["math_science"]
+        and s3_val["kl"]["fineweb"] < 0.0455
+    )
+    print(f"[apex-build] Stage 3 Gate: pareto_ok={s3_pareto_ok} s3_val={s3_val['kl']}", flush=True)
+    if not s3_pareto_ok:
+        summary = {"stage": "apex_build", "aborted_after_stage3": True, "stage3": s3_sum, "wall_s": round(time.time() - t0, 2)}
+        (out_dir / "build_summary.json").write_text(json.dumps(summary, indent=2))
+        print("[apex-build] FAIL-FAST ABORT after Stage 3 (did not pass Pareto gate) — saved Stage 4 budget!", flush=True)
+        return
+
+    s3_gguf = Path(s3_sum["stage3_gguf"])
+    s4_args = argparse.Namespace(
+        out=str(out_dir),
+        prep_dir=args.prep_dir,
+        src_gguf=str(s3_gguf),
+        dst_name=args.dst_name,
+        steps=int(args.steps),
+        polish_steps=int(args.polish_steps),
+        grad_accum=int(args.grad_accum),
+        lr_scale=float(args.lr_scale),
+        lr_norm=float(args.lr_norm),
+        lambda_margin=float(args.lambda_margin),
+        margin_cap=float(args.margin_cap),
+        sweep_seqs=int(args.sweep_seqs),
+        pareto_guard=True,
+    )
+    cmd_post_rco(s4_args)
+
+    # Remove intermediate stage3 GGUF (10.7 GB) after final verified GGUF is exported to save Volume storage!
+    s4_sum = json.loads((out_dir / "post_rco_summary.json").read_text())
+    final_gguf = Path(s4_sum["dst_gguf"])
+    if final_gguf.exists() and final_gguf.stat().st_size > 10 * (1024**3) and s3_gguf.exists():
+        s3_gguf.unlink()
+        print(f"[apex-build] Cleaned intermediate {s3_gguf.name} (final verified {final_gguf.name} persisted).", flush=True)
+
+    build_sum = {
+        "stage": "apex_build",
+        "aborted_after_stage3": False,
+        "dst_gguf": str(final_gguf),
+        "stage3_val64": s3_val,
+        "final_val64": s4_sum["final_val64"],
+        "unsloth_val64": u_val,
+        "strict_pareto_all3": s4_sum["strict_pareto_all3"],
+        "hard_pareto_gate": s4_sum["hard_pareto_gate"],
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "build_summary.json").write_text(json.dumps(build_sum, indent=2))
+    print(f"[apex-build] COMPLETE in {build_sum['wall_s']}s!", flush=True)
 
 
 def main() -> None:
@@ -2001,8 +2312,14 @@ def main() -> None:
     p3.add_argument("--prep-dir", required=True)
     p3.add_argument("--stage2-gguf", required=True)
     p3.add_argument("--embd-out-override", default="")
-    p3.add_argument("--n-cal", type=int, default=256)
-    p3.add_argument("--alpha-qep", type=float, default=0.50)
+    p3.add_argument("--n-cal", type=int, default=160)
+    p3.add_argument("--fw-frac", type=float, default=0.75)
+    p3.add_argument("--alpha-qep", type=float, default=0.35)
+    p3.add_argument("--kv-to-q8", action="store_true")
+    p3.add_argument("--template-bf16", action="store_true")
+    p3.add_argument("--pareto-fw-tol", type=float, default=1.005)
+    p3.add_argument("--awq-norm-thresh", type=float, default=0.78)
+    p3.add_argument("--skip-smoke", action="store_true")
     p3.set_defaults(func=cmd_qep_ldlq)
 
     p4 = sub.add_parser("post-rco")
@@ -2010,15 +2327,37 @@ def main() -> None:
     p4.add_argument("--prep-dir", required=True)
     p4.add_argument("--src-gguf", required=True)
     p4.add_argument("--dst-name", default="Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf")
-    p4.add_argument("--steps", type=int, default=120)
-    p4.add_argument("--polish-steps", type=int, default=20)
+    p4.add_argument("--steps", type=int, default=80)
+    p4.add_argument("--polish-steps", type=int, default=16)
     p4.add_argument("--grad-accum", type=int, default=4)
-    p4.add_argument("--lr-scale", type=float, default=3e-4)
-    p4.add_argument("--lr-norm", type=float, default=1e-4)
+    p4.add_argument("--lr-scale", type=float, default=2e-4)
+    p4.add_argument("--lr-norm", type=float, default=7e-5)
     p4.add_argument("--lambda-margin", type=float, default=0.20)
     p4.add_argument("--margin-cap", type=float, default=2.0)
     p4.add_argument("--sweep-seqs", type=int, default=16)
+    p4.add_argument("--pareto-guard", action="store_true")
     p4.set_defaults(func=cmd_post_rco)
+
+    pb = sub.add_parser("apex-build")
+    pb.add_argument("--out", required=True)
+    pb.add_argument("--prep-dir", required=True)
+    pb.add_argument("--stage2-gguf", required=True)
+    pb.add_argument("--dst-name", default="Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf")
+    pb.add_argument("--n-cal", type=int, default=160)
+    pb.add_argument("--fw-frac", type=float, default=0.75)
+    pb.add_argument("--alpha-qep", type=float, default=0.35)
+    pb.add_argument("--kv-to-q8", action="store_true")
+    pb.add_argument("--pareto-fw-tol", type=float, default=1.005)
+    pb.add_argument("--awq-norm-thresh", type=float, default=0.78)
+    pb.add_argument("--steps", type=int, default=80)
+    pb.add_argument("--polish-steps", type=int, default=16)
+    pb.add_argument("--grad-accum", type=int, default=4)
+    pb.add_argument("--lr-scale", type=float, default=2e-4)
+    pb.add_argument("--lr-norm", type=float, default=7e-5)
+    pb.add_argument("--lambda-margin", type=float, default=0.20)
+    pb.add_argument("--margin-cap", type=float, default=2.0)
+    pb.add_argument("--sweep-seqs", type=int, default=16)
+    pb.set_defaults(func=cmd_apex_build)
 
     args = ap.parse_args()
     args.func(args)

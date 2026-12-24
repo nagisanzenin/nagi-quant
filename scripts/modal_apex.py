@@ -86,6 +86,9 @@ def _exec_bounded(job: str, bundle_b64: str, cmd: str, work_s: int, hw_label: st
         **os.environ,
         "PYTHONUNBUFFERED": "1",
         "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+        "OMP_NUM_THREADS": "4",
+        "OPENBLAS_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
         "LD_LIBRARY_PATH": "/app:" + os.environ.get("LD_LIBRARY_PATH", ""),
         "PYTHONPATH": str(root / "src"),
         "OUT": str(out),
@@ -254,10 +257,48 @@ def apex_post_rco(
     image=spin_image,
     gpu="H200",
     cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=2040,
+    startup_timeout=120,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def apex_build(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    stage2_gguf: str,
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
+    n_cal: int = 160,
+    fw_frac: float = 0.75,
+    alpha_qep: float = 0.35,
+    kv_to_q8: bool = True,
+    steps: int = 80,
+    polish_steps: int = 16,
+) -> Dict[str, object]:
+    kv_flag = " --kv-to-q8" if kv_to_q8 else ""
+    cmd = (
+        f"python -m nagi_quant.run_apex apex-build --out $OUT --prep-dir /results/{prep_dir} "
+        f"--stage2-gguf '{stage2_gguf}' --dst-name '{dst_name}' --n-cal {n_cal} --fw-frac {fw_frac} "
+        f"--alpha-qep {alpha_qep}{kv_flag} --steps {steps} --polish-steps {polish_steps} "
+        f"--grad-accum 4 --lr-scale 2e-4 --lr-norm 7e-5 --lambda-margin 0.20 --margin-cap 2.0 --sweep-seqs 16"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 1920, "H200-4c-48G-apex-build")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
     memory=32768,
     volumes={"/results": vol},
-    timeout=1180,
-    startup_timeout=90,
+    timeout=1160,
+    startup_timeout=60,
     retries=0,
     max_containers=1,
     min_containers=0,
@@ -270,7 +311,7 @@ def apex_eval(job: str, bundle_b64: str, specs: str, reasoning_effort: str = "lo
         f"python -m nagi_quant.run_post_rco eval --out $OUT --cache /results/cache "
         f"--specs '{specs}' --reasoning-effort {reasoning_effort}"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 1120, "H200-4c-32G-apex-eval")
+    return _exec_bounded(job, bundle_b64, cmd, 1110, "H200-4c-32G-apex-eval")
 
 
 @app.local_entrypoint()
@@ -290,11 +331,16 @@ def main(
     target_gib: float = 10.65,
     evo_seconds: float = 660.0,
     max_gens: int = 180,
-    n_cal: int = 256,
-    alpha_qep: float = 0.50,
+    n_cal: int = 160,
+    fw_frac: float = 0.75,
+    alpha_qep: float = 0.35,
+    kv_to_q8: bool = True,
     embd_out_override: str = "",
-    steps: int = 100,
-    polish_steps: int = 20,
+    steps: int = 80,
+    polish_steps: int = 16,
+    repo_id: str = "",
+    path_in_repo: str = "",
+    readme_file: str = "",
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
@@ -316,6 +362,12 @@ def main(
         res = apex_post_rco.remote(
             job=job, bundle_b64=b64, prep_dir=prep_dir, src_gguf=src_gguf,
             dst_name=dst_name, steps=steps, polish_steps=polish_steps,
+        )
+    elif action == "build":
+        res = apex_build.remote(
+            job=job, bundle_b64=b64, prep_dir=prep_dir, stage2_gguf=stage2_gguf,
+            dst_name=dst_name, n_cal=n_cal, fw_frac=fw_frac, alpha_qep=alpha_qep,
+            kv_to_q8=kv_to_q8, steps=steps, polish_steps=polish_steps,
         )
     elif action == "eval":
         res = apex_eval.remote(job=job, bundle_b64=b64, specs=specs)

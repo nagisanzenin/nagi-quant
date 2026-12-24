@@ -20,6 +20,8 @@ library_name: gguf
 
 Stock `llama.cpp` GGUF quantizations of [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (`27.855B` text parameters, 52 layers, 2-KV-head GQA), built with **zero GGUF format changes** for drop-in use in unmodified `llama.cpp`, `llama-server`, Ollama, and LM Studio.
 
+![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](assets/benchmark_iq2_xxs.png)
+
 ## Available Quantizations
 
 | File | Exact Size | Effective BPW | Target VRAM | Highlights |

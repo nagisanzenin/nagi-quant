@@ -1274,12 +1274,11 @@ def cdquant_refine_ggml(
                         da = a_new - a_old
                         dL = da.square() * denom - 2.0 * da * (R_b[:, ls0:ls1] * qs).sum(dim=-1)
                         acc = dL < -1e-12
-                        if acc.any():
-                            da_eff = torch.where(acc, da, torch.zeros_like(da))
-                            ls[:, b, s] = torch.where(acc, ls_new, ls[:, b, s])
-                            dq = da_eff[:, None] * qs
-                            Q[:, c0 + ls0 : c0 + ls1].add_(dq)
-                            R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
+                        da_eff = torch.where(acc, da, torch.zeros_like(da))
+                        ls[:, b, s] = torch.where(acc, ls_new, ls[:, b, s])
+                        dq = da_eff[:, None] * qs
+                        Q[:, c0 + ls0 : c0 + ls1].add_(dq)
+                        R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
                     U_b = ls[:, b, :].repeat_interleave(32, dim=-1) * Q_u[:, b, :]
                     UH = U_b @ H_bb
                     denom_d = (UH * U_b).sum(dim=-1)
@@ -1289,11 +1288,10 @@ def cdquant_refine_ggml(
                     dd = d_new - d[:, b]
                     dL_d = dd.square() * denom_d - 2.0 * dd * (R_b * U_b).sum(dim=-1)
                     acc_d = dL_d < -1e-12
-                    if acc_d.any():
-                        dd_eff = torch.where(acc_d, dd, torch.zeros_like(dd))
-                        d[:, b] = torch.where(acc_d, d_new, d[:, b])
-                        dq = dd_eff[:, None] * U_b
-                        Q[:, c0:c1].add_(dq)
+                    dd_eff = torch.where(acc_d, dd, torch.zeros_like(dd))
+                    d[:, b] = torch.where(acc_d, d_new, d[:, b])
+                    dq = dd_eff[:, None] * U_b
+                    Q[:, c0:c1].add_(dq)
                     # ONE exact BLAS-3 global residual update per 256-col super-block!
                     dQ_blk = Q[:, c0:c1] - Q_b_start
                     R.addmm_(dQ_blk, H_obj[c0:c1, :], alpha=-1.0)
@@ -1384,12 +1382,11 @@ def cdquant_refine_ggml(
                     da = a_new - a_old
                     dL = da.square() * denom - 2.0 * da * (R_b[:, ls0:ls1] * qs).sum(dim=-1)
                     acc = dL < -1e-12
-                    if acc.any():
-                        da_eff = torch.where(acc, da, torch.zeros_like(da))
-                        ls[:, b, s] = torch.where(acc, ls_new, ls[:, b, s])
-                        dq = da_eff[:, None] * qs
-                        Q[:, c0 + ls0 : c0 + ls1].add_(dq)
-                        R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
+                    da_eff = torch.where(acc, da, torch.zeros_like(da))
+                    ls[:, b, s] = torch.where(acc, ls_new, ls[:, b, s])
+                    dq = da_eff[:, None] * qs
+                    Q[:, c0 + ls0 : c0 + ls1].add_(dq)
+                    R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
 
                 # Step B: Exact Full-H_tt (8x8 / 4x4) Top-K Tuple Coordinate Sweep
                 db_all = (d[:, b : b + 1] * _cf(ls[:, b, :])).repeat_interleave(tup_per_sub, dim=-1)
@@ -1422,13 +1419,12 @@ def cdquant_refine_ggml(
                         best_u = cand_u[row_arange, best_k]
                         best_q = cand_q[row_arange, best_k]
                         acc = valid_db & (best_val < cur_val - 1e-12)
-                        if acc.any():
-                            g_arr[:, b, t] = torch.where(acc, best_g, g_arr[:, b, t])
-                            s_neg_arr[:, b, t] = torch.where(acc[:, None], s_neg_c, s_neg_arr[:, b, t])
-                            dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
-                            Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
-                            Q[:, ts:te].add_(dq)
-                            R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
+                        g_arr[:, b, t] = torch.where(acc, best_g, g_arr[:, b, t])
+                        s_neg_arr[:, b, t] = torch.where(acc[:, None], s_neg_c, s_neg_arr[:, b, t])
+                        dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
+                        Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
+                        Q[:, ts:te].add_(dq)
+                        R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
 
                     elif qtype_id in (TYPE_IQ2_XXS, TYPE_IQ2_XS):
                         w_pos = torch.where(db[:, None] >= 0.0, w_eff, -w_eff)
@@ -1458,15 +1454,14 @@ def cdquant_refine_ggml(
                         best_u = grid[best_g] * ksigns_pm1[best_sidx.long()]
                         best_q = db[:, None] * best_u
                         acc = valid_db & (best_val < cur_val - 1e-12)
-                        if acc.any():
-                            g_arr[:, b, t] = torch.where(acc, best_g, g_arr[:, b, t])
-                            s_arr[:, b, t] = torch.where(acc, best_sidx, s_arr[:, b, t])
-                            dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
-                            Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
-                            Q[:, ts:te].add_(dq)
-                            R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
+                        g_arr[:, b, t] = torch.where(acc, best_g, g_arr[:, b, t])
+                        s_arr[:, b, t] = torch.where(acc, best_sidx, s_arr[:, b, t])
+                        dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
+                        Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
+                        Q[:, ts:te].add_(dq)
+                        R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
 
-                    else:  # IQ3_XXS: exact 16 parity-valid 8D (4+4) candidates under full 8x8 H_tt!
+                    else:  # IQ3_XXS: exact 16 parity-valid 8D (4+4) candidates under full 8x8 H_tt (ZERO CPU-GPU syncs!)
                         w_pos = torch.where(db[:, None] >= 0.0, w_eff, -w_eff)
                         neg = w_pos < 0.0
                         odd = (neg.sum(dim=1) & 1).bool()
@@ -1484,9 +1479,9 @@ def cdquant_refine_ggml(
                             ev_idx.append(ei)
                             min_raw, mj = (ya_h[:, None, :] * grid[None, :, :]).min(dim=-1)
                             sc_o = sc_e + (4.0 * db_a)[:, None] * min_raw
-                            _, oi = torch.topk(sc_o, k=k4, dim=-1, largest=False)
-                            od_idx.append(oi)
-                            od_j.append(mj.gather(1, oi))
+                            _, oi_k = torch.topk(sc_o, k=k4, dim=-1, largest=False)
+                            od_idx.append(oi_k)
+                            od_j.append(mj.gather(1, oi_k))
 
                         g0_ev = ev_idx[0][:, :, None].expand(M, k4, k4).reshape(M, 16)
                         g1_ev = ev_idx[1][:, None, :].expand(M, k4, k4).reshape(M, 16)
@@ -1515,16 +1510,15 @@ def cdquant_refine_ggml(
                         best_u = torch.cat([grid[best_g0], grid[best_g1]], dim=-1) * ksigns_pm1[best_sidx.long()]
                         best_q = db[:, None] * best_u
                         acc = valid_db & (best_val < cur_val - 1e-12)
-                        if acc.any():
-                            g_arr[:, b, 2 * t] = torch.where(acc, best_g0, g_arr[:, b, 2 * t])
-                            g_arr[:, b, 2 * t + 1] = torch.where(acc, best_g1, g_arr[:, b, 2 * t + 1])
-                            s_arr[:, b, t] = torch.where(acc, best_sidx, s_arr[:, b, t])
-                            dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
-                            Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
-                            Q[:, ts:te].add_(dq)
-                            R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
+                        g_arr[:, b, 2 * t] = torch.where(acc, best_g0, g_arr[:, b, 2 * t])
+                        g_arr[:, b, 2 * t + 1] = torch.where(acc, best_g1, g_arr[:, b, 2 * t + 1])
+                        s_arr[:, b, t] = torch.where(acc, best_sidx, s_arr[:, b, t])
+                        dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
+                        Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
+                        Q[:, ts:te].add_(dq)
+                        R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
 
-                # Step C: Exact global-H FP16 super-scale d polish
+                # Step C: Exact global-H FP16 super-scale d polish (ZERO CPU-GPU sync!)
                 U_b = _cf(ls[:, b, :]).repeat_interleave(sub_w, dim=-1) * Q_u[:, b, :]
                 UH = U_b @ H_bb
                 denom_d = (UH * U_b).sum(dim=-1)
@@ -1534,11 +1528,10 @@ def cdquant_refine_ggml(
                 dd = d_new - d[:, b]
                 dL_d = dd.square() * denom_d - 2.0 * dd * (R_b * U_b).sum(dim=-1)
                 acc_d = dL_d < -1e-12
-                if acc_d.any():
-                    dd_eff = torch.where(acc_d, dd, torch.zeros_like(dd))
-                    d[:, b] = torch.where(acc_d, d_new, d[:, b])
-                    dq = dd_eff[:, None] * U_b
-                    Q[:, c0:c1].add_(dq)
+                dd_eff = torch.where(acc_d, dd, torch.zeros_like(dd))
+                d[:, b] = torch.where(acc_d, d_new, d[:, b])
+                dq = dd_eff[:, None] * U_b
+                Q[:, c0:c1].add_(dq)
 
                 # ONE exact BLAS-3 global residual update per 256-col super-block!
                 dQ_blk = Q[:, c0:c1] - Q_b_start

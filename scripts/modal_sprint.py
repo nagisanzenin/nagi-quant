@@ -382,8 +382,8 @@ def sprint_compile_cdq_xxs(
     stage2_gguf: str,
     dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
     n_cal: int = 768,
-    cdq_passes: int = 2,
-    cdq_alpha: float = 0.35,
+    cdq_passes: int = 1,
+    cdq_alpha: float = 0.30,
     alpha_qep: float = 0.20,
 ) -> Dict[str, object]:
     cmd = (

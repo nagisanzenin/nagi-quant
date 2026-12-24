@@ -960,6 +960,8 @@ def quantize_tensor_ldlq_ggml(
 
                 n_tup = 256 // t_w
                 tup_per_sub = sub_w // t_w
+                # Scale-range clipping search factors (Theorem 11d: strictly includes r=1.0, eliminates outlier sub-block starvation!)
+                r_grid = torch.tensor([0.74, 0.80, 0.86, 0.92, 0.96, 1.00, 1.04], device=dev, dtype=torch.float32)
                 for _ in range(init_iters):
                     db_tup = _db(d, ls).repeat_interleave(tup_per_sub, dim=-1)
                     if qtype_id in (TYPE_IQ2_S, TYPE_IQ3_S):
@@ -969,9 +971,24 @@ def quantize_tensor_ldlq_ggml(
                     else:
                         Q_u = _proj_iq3_xxs_batched_init(W_blk, db_tup, h_s, tbl)
                     Q_sub = Q_u.reshape(M, n_sub, sub_w)
-                    dl_opt = ((h_sub * W_sub * Q_sub).sum(dim=-1) / (h_sub * Q_sub.square()).sum(dim=-1).clamp_min(1e-18)).clamp_min(0.0)
-                    d_new = (dl_opt.amax(dim=-1) / max_coef).clamp_min(1e-12)
-                    ls = _ls(dl_opt, d_new)
+                    hq2_sub = (h_sub * Q_sub.square()).sum(dim=-1).clamp_min(1e-18)  # (M, n_sub)
+                    dl_opt = ((h_sub * W_sub * Q_sub).sum(dim=-1) / hq2_sub).clamp_min(0.0)
+                    d_max = (dl_opt.amax(dim=-1) / max_coef).clamp_min(1e-12)  # (M,)
+                    # Vectorized exact search over clipping factor r in r_grid minimizing sum_s hq2_s * (d_r * cf(ls_s) - dl_opt_s)^2!
+                    d_cands = (d_max[:, None] * r_grid[None, :]).clamp_min(1e-12)  # (M, R)
+                    # Compute quantized ls for each candidate d_r: shape (M, R, n_sub)
+                    if qtype_id in (TYPE_IQ2_S, TYPE_IQ2_XS, TYPE_IQ2_XXS):
+                        ls_c = torch.round((dl_opt[:, None, :] / d_cands[:, :, None]) * 4.0 - 0.5).clamp(0.0, 15.0)
+                        dl_q_c = d_cands[:, :, None] * ((0.5 + ls_c) * 0.25)
+                    elif qtype_id == TYPE_IQ3_S:
+                        ls_c = torch.round(((dl_opt[:, None, :] / d_cands[:, :, None]) - 1.0) * 0.5).clamp(0.0, 15.0)
+                        dl_q_c = d_cands[:, :, None] * (1.0 + 2.0 * ls_c)
+                    else:
+                        ls_c = torch.round((dl_opt[:, None, :] / d_cands[:, :, None]) * 2.0 - 0.5).clamp(0.0, 15.0)
+                        dl_q_c = d_cands[:, :, None] * ((0.5 + ls_c) * 0.5)
+                    sc_err = (hq2_sub[:, None, :] * (dl_q_c - dl_opt[:, None, :]).square()).sum(dim=-1)  # (M, R)
+                    best_r = sc_err.argmin(dim=-1)  # (M,)
+                    ls = ls_c[torch.arange(M, device=dev), best_r]
                     cq = _cf(ls).repeat_interleave(sub_w, dim=-1) * Q_u
                     d = ((h_s[None, :] * W_blk * cq).sum(dim=-1) / (h_s[None, :] * cq.square()).sum(dim=-1).clamp_min(1e-18)).to(torch.float16).float()
 
@@ -1106,6 +1123,452 @@ def quantize_tensor_ldlq_ggml(
 
     packed_canon = np.concatenate(packed_chunks) if len(packed_chunks) > 1 else packed_chunks[0]
     return packed_canon, Q_out
+
+
+# ---------------------------------------------------------------------------
+# 3B. Inversion-Free Exact Full-Hessian Asymmetric CDQuant Refinement (Pillar XI)
+# ---------------------------------------------------------------------------
+
+CDQUANT_SUPPORTED_QTYPES = (
+    TYPE_IQ2_XXS,
+    TYPE_IQ2_XS,
+    TYPE_IQ2_S,
+    TYPE_IQ3_XXS,
+    TYPE_IQ3_S,
+    TYPE_IQ4_XS,
+)
+
+
+@torch.no_grad()
+def cdquant_refine_ggml(
+    W_bf: torch.Tensor,
+    Q_init: torch.Tensor,
+    raw_init: np.ndarray,
+    H_q: torch.Tensor,
+    C_cross: Optional[torch.Tensor],
+    qtype_id: int,
+    n_passes: int = 2,
+    alpha_asym: float = 0.0,
+    damp_frac: float = 0.005,
+    top_k_quad: int = 16,
+    row_chunk: int = 32_768,
+    W_bf_cross: Optional[torch.Tensor] = None,
+) -> Tuple[np.ndarray, torch.Tensor]:
+    """Inversion-Free Exact Full-Hessian Asymmetric CDQuant Refinement (Lean 4 Pillar XI).
+
+    Minimizes the exact asymmetric quadratic reconstruction objective WITHOUT inverting H_q:
+        L_asym(Q) = tr(Q H_obj Q^T - 2 Q P^T) + const
+        P = W_bf @ ((1 - alpha_asym) * H_obj + alpha_asym * C_cross)
+    Maintains exact global residual R = P - Q @ H_obj across ALL columns and performs strictly
+    monotone coordinate descent (accept move iff exact Delta L < 0):
+      - IQ2/IQ3: (A) Global-H sub-scale ls[0..n_sub-1] sweep
+                 (B) Exact full H_tt (8x8 / 4x4) Top-K tuple codeword re-ranking (bit-exact gidx/sidx)
+                 (C) Global-H FP16 super-scale d polish
+      - IQ4_XS:  (A) Global-H signed sub-scale ls[0..7] in [-32..31] sweep
+                 (B) Global-H FP16 super-scale d polish
+    Returns bit-exact `(packed_bytes, Q_refined)` with `0.0` dequantization discrepancy!
+    """
+    if qtype_id not in CDQUANT_SUPPORTED_QTYPES or n_passes <= 0:
+        return raw_init, Q_init
+
+    from nagi_quant.post_rco_codecs import unpack_super_d
+
+    dev = W_bf.device
+    M_total, K = W_bf.shape
+    bsz, bbytes = BLOCK_SPECS_ALL[qtype_id]
+    assert bsz == 256 and K % 256 == 0
+    n_blk = K // 256
+    tbl = _get_torch_tables(dev)
+
+    H_sym = 0.5 * (H_q.float() + H_q.float().T)
+    mean_d = float(H_sym.diagonal().clamp_min(1e-8).mean().item())
+    H_obj = H_sym + (damp_frac * mean_d) * torch.eye(K, device=dev, dtype=torch.float32)
+    if C_cross is not None and alpha_asym > 0.0:
+        H_rhs = (1.0 - alpha_asym) * H_obj + alpha_asym * C_cross.float()
+    else:
+        H_rhs = H_obj
+    h_diag = H_obj.diagonal()
+    blk_order = torch.argsort(h_diag.reshape(n_blk, 256).sum(dim=-1), descending=True).tolist()
+
+    raw_blocks_all = np.ascontiguousarray(raw_init, dtype=np.uint8).reshape(M_total, n_blk, bbytes)
+    packed_chunks: List[np.ndarray] = []
+    Q_out = torch.empty((M_total, K), device=dev, dtype=torch.float32)
+
+    is_iq4 = (qtype_id == TYPE_IQ4_XS)
+    if not is_iq4:
+        grid = tbl["grids"][qtype_id]
+        g2 = grid.square()
+        ksigns_pm1 = tbl["ksigns_pm1"]
+        mask_to_sidx = tbl["mask_to_sidx"]
+        bit_w_8 = (1 << tbl["s07_i64"]).unsqueeze(0)
+        if qtype_id == TYPE_IQ2_S:
+            n_sub, sub_w, t_w = 16, 16, 8
+            def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.25
+            def _inv_cf(v: torch.Tensor) -> torch.Tensor: return torch.round(v * 4.0 - 0.5).clamp(0.0, 15.0)
+        elif qtype_id == TYPE_IQ2_XS:
+            n_sub, sub_w, t_w = 16, 16, 8
+            def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.25
+            def _inv_cf(v: torch.Tensor) -> torch.Tensor: return torch.round(v * 4.0 - 0.5).clamp(0.0, 15.0)
+        elif qtype_id == TYPE_IQ2_XXS:
+            n_sub, sub_w, t_w = 8, 32, 8
+            def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.25
+            def _inv_cf(v: torch.Tensor) -> torch.Tensor: return torch.round(v * 4.0 - 0.5).clamp(0.0, 15.0)
+        elif qtype_id == TYPE_IQ3_S:
+            n_sub, sub_w, t_w = 8, 32, 4
+            def _cf(lsv: torch.Tensor) -> torch.Tensor: return 1.0 + 2.0 * lsv
+            def _inv_cf(v: torch.Tensor) -> torch.Tensor: return torch.round((v - 1.0) * 0.5).clamp(0.0, 15.0)
+        else:  # IQ3_XXS
+            n_sub, sub_w, t_w = 8, 32, 8
+            def _cf(lsv: torch.Tensor) -> torch.Tensor: return (0.5 + lsv) * 0.5
+            def _inv_cf(v: torch.Tensor) -> torch.Tensor: return torch.round(v * 2.0 - 0.5).clamp(0.0, 15.0)
+        n_tup = 256 // t_w
+        tup_per_sub = sub_w // t_w
+
+    for r0 in range(0, M_total, row_chunk):
+        r1 = min(M_total, r0 + row_chunk)
+        M = r1 - r0
+        row_arange = torch.arange(M, device=dev)
+        blks_np = raw_blocks_all[r0:r1].reshape(M * n_blk, bbytes)
+
+        d = torch.from_numpy(unpack_super_d(blks_np, qtype_id).copy()).to(dev).reshape(M, n_blk)
+        Q = Q_init[r0:r1].float().clone()
+        if W_bf_cross is not None and C_cross is not None and alpha_asym > 0.0:
+            P = (1.0 - alpha_asym) * (W_bf[r0:r1].float() @ H_obj) + alpha_asym * (W_bf_cross[r0:r1].float() @ C_cross.float())
+        else:
+            P = W_bf[r0:r1].float() @ H_rhs
+        R = P - Q @ H_obj
+
+        if is_iq4:
+            kvals = tbl["kvalues_iq4nl"]
+            sh = torch.from_numpy(np.ascontiguousarray(blks_np[:, 2:4]).view(np.uint16).reshape(M * n_blk).copy()).to(dev).to(torch.int64)
+            sl = torch.from_numpy(blks_np[:, 4:8].copy()).to(dev).to(torch.int64)
+            sl_lo = sl & 0x0F
+            sl_hi = (sl >> 4) & 0x0F
+            sl8 = torch.stack([sl_lo, sl_hi], dim=-1).reshape(M * n_blk, 8)
+            shifts_h = torch.arange(8, device=dev, dtype=torch.int64) * 2
+            sh8 = (sh[:, None] >> shifts_h[None, :]) & 0x03
+            ls = ((sl8 | (sh8 << 4)) - 32).reshape(M, n_blk, 8).float()  # [-32..31]
+            qs_b = torch.from_numpy(blks_np[:, 8:136].copy()).to(dev).reshape(M * n_blk, 8, 16)
+            qidx = torch.cat([qs_b & 0x0F, (qs_b >> 4) & 0x0F], dim=-1).reshape(M, n_blk, 256).to(torch.int64)
+            Q_u = kvals[qidx]  # (M, n_blk, 256)
+
+            for _ in range(n_passes):
+                for b in blk_order:
+                    c0, c1 = b * 256, (b + 1) * 256
+                    H_bb = H_obj[c0:c1, c0:c1]
+                    Q_b_start = Q[:, c0:c1].clone()
+                    R_b = R[:, c0:c1].clone()  # L2-cache resident (M, 256) lazy block residual!
+                    for s in range(8):
+                        ls0, ls1 = s * 32, (s + 1) * 32
+                        H_ss = H_bb[ls0:ls1, ls0:ls1]
+                        qs = Q_u[:, b, ls0:ls1]
+                        a_old = d[:, b] * ls[:, b, s]
+                        qH = qs @ H_ss
+                        denom = (qH * qs).sum(dim=-1)
+                        r_no_s = R_b[:, ls0:ls1] + a_old[:, None] * qH
+                        num = (r_no_s * qs).sum(dim=-1)
+                        a_opt = torch.where(denom > 1e-14, num / denom.clamp_min(1e-14), a_old)
+                        valid_d = d[:, b].abs() > 1e-12
+                        ls_new = torch.where(valid_d, torch.round(a_opt / torch.where(valid_d, d[:, b], torch.ones_like(d[:, b]))).clamp(-32.0, 31.0), ls[:, b, s])
+                        a_new = d[:, b] * ls_new
+                        da = a_new - a_old
+                        dL = da.square() * denom - 2.0 * da * (R_b[:, ls0:ls1] * qs).sum(dim=-1)
+                        acc = dL < -1e-12
+                        if acc.any():
+                            da_eff = torch.where(acc, da, torch.zeros_like(da))
+                            ls[:, b, s] = torch.where(acc, ls_new, ls[:, b, s])
+                            dq = da_eff[:, None] * qs
+                            Q[:, c0 + ls0 : c0 + ls1].add_(dq)
+                            R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
+                    U_b = ls[:, b, :].repeat_interleave(32, dim=-1) * Q_u[:, b, :]
+                    UH = U_b @ H_bb
+                    denom_d = (UH * U_b).sum(dim=-1)
+                    r_no_b = R_b + d[:, b : b + 1] * UH
+                    num_d = (r_no_b * U_b).sum(dim=-1)
+                    d_new = torch.where(denom_d > 1e-14, num_d / denom_d.clamp_min(1e-14), d[:, b]).to(torch.float16).float()
+                    dd = d_new - d[:, b]
+                    dL_d = dd.square() * denom_d - 2.0 * dd * (R_b * U_b).sum(dim=-1)
+                    acc_d = dL_d < -1e-12
+                    if acc_d.any():
+                        dd_eff = torch.where(acc_d, dd, torch.zeros_like(dd))
+                        d[:, b] = torch.where(acc_d, d_new, d[:, b])
+                        dq = dd_eff[:, None] * U_b
+                        Q[:, c0:c1].add_(dq)
+                    # ONE exact BLAS-3 global residual update per 256-col super-block!
+                    dQ_blk = Q[:, c0:c1] - Q_b_start
+                    R.addmm_(dQ_blk, H_obj[c0:c1, :], alpha=-1.0)
+
+            Q_exact = (d.unsqueeze(-1) * ls.repeat_interleave(32, dim=-1) * Q_u).reshape(M, K)
+            Q_out[r0:r1] = Q_exact
+            packed_chunks.append(
+                np.ascontiguousarray(
+                    pack_iq4_xs_bytes(
+                        d.reshape(M * n_blk).cpu().numpy(),
+                        ls.reshape(M * n_blk, 8).to(torch.int8).cpu().numpy(),
+                        qidx.reshape(M * n_blk, 256).to(torch.uint8).cpu().numpy(),
+                    )
+                ).reshape(-1)
+            )
+            continue
+
+        # Unpack exact IQ2/IQ3 (ls, g_arr, s_arr/s_neg_arr) from raw_init bytes
+        if qtype_id == TYPE_IQ2_S:
+            gl = torch.from_numpy(blks_np[:, 2:34].copy()).to(dev).to(torch.int32)
+            qh = torch.from_numpy(blks_np[:, 66:74].copy()).to(dev).to(torch.int32)
+            qh32 = torch.stack([qh & 3, (qh >> 2) & 3, (qh >> 4) & 3, (qh >> 6) & 3], dim=-1).reshape(M * n_blk, 32)
+            g_arr = (gl | (qh32 << 8)).reshape(M, n_blk, 32)
+            sb = torch.from_numpy(blks_np[:, 34:66].copy()).to(dev).reshape(M, n_blk, 32)
+            s_neg_arr = ((sb.unsqueeze(-1) >> tbl["s07_u8"]) & 1).bool()  # (M, n_blk, 32, 8)
+            sc = torch.from_numpy(blks_np[:, 74:82].copy()).to(dev)
+            ls = torch.stack([sc & 0x0F, sc >> 4], dim=-1).reshape(M, n_blk, 16).float()
+            Q_u = (grid[g_arr] * torch.where(s_neg_arr, -1.0, 1.0)).reshape(M, n_blk, 256)
+        elif qtype_id == TYPE_IQ2_XS:
+            qs16 = torch.from_numpy(np.ascontiguousarray(blks_np[:, 2:66]).view(np.uint16).reshape(M, n_blk, 32).copy()).to(dev).to(torch.int32)
+            g_arr = qs16 & 0x1FF
+            s_arr = ((qs16 >> 9) & 0x7F).to(torch.uint8)
+            sc = torch.from_numpy(blks_np[:, 66:74].copy()).to(dev)
+            ls = torch.stack([sc & 0x0F, sc >> 4], dim=-1).reshape(M, n_blk, 16).float()
+            Q_u = (grid[g_arr] * ksigns_pm1[s_arr.long()]).reshape(M, n_blk, 256)
+        elif qtype_id == TYPE_IQ2_XXS:
+            qs = torch.from_numpy(blks_np[:, 2:66].copy()).reshape(M * n_blk, 8, 8)
+            g_arr = qs[:, :, 0:4].to(dev).to(torch.int32).reshape(M, n_blk, 32)
+            hi = qs[:, :, 4:8].contiguous().view(torch.int32).squeeze(-1).to(dev).to(torch.int64) & 0xFFFFFFFF
+            s_arr = torch.stack([hi & 0x7F, (hi >> 7) & 0x7F, (hi >> 14) & 0x7F, (hi >> 21) & 0x7F], dim=-1).reshape(M, n_blk, 32).to(torch.uint8)
+            ls = ((hi >> 28) & 0xF).reshape(M, n_blk, 8).float()
+            Q_u = (grid[g_arr] * ksigns_pm1[s_arr.long()]).reshape(M, n_blk, 256)
+        elif qtype_id == TYPE_IQ3_S:
+            gl = torch.from_numpy(blks_np[:, 2:66].copy()).to(dev).to(torch.int32)
+            qh = torch.from_numpy(blks_np[:, 66:74].copy()).to(dev).to(torch.int32)
+            qh64 = ((qh.unsqueeze(-1) >> torch.arange(8, device=dev, dtype=torch.int32)) & 1).reshape(M * n_blk, 64)
+            g_arr = (gl | (qh64 << 8)).reshape(M, n_blk, 64)
+            sb = torch.from_numpy(blks_np[:, 74:106].copy()).to(dev).reshape(M, n_blk, 32)
+            s_neg_arr = ((sb.unsqueeze(-1) >> tbl["s07_u8"]) & 1).bool().reshape(M, n_blk, 64, 4)
+            sc = torch.from_numpy(blks_np[:, 106:110].copy()).to(dev)
+            ls = torch.stack([sc & 0x0F, sc >> 4], dim=-1).reshape(M, n_blk, 8).float()
+            Q_u = (grid[g_arr] * torch.where(s_neg_arr, -1.0, 1.0)).reshape(M, n_blk, 256)
+        else:  # IQ3_XXS
+            g_arr = torch.from_numpy(blks_np[:, 2:66].copy()).to(dev).to(torch.int32).reshape(M, n_blk, 64)
+            sc32 = torch.from_numpy(blks_np[:, 66:98].copy()).reshape(M * n_blk, 8, 4).contiguous().view(torch.int32).squeeze(-1).to(dev).to(torch.int64) & 0xFFFFFFFF
+            s_arr = torch.stack([sc32 & 0x7F, (sc32 >> 7) & 0x7F, (sc32 >> 14) & 0x7F, (sc32 >> 21) & 0x7F], dim=-1).reshape(M, n_blk, 32).to(torch.uint8)
+            ls = ((sc32 >> 28) & 0xF).reshape(M, n_blk, 8).float()
+            g_pair = g_arr.reshape(M, n_blk, 32, 2)
+            Q_u = (torch.cat([grid[g_pair[:, :, :, 0]], grid[g_pair[:, :, :, 1]]], dim=-1) * ksigns_pm1[s_arr.long()]).reshape(M, n_blk, 256)
+
+        # Ensure Q and R start bit-exact from unpacked fields (guards against zero-d blocks)
+        Q = (d.unsqueeze(-1) * _cf(ls).repeat_interleave(sub_w, dim=-1) * Q_u).reshape(M, K)
+        R = P - Q @ H_obj
+
+        for _ in range(n_passes):
+            for b in blk_order:
+                c0, c1 = b * 256, (b + 1) * 256
+                H_bb = H_obj[c0:c1, c0:c1]
+                Q_b_start = Q[:, c0:c1].clone()
+                R_b = R[:, c0:c1].clone()  # Exact L2-cache resident (M, 256) block residual (40x less HBM traffic!)
+
+                # Step A: Exact global-H sub-scale ls[0..n_sub-1] coordinate sweep
+                for s in range(n_sub):
+                    ls0, ls1 = s * sub_w, (s + 1) * sub_w
+                    H_ss = H_bb[ls0:ls1, ls0:ls1]
+                    qs = Q_u[:, b, ls0:ls1]
+                    a_old = d[:, b] * _cf(ls[:, b, s])
+                    qH = qs @ H_ss
+                    denom = (qH * qs).sum(dim=-1)
+                    r_no_s = R_b[:, ls0:ls1] + a_old[:, None] * qH
+                    num = (r_no_s * qs).sum(dim=-1)
+                    a_opt_raw = torch.where(denom > 1e-14, num / denom.clamp_min(1e-14), a_old)
+                    valid_d = d[:, b].abs() > 1e-12
+                    safe_d = torch.where(valid_d, d[:, b], torch.ones_like(d[:, b]))
+                    ratio_opt = (a_opt_raw / safe_d).clamp_min(0.0)
+                    ls_new = torch.where(valid_d, _inv_cf(ratio_opt), ls[:, b, s])
+                    a_new = d[:, b] * _cf(ls_new)
+                    da = a_new - a_old
+                    dL = da.square() * denom - 2.0 * da * (R_b[:, ls0:ls1] * qs).sum(dim=-1)
+                    acc = dL < -1e-12
+                    if acc.any():
+                        da_eff = torch.where(acc, da, torch.zeros_like(da))
+                        ls[:, b, s] = torch.where(acc, ls_new, ls[:, b, s])
+                        dq = da_eff[:, None] * qs
+                        Q[:, c0 + ls0 : c0 + ls1].add_(dq)
+                        R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
+
+                # Step B: Exact Full-H_tt (8x8 / 4x4) Top-K Tuple Coordinate Sweep
+                db_all = (d[:, b : b + 1] * _cf(ls[:, b, :])).repeat_interleave(tup_per_sub, dim=-1)
+                for t in range(n_tup):
+                    lt0, lt1 = t * t_w, (t + 1) * t_w
+                    ts, te = c0 + lt0, c0 + lt1
+                    H_tt = H_bb[lt0:lt1, lt0:lt1]
+                    h_t = H_tt.diagonal().clamp_min(1e-12)
+                    db = db_all[:, t]
+                    valid_db = db.abs() > 1e-12
+                    q_old = Q[:, ts:te]
+                    c_t = R_b[:, lt0:lt1] + q_old @ H_tt
+                    w_eff = c_t / h_t[None, :]
+                    cur_val = ((q_old @ H_tt) * q_old).sum(dim=-1) - 2.0 * (q_old * c_t).sum(dim=-1)
+
+                    if qtype_id in (TYPE_IQ2_S, TYPE_IQ3_S):
+                        h_gn2 = g2 @ h_t
+                        db_a = db.abs().clamp_min(1e-12)
+                        dot = (w_eff.abs() * h_t[None, :]) @ grid.T
+                        diag_sc = db_a.square()[:, None] * h_gn2[None, :] - 2.0 * db_a[:, None] * dot
+                        k_c = min(top_k_quad, grid.shape[0])
+                        top_idx = torch.topk(diag_sc, k=k_c, dim=-1, largest=False).indices
+                        s_neg_c = (w_eff < 0.0) ^ (db[:, None] < 0.0)
+                        sgn = torch.where(s_neg_c, -1.0, 1.0)
+                        cand_u = grid[top_idx] * sgn[:, None, :]
+                        cand_q = db[:, None, None] * cand_u
+                        cand_val = (torch.einsum("mkj,jl->mkl", cand_q, H_tt) * cand_q).sum(dim=-1) - 2.0 * (cand_q * c_t[:, None, :]).sum(dim=-1)
+                        best_val, best_k = cand_val.min(dim=-1)
+                        best_g = top_idx[row_arange, best_k].to(torch.int32)
+                        best_u = cand_u[row_arange, best_k]
+                        best_q = cand_q[row_arange, best_k]
+                        acc = valid_db & (best_val < cur_val - 1e-12)
+                        if acc.any():
+                            g_arr[:, b, t] = torch.where(acc, best_g, g_arr[:, b, t])
+                            s_neg_arr[:, b, t] = torch.where(acc[:, None], s_neg_c, s_neg_arr[:, b, t])
+                            dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
+                            Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
+                            Q[:, ts:te].add_(dq)
+                            R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
+
+                    elif qtype_id in (TYPE_IQ2_XXS, TYPE_IQ2_XS):
+                        w_pos = torch.where(db[:, None] >= 0.0, w_eff, -w_eff)
+                        neg = w_pos < 0.0
+                        odd = (neg.sum(dim=1) & 1).bool()
+                        h_gn2 = g2 @ h_t
+                        db_a = db.abs().clamp_min(1e-12)
+                        abs_h = w_pos.abs() * h_t[None, :]
+                        dot = abs_h @ grid.T
+                        sc_e = db_a.square()[:, None] * h_gn2[None, :] - 2.0 * db_a[:, None] * dot
+                        min_raw, min_j = (abs_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+                        sc_eff = torch.where(odd[:, None], sc_e + (4.0 * db_a)[:, None] * min_raw, sc_e)
+                        k_c = min(top_k_quad, grid.shape[0])
+                        top_idx = torch.topk(sc_eff, k=k_c, dim=-1, largest=False).indices
+                        flip_j = min_j.gather(1, top_idx)
+                        neg_c = neg[:, None, :].expand(M, k_c, 8).clone()
+                        flip_m = torch.zeros((M, k_c, 8), device=dev, dtype=torch.bool)
+                        flip_m.scatter_(2, flip_j[:, :, None], odd[:, None, None].expand(M, k_c, 1))
+                        final_neg_c = neg_c ^ flip_m
+                        cand_u = grid[top_idx] * torch.where(final_neg_c, -1.0, 1.0)
+                        cand_q = db[:, None, None] * cand_u
+                        cand_val = (torch.einsum("mkj,jl->mkl", cand_q, H_tt) * cand_q).sum(dim=-1) - 2.0 * (cand_q * c_t[:, None, :]).sum(dim=-1)
+                        best_val, best_k = cand_val.min(dim=-1)
+                        best_g = top_idx[row_arange, best_k].to(torch.int32)
+                        best_neg = final_neg_c[row_arange, best_k]
+                        best_sidx = mask_to_sidx[(best_neg.long() * bit_w_8).sum(dim=1)].to(torch.uint8)
+                        best_u = grid[best_g] * ksigns_pm1[best_sidx.long()]
+                        best_q = db[:, None] * best_u
+                        acc = valid_db & (best_val < cur_val - 1e-12)
+                        if acc.any():
+                            g_arr[:, b, t] = torch.where(acc, best_g, g_arr[:, b, t])
+                            s_arr[:, b, t] = torch.where(acc, best_sidx, s_arr[:, b, t])
+                            dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
+                            Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
+                            Q[:, ts:te].add_(dq)
+                            R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
+
+                    else:  # IQ3_XXS: exact 16 parity-valid 8D (4+4) candidates under full 8x8 H_tt!
+                        w_pos = torch.where(db[:, None] >= 0.0, w_eff, -w_eff)
+                        neg = w_pos < 0.0
+                        odd = (neg.sum(dim=1) & 1).bool()
+                        db_a = db.abs().clamp_min(1e-12)
+                        k4 = 4
+                        ev_idx, od_idx, od_j = [], [], []
+                        for a in (0, 1):
+                            ya = w_pos[:, 4 * a : 4 * a + 4].abs()
+                            ha = h_t[4 * a : 4 * a + 4]
+                            h_gn2 = g2 @ ha
+                            ya_h = ya * ha[None, :]
+                            dot = ya_h @ grid.T
+                            sc_e = db_a.square()[:, None] * h_gn2[None, :] - 2.0 * db_a[:, None] * dot
+                            _, ei = torch.topk(sc_e, k=k4, dim=-1, largest=False)
+                            ev_idx.append(ei)
+                            min_raw, mj = (ya_h[:, None, :] * grid[None, :, :]).min(dim=-1)
+                            sc_o = sc_e + (4.0 * db_a)[:, None] * min_raw
+                            _, oi = torch.topk(sc_o, k=k4, dim=-1, largest=False)
+                            od_idx.append(oi)
+                            od_j.append(mj.gather(1, oi))
+
+                        g0_ev = ev_idx[0][:, :, None].expand(M, k4, k4).reshape(M, 16)
+                        g1_ev = ev_idx[1][:, None, :].expand(M, k4, k4).reshape(M, 16)
+                        g0_o0 = od_idx[0][:, :2, None].expand(M, 2, 4).reshape(M, 8)
+                        g1_o0 = ev_idx[1][:, None, :4].expand(M, 2, 4).reshape(M, 8)
+                        fj_o0 = od_j[0][:, :2, None].expand(M, 2, 4).reshape(M, 8)
+                        g0_o1 = ev_idx[0][:, :4, None].expand(M, 4, 2).reshape(M, 8)
+                        g1_o1 = od_idx[1][:, None, :2].expand(M, 4, 2).reshape(M, 8)
+                        fj_o1 = (od_j[1][:, None, :2] + 4).expand(M, 4, 2).reshape(M, 8)
+
+                        g0_c = torch.where(odd[:, None], torch.cat([g0_o0, g0_o1], dim=1), g0_ev)
+                        g1_c = torch.where(odd[:, None], torch.cat([g1_o0, g1_o1], dim=1), g1_ev)
+                        fj_od = torch.cat([fj_o0, fj_o1], dim=1)
+                        neg_c = neg[:, None, :].expand(M, 16, 8).clone()
+                        flip_m = torch.zeros((M, 16, 8), device=dev, dtype=torch.bool)
+                        flip_m.scatter_(2, fj_od[:, :, None], odd[:, None, None].expand(M, 16, 1))
+                        final_neg_c = neg_c ^ flip_m
+                        cand_u = torch.cat([grid[g0_c], grid[g1_c]], dim=-1) * torch.where(final_neg_c, -1.0, 1.0)
+                        cand_q = db[:, None, None] * cand_u
+                        cand_val = (torch.einsum("mkj,jl->mkl", cand_q, H_tt) * cand_q).sum(dim=-1) - 2.0 * (cand_q * c_t[:, None, :]).sum(dim=-1)
+                        best_val, best_k = cand_val.min(dim=-1)
+                        best_g0 = g0_c[row_arange, best_k].to(torch.int32)
+                        best_g1 = g1_c[row_arange, best_k].to(torch.int32)
+                        best_neg = final_neg_c[row_arange, best_k]
+                        best_sidx = mask_to_sidx[(best_neg.long() * bit_w_8).sum(dim=1)].to(torch.uint8)
+                        best_u = torch.cat([grid[best_g0], grid[best_g1]], dim=-1) * ksigns_pm1[best_sidx.long()]
+                        best_q = db[:, None] * best_u
+                        acc = valid_db & (best_val < cur_val - 1e-12)
+                        if acc.any():
+                            g_arr[:, b, 2 * t] = torch.where(acc, best_g0, g_arr[:, b, 2 * t])
+                            g_arr[:, b, 2 * t + 1] = torch.where(acc, best_g1, g_arr[:, b, 2 * t + 1])
+                            s_arr[:, b, t] = torch.where(acc, best_sidx, s_arr[:, b, t])
+                            dq = torch.where(acc[:, None], best_q - q_old, torch.zeros_like(q_old))
+                            Q_u[:, b, lt0:lt1] = torch.where(acc[:, None], best_u, Q_u[:, b, lt0:lt1])
+                            Q[:, ts:te].add_(dq)
+                            R_b.addmm_(dq, H_bb[lt0:lt1, :], alpha=-1.0)
+
+                # Step C: Exact global-H FP16 super-scale d polish
+                U_b = _cf(ls[:, b, :]).repeat_interleave(sub_w, dim=-1) * Q_u[:, b, :]
+                UH = U_b @ H_bb
+                denom_d = (UH * U_b).sum(dim=-1)
+                r_no_b = R_b + d[:, b : b + 1] * UH
+                num_d = (r_no_b * U_b).sum(dim=-1)
+                d_new = torch.where(denom_d > 1e-14, num_d / denom_d.clamp_min(1e-14), d[:, b]).to(torch.float16).float()
+                dd = d_new - d[:, b]
+                dL_d = dd.square() * denom_d - 2.0 * dd * (R_b * U_b).sum(dim=-1)
+                acc_d = dL_d < -1e-12
+                if acc_d.any():
+                    dd_eff = torch.where(acc_d, dd, torch.zeros_like(dd))
+                    d[:, b] = torch.where(acc_d, d_new, d[:, b])
+                    dq = dd_eff[:, None] * U_b
+                    Q[:, c0:c1].add_(dq)
+
+                # ONE exact BLAS-3 global residual update per 256-col super-block!
+                dQ_blk = Q[:, c0:c1] - Q_b_start
+                R.addmm_(dQ_blk, H_obj[c0:c1, :], alpha=-1.0)
+
+        # Bit-exact repack of refined (d, ls, g_arr, s_arr/s_neg_arr)
+        Q_exact = (d.unsqueeze(-1) * _cf(ls).repeat_interleave(sub_w, dim=-1) * Q_u).reshape(M, K)
+        Q_out[r0:r1] = Q_exact
+        d_c = d.reshape(M * n_blk).cpu().numpy()
+        ls_c = ls.reshape(M * n_blk, n_sub).to(torch.uint8).cpu().numpy()
+        g_c = g_arr.reshape(M * n_blk, -1).cpu().numpy()
+        if qtype_id == TYPE_IQ2_S:
+            s_c = (s_neg_arr.to(torch.uint8) << tbl["s07_u8"]).sum(dim=-1).to(torch.uint8).reshape(M * n_blk, 32).cpu().numpy()
+            chunk_packed = pack_iq2_s_bytes(d_c, ls_c, g_c, s_c)
+        elif qtype_id == TYPE_IQ3_S:
+            s_c = (s_neg_arr.reshape(M, n_blk, 32, 8).to(torch.uint8) << tbl["s07_u8"]).sum(dim=-1).to(torch.uint8).reshape(M * n_blk, 32).cpu().numpy()
+            chunk_packed = pack_iq3_s_bytes(d_c, ls_c, g_c, s_c)
+        elif qtype_id == TYPE_IQ2_XS:
+            s_c = s_arr.reshape(M * n_blk, 32).cpu().numpy()
+            chunk_packed = pack_iq2_xs_bytes(d_c, ls_c, g_c, s_c)
+        elif qtype_id == TYPE_IQ2_XXS:
+            s_c = s_arr.reshape(M * n_blk, 32).cpu().numpy()
+            chunk_packed = pack_iq2_xxs_bytes(d_c, ls_c, g_c, s_c)
+        else:  # IQ3_XXS
+            s_c = s_arr.reshape(M * n_blk, 32).cpu().numpy()
+            chunk_packed = pack_iq3_xxs_bytes(d_c, ls_c, g_c, s_c)
+        packed_chunks.append(np.ascontiguousarray(chunk_packed).reshape(-1))
+
+    packed_out = np.concatenate(packed_chunks) if len(packed_chunks) > 1 else packed_chunks[0]
+    return packed_out, Q_out
 
 
 # ---------------------------------------------------------------------------

@@ -5,7 +5,7 @@
 
 ---
 
-## 1. The Cohesive 10-Pillar Mathematical Body (`121` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
+## 1. The Cohesive 11-Pillar Mathematical Body (`128` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
 
 Every algorithmic decision in this repository is anchored to pure Lean 4 proofs (`0` Mathlib dependencies, explicit `QField` rational non-vacuity witnesses, verified `#print axioms` receipts):
 
@@ -21,7 +21,8 @@ Every algorithmic decision in this repository is anchored to pure Lean 4 proofs 
 | **Pillar VIII** | [`formal/Pillar8_JinjaControlShift_Sprint.lean`](formal/Pillar8_JinjaControlShift_Sprint.lean) | 8 | **T8a** Harmony control-token subspace covariate shift (`Law #8`), **T8b** geometric stopping-hazard thinking-length inflation & truncation law, **T8c** universal 5-channel $\Delta^4$ simplex Pareto dominance, **T8d** truncation-penalized accuracy recovery, **T8e** $k$-shard parallel eval speedup & cost-surcharge invariance, **T8f** fail-fast canary expected-cost optimality | [`Pillar8_receipt.txt`](formal/receipts/Pillar8_receipt.txt) |
 | **Pillar IX** | [`formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean`](formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean) | 7 | **T9a** Zero-Hessian Harmony nullspace error amplification (`Law #9`: `4.66×` KL blowup), **T9b** Forward-KL optimal logit-scale shrinkage $\beta^* = v/(v+s) < 1$ (`Law #10`), **T9c** strict stopping-margin compression, **T9d** monotone shrinkage reduction, **T9e** norm-locked + Harmony-Hessian joint dominance | [`Pillar9_receipt.txt`](formal/receipts/Pillar9_receipt.txt) |
 | **Pillar X** | [`formal/Pillar10_CalibrationSupport_DonorTradeoff.lean`](formal/Pillar10_CalibrationSupport_DonorTradeoff.lean) | 7 | **T10a** Calibration support overfitting / Simpson's domain tradeoff (`Law #11`), **T10b** convex-knee donor asymmetry (saturated `Q4_K→Q8_0` vs `1.47B` FFN donors), **T10c** token-cap truncation loss identity, **T10d** two-domain Hessian mixing band (`P8`), **T10e** every-channel Pareto guard sufficiency | [`Pillar10_receipt.txt`](formal/receipts/Pillar10_receipt.txt) |
-| **Total** | **10 self-contained Lean 4 modules** | **121** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
+| **Pillar XI** | [`formal/Pillar11_InversionFree_CDQuant_DualOracle.lean`](formal/Pillar11_InversionFree_CDQuant_DualOracle.lean) | 7 | **T11a** Inversion-free asymmetric quadratic exactness (zero $H^{-1}$ rank-deficiency immunity), **T11b** strict monotone CDQuant step-decrease, **T11c** full $H_{I_t,I_t}$ Top-$K$ dominance over diagonal projection, **T11d** scale-range clipping search dominance, **T11e** inductive $L$-layer 3-stream dual-oracle safety | [`Pillar11_receipt.txt`](formal/receipts/Pillar11_receipt.txt) |
+| **Total** | **11 self-contained Lean 4 modules** | **128** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
 
 Read the complete narrative synthesis in [`theory/00_UNIFIED_THEORY.md`](theory/00_UNIFIED_THEORY.md).
 
@@ -56,10 +57,10 @@ Full positive, negative, and boundary-law ledger in [`theory/01_EMPIRICAL_SYNTHE
 ## 3. Repository Map & Verification Commands
 
 ```text
-theory/          Unified mathematical monograph (10 Pillars), empirical synthesis (E01–E16, 11 Boundary Laws), SOTA roadmap, open problems (P1–P11)
-formal/          10 pure Lean 4.37.1 proof pillars (121 theorems, 0 sorry) + verify_all.sh + axiom receipts
-src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Block-ActOrder Schur LDLQ + QEP + AWQ compiler, Polyak T2b/c engine, M-OPKL & Harmony Sprint trainer, EB-MoE, eval harness
-tests/           Unit & brute-force optimality tests (43/43 pytest PASS: all formats, 262K/32K/8K lattices, QEP/LDLQ/AWQ, Harmony boundary mask, Reverse-KL, EB-MoE)
+theory/          Unified mathematical monograph (11 Pillars), empirical synthesis (E01–E16, 11 Boundary Laws), SOTA roadmap, open problems (P1–P11)
+formal/          11 pure Lean 4.37.1 proof pillars (128 theorems, 0 sorry) + verify_all.sh + axiom receipts
+src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Inversion-Free Asymmetric Nagi-CDQ + Full-Tuple LDLQ + Scale-Range Search + Dual-Oracle compiler, Polyak T2b/c engine, M-OPKL & Harmony Sprint trainer, EB-MoE, eval harness
+tests/           Unit & brute-force optimality tests (61/61 pytest PASS: all 15 formats, 262K/32K/8K lattices, CDQuant lazy-BLAS3 & AWQ invariance, Knee-KV allocator, Dual-Oracle guard, Harmony boundary mask, Reverse-KL, EB-MoE)
 experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (E01–E16)
 paper/           LaTeX technical report source
 docs/            Nagi-Apex v1 technical report & benchmark visual evidence plots
@@ -70,7 +71,7 @@ docs/            Nagi-Apex v1 technical report & benchmark visual evidence plots
 PYTHONPATH=src uv run --with torch --with numpy --with gguf --with jsonschema --with pytest pytest -v tests/
 ```
 
-### Re-Verify All 121 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
+### Re-Verify All 128 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
 ```bash
 ./formal/verify_all.sh
 ```

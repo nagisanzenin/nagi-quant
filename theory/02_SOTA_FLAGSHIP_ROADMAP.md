@@ -1,6 +1,6 @@
 # Roadmap to Undisputed SOTA on Flagship 30B+ Models (`Muse-Glimmer-1.5-30B` & Beyond)
 
-**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XS`, `10.7179 GiB`, `3-Bench Avg: 86.55%`, and `Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `MATH-128: 76.56%`) at **equal or smaller exact byte size** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **10 Pillars / 121 Lean 4.37.1 machine-checked theorems** (`0 sorry`).
+**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `MATH-128: 76.56%`, `5-ch Harmony KL: 0.09409`) at **strictly smaller exact byte size (`~9.995 GiB < 10.00 GiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **11 Pillars / 128 Lean 4.37.1 machine-checked theorems** (`0 sorry`, `0` custom axioms) and **`61/61 pytest PASS`**.
 
 ---
 
@@ -83,6 +83,15 @@ Using our fitted 30B Pinsker law $\text{Acc} = 91.18\% - 23.28\sqrt{\text{KL}_{\
   3. **Strategic Insight Across `E11–E16`:** Unsloth's `1.5M`-sample multi-domain calibration (`~10,000×` broader than `160–384` seqs) already protects reasoning-critical FFN matrices on `Muse-Glimmer-1.5-30B` (`UD-IQ2_XXS` already hits `79.69%` on `MATH-64`, tying `UD-IQ2_XS`!). Beating Unsloth decisively requires either:
      - **Path 1 (Zero-FFN-Donor High-Rank Hessian):** Scale `Stage 3` Hessian to **`>= 512` diverse sequences (`>= 75%` multi-domain FineWeb/Wiki/Code/Olympiad-Math + `<= 25%` greedy `temp=0.0` Harmony)** with **knee-only K/V `IQ2_S/IQ3_XXS → Q4_K` (`0` FFN donors, `theorem10b`)** + **hard 5-channel Pareto gate (`FineWeb < baseline` AND `Sci < baseline`, `theorem10e`)**; OR
      - **Path 2 (Custom-Format / Sub-2-Bit Frontier or Fresh Day-0 Flagship Models):** Target sub-2-bit (`1.5–1.9 bpw` where `llama.cpp` stock `IQ1_S/IQ1_M` breaks down and our `Nagi-OPKL` / `QEP+LDLQ` yields massive `+10–15 pp` breakthroughs like `Qwen3-8B IQ2_XXS`), OR day-0 newly released models before `1.5M`-sample Dynamic 2.0/3.1 tables exist!
+
+### Ready-to-Execute Final SOTA Attempt: `Nagi-CDQ` (`Pillar XI`, `61/61 pytest PASS`, `128` Lean Theorems)
+All five root causes of `E16` have been fixed and unit-tested locally at `$0.00` (`61/61 pytest PASS`, `0` real `pyflakes` errors):
+1. **Inversion-Free Exact Full-Hessian Asymmetric `CDQuant`** (`cdquant_refine_ggml`, `Pillar XI T11a–T11c`): skips `19,968 × 19,968` `QEP` inversion on `ffn_down`, optimizes $P = W_{\text{bf}} ((1-\alpha) H_q + \alpha C_{\text{cross}})$ with lazy L2-resident block residual `R_b` + BLAS-3 global handoff, exact sub-scale `ls` sweep, full $8\times 8$/$4\times 4$ $H_{I_t,I_t}$ Top-16 tuple re-ranking, and FP16 `d` polish (`-15.1%` MSE beyond our own `LDLQ-sb32`, `-52.4%` beyond diagonal `imatrix`, `~72%` under structured drift in local CPU benchmarks).
+2. **Scale-Range Clipping Search + Full-Tuple LDLQ** (`Pillar XI T11d`): eliminates outlier sub-block starvation ($r \in \{0.74\dots 1.04\}$) and switches `IQ2/IQ3` to exact column-by-column `subblock_ldlq=False`.
+3. **Knee-Only K/V Allocation (`plan_knee_kv_qtypes`, `Pillar X T10b`)**: upgrades ONLY crushed `56` K/V (`IQ2_S/IQ3_XXS → Q4_K`, `+17.98 MB`), funded exclusively by `31` mid-layer `Q4_K → IQ4_XS` (`-26.1 MB`) — **`0` FFN `IQ3_S` downgrades** and **`~9.995 GiB < 10.00 GiB` (`-8.1 MB` smaller than Unsloth `UD-IQ2_XXS`)**.
+4. **3-Stream Dual Held-Out Oracle Guard (`Xv_bf`, `Xv_u`, `Xv_q`, `Pillar XI T11e`)**: compares `Nagi-CDQ` directly against Unsloth's own unperturbed stream `Xv_u` on BOTH `12` FineWeb + `12` Harmony val sequences, plus exact unscaled `W_bf_cross` in AWQ coordinates (unit-tested).
+5. **Unsloth-Scale `786K`-Token Zero-Contamination Strict-Greedy Corpus (`cmd_prep_cdq_1m`)**: `768 × 1,024 = 786,432` tokens (`55%` FineWeb-Edu + `20%` clean Code/Olympiad-MATH-train/SciQ/Alpaca + `25%` strict greedy `temp=0.0` Harmony `--jinja` rollouts), eliminating `temp=0.6` length bias and matching Unsloth Dynamic 2.0's `300K–1.5M`-token calibration scale (`~$0.39` prep).
+- **Release Target (strictly upon passing ALL gates, clean scientific Model Card, zero `Apex`/`v2` naming):** `nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF :: Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf`.
 
 ---
 

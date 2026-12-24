@@ -19,6 +19,7 @@ import concurrent.futures
 import gc
 import json
 import math
+import shutil
 import time
 import urllib.request
 from pathlib import Path
@@ -1610,6 +1611,232 @@ def cmd_eval_xxs_paired(args: argparse.Namespace) -> None:
     print(f"[eval-xxs-paired] COMPLETE in {summary['wall_s']}s!", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# 6. PREP-CDQ-1M: High-Rank 768-Seq (786K tok) Diverse + Greedy temp=0.0 Harmony Corpus
+# ---------------------------------------------------------------------------
+
+def cmd_prep_cdq_1m(args: argparse.Namespace) -> None:
+    """Build 768-seq (786K tok) full-rank zero-contamination calibration corpus for Pillar XI Nagi-CDQ:
+      - 55% (422 seqs): FineWeb-Edu diverse encyclopedic/web prose
+      - 20% (154 seqs): Clean multi-domain Code + Olympiad Math (train split) + GSM8K-train + SciQ-train + Alpaca
+      - 25% (192 seqs): STRICT GREEDY (temp=0.0) Native --jinja Harmony BF16 self-rollouts (reasoning_effort=low)
+    Reuses exact sprint_jinja_prep_v2 val_64 (filtering out any matching 32-token prefix) for 100% apples-to-apples
+    5-channel Harmony val_64 evaluation with 0s teacher extraction waste!
+    """
+    t0 = time.time()
+    out_dir = Path(args.out)
+    cache_dir = Path(args.cache)
+    reuse_val_dir = Path(args.reuse_val_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bf16_path = _download_cached(BF16_REPO, BF16_FILE, cache_dir)
+    benches = _load_eval_benchmarks(cache_dir)
+    forbidden = (
+        {_norm_text(r["problem"]) for r in benches["math500"]}
+        | {_norm_text(r["prompt"]) for r in benches["humaneval"]}
+        | {_norm_text(r["question"]) for r in benches["mmlu_pro_stem"]}
+        | {_norm_text(r["question"]) for r in benches["gsm8k"]}
+        | {_norm_text(r["prompt"]) for r in benches["json200"]}
+    )
+
+    # Load exact apples-to-apples val_64 bundle from sprint_jinja_prep_v2 and record its 32-tok prefixes for zero leakage!
+    vb = torch.load(reuse_val_dir / "teacher_val_jinja_64.pt", map_location="cpu", weights_only=True)
+    reuse_meta = json.loads((reuse_val_dir / "jinja_prep_summary.json").read_text())
+    val_ids_t = vb["val"]["input_ids"]
+    val_prefixes = {tuple(val_ids_t[i, :32].tolist()) for i in range(val_ids_t.shape[0])}
+    shutil.copy2(reuse_val_dir / "teacher_val_jinja_64.pt", out_dir / "teacher_val_jinja_64.pt")
+
+    from datasets import load_dataset
+
+    # 1. Greedy Harmony prompts (Code + Competition Math-train + GSM8K-train + SciQ-train + Instruct + JSON)
+    harm_prompts: List[Tuple[str, str]] = []
+
+    def _add_h(dom: str, cands: Sequence[str], target: int) -> None:
+        n = 0
+        for p in cands:
+            if _norm_text(p) not in forbidden:
+                harm_prompts.append((dom, p))
+                n += 1
+                if n >= target:
+                    break
+
+    ds_mbpp = load_dataset("google-research-datasets/mbpp", "full", split="train")
+    mbpp_all = [f"Write a clean, correct Python function to solve this task. Include edge-case handling.\n\n{r.get('text') or r.get('prompt')}" for r in ds_mbpp]
+    _add_h("code", mbpp_all, 64)
+
+    ds_gsm = load_dataset("openai/gsm8k", "main", split="train")
+    gsm_all = [f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{r['question']}" for r in ds_gsm.select(range(1000))]
+    _add_h("math", gsm_all[:300], 56)
+
+    # Add Olympiad competition math (strictly train split, filtered against MATH-500!)
+    math_train_texts: List[str] = []
+    try:
+        ds_m = load_dataset("EleutherAI/hendrycks_math", "algebra", split="train")
+        ds_m2 = load_dataset("EleutherAI/hendrycks_math", "number_theory", split="train")
+        m_rows = list(ds_m.select(range(min(300, len(ds_m))))) + list(ds_m2.select(range(min(200, len(ds_m2)))))
+        m_cands = []
+        for r in m_rows:
+            prob = str(r.get("problem", ""))
+            sol = str(r.get("solution", ""))
+            if _norm_text(prob) not in forbidden and len(prob) > 20:
+                m_cands.append(f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{prob}")
+                if len(sol) > 20:
+                    math_train_texts.append(f"Problem:\n{prob}\n\nSolution:\n{sol}\n")
+        _add_h("math", m_cands, 48)
+    except Exception as ex:
+        print(f"[prep-cdq-1m] Hendrycks MATH optional skip ({ex}), expanding GSM8K-train", flush=True)
+        _add_h("math", gsm_all[300:600], 48)
+
+    ds_sciq = load_dataset("allenai/sciq", split="train")
+    sciq_rows = list(ds_sciq.select(range(1000)))
+    _add_h("science", [
+        f"Solve this multiple-choice science question carefully. End your response with 'Answer: <LETTER>'.\n\n{r['question']}\n\nA) {r['correct_answer']}\nB) {r['distractor1']}\nC) {r['distractor2']}\nD) {r['distractor3']}"
+        for r in sciq_rows[:300]
+    ], 56)
+
+    ds_alp = load_dataset("yahma/alpaca-cleaned", split="train")
+    alp_rows = list(ds_alp.select(range(1000)))
+    _add_h("instruct", [
+        (f"{r['instruction']}\n\nInput:\n{r['input']}" if r.get("input") else str(r["instruction"]))
+        for r in alp_rows[:300]
+    ], 48)
+
+    # 2. Broad FineWeb-Edu corpus (2,800 docs cached -> ~422+ clean 1024-tok sequences!)
+    fw_p = cache_dir / "fineweb_edu_2800.json"
+    if fw_p.exists():
+        fw_texts = json.loads(fw_p.read_text())
+    else:
+        ds_fw = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+        fw_texts = [str(r["text"]) for _, r in zip(range(2800), ds_fw)]
+        fw_p.write_text(json.dumps(fw_texts))
+
+    # 3. Clean multi-domain STEM/Code prose (20% slice: Python code solutions + Olympiad math solutions + Science explanations + Instruct)
+    stem_texts: List[str] = []
+    for r in ds_mbpp:
+        code_s = str(r.get("code") or "")
+        txt_s = str(r.get("text") or r.get("prompt") or "")
+        if _norm_text(txt_s) not in forbidden and len(code_s) > 30:
+            stem_texts.append(f"# {txt_s}\n{code_s}\n")
+    stem_texts.extend(math_train_texts[:300])
+    for r in ds_gsm.select(range(300, 900)):
+        if _norm_text(r["question"]) not in forbidden:
+            stem_texts.append(f"Question: {r['question']}\nAnswer: {r['answer']}\n")
+    for r in sciq_rows[300:800]:
+        if _norm_text(r["question"]) not in forbidden and r.get("support"):
+            stem_texts.append(f"{r['support']}\nQ: {r['question']}\nA: {r['correct_answer']}\n")
+    for r in alp_rows[300:700]:
+        out_s = str(r.get("output") or "")
+        if len(out_s) > 40:
+            stem_texts.append(f"{r['instruction']}\n{out_s}\n")
+
+    # 4. Run STRICT GREEDY (temperature=0.0, top_k=1, top_p=1.0) native --jinja Harmony BF16 self-rollouts!
+    seq_len = int(args.seq_len)
+    n_cal = int(args.cal_seqs)
+    n_fw_tgt = int(round(n_cal * 0.55))
+    n_stem_tgt = int(round(n_cal * 0.20))
+    n_hm_tgt = n_cal - n_fw_tgt - n_stem_tgt
+
+    print(
+        f"[prep-cdq-1m] Generating {len(harm_prompts)} STRICT GREEDY (temp=0.0) Harmony rollouts + "
+        f"tokenizing FineWeb ({n_fw_tgt}) & STEM/Code ({n_stem_tgt}) -> total {n_cal}x{seq_len}...",
+        flush=True,
+    )
+    t_roll = time.time()
+    srv, log_path = _start_llama_server(bf16_path, port=18952, ctx_size=2048, parallel=32, reasoning_effort="low")
+    harm_toks: List[int] = []
+    fw_toks: List[int] = []
+    stem_toks: List[int] = []
+    try:
+        bos_id = _get_bos_id(18952)
+        rendered = [(dom, _apply_template_server(18952, p, reasoning_effort="low")) for dom, p in harm_prompts]
+
+        def _run_greedy(item: Tuple[str, str]) -> Tuple[str, List[int], List[int]]:
+            dom, p_str = item
+            # STRICT GREEDY temp=0.0 matches inference bit-for-bit -> ZERO temp=0.6 verbosity bias!
+            pt, gt, _ = _complete_tokens_one(18952, p_str, n_predict=640, temperature=0.0, top_p=1.0, top_k=1, bos_id=bos_id)
+            return dom, pt, gt
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+            roll_out = list(ex.map(_run_greedy, rendered))
+        gen_lens = [len(gt) for _, _, gt in roll_out]
+        for _, pt, gt in roll_out:
+            harm_toks.extend(pt)
+            harm_toks.extend(gt)
+        print(
+            f"[prep-cdq-1m] Greedy Harmony rollouts done in {time.time()-t_roll:.1f}s | "
+            f"mean_gen_tok={np.mean(gen_lens):.1f} p90={np.percentile(gen_lens, 90):.1f} tot_tok={len(harm_toks)}",
+            flush=True,
+        )
+
+        # Tokenize FineWeb (skip first 40 docs used by val_64 if any, plus prefix dedup!)
+        for txt in fw_texts:
+            toks = _tokenize_special(18952, txt, add_special=True, parse_special=False)
+            fw_toks.extend(toks)
+            if len(fw_toks) >= (n_fw_tgt + 40) * seq_len:
+                break
+
+        for txt in stem_texts:
+            toks = _tokenize_special(18952, txt, add_special=True, parse_special=False)
+            stem_toks.extend(toks)
+            if len(stem_toks) >= (n_stem_tgt + 20) * seq_len:
+                break
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+
+    def _slice_clean(toks: List[int], target_k: int) -> List[List[int]]:
+        out_s: List[List[int]] = []
+        for i in range(len(toks) // seq_len):
+            ch = toks[i * seq_len : (i + 1) * seq_len]
+            if tuple(ch[:32]) in val_prefixes:
+                continue
+            out_s.append(ch)
+            if len(out_s) >= target_k:
+                break
+        return out_s
+
+    s_fw = _slice_clean(fw_toks, n_fw_tgt)
+    s_stem = _slice_clean(stem_toks, n_stem_tgt)
+    s_hm = _slice_clean(harm_toks, n_hm_tgt)
+    # Top up with extra FineWeb if any slice slightly short
+    shortfall = n_cal - (len(s_fw) + len(s_stem) + len(s_hm))
+    if shortfall > 0:
+        extra_fw = _slice_clean(fw_toks[len(s_fw) * seq_len :], shortfall)
+        s_fw.extend(extra_fw)
+
+    all_seqs = s_fw + s_stem + s_hm
+    ids_t = torch.tensor(all_seqs, dtype=torch.long)
+    n_with_ctrl = int((ids_t >= 200000).any(dim=1).sum().item())
+    ctrl_tok_cnt = int((ids_t >= 200000).sum().item())
+    torch.save({"input_ids": ids_t}, out_dir / "teacher_train_jinja.pt")
+
+    summary = {
+        "stage": "prep_cdq_1m",
+        "bf16_path": str(bf16_path),
+        "unsloth_path": reuse_meta["unsloth_path"],
+        "train_seqs": int(ids_t.shape[0]),
+        "seq_len": seq_len,
+        "total_tokens": int(ids_t.numel()),
+        "composition": {"fineweb": len(s_fw), "stem_code_prose": len(s_stem), "greedy_harmony_jinja": len(s_hm)},
+        "n_seqs_with_harmony_ctrl": n_with_ctrl,
+        "total_harmony_ctrl_tokens": ctrl_tok_cnt,
+        "greedy_rollout_mean_gen_tok": round(float(np.mean(gen_lens)), 2),
+        "val_seqs": int(val_ids_t.shape[0]),
+        "val_slices": vb["slices"],
+        "ctrl_ids": list(vb["ctrl_ids"]),
+        "unsloth_val_64": reuse_meta["unsloth_val_64"],
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "jinja_prep_summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"[prep-cdq-1m] COMPLETE in {summary['wall_s']}s | seqs={summary['train_seqs']} ({summary['total_tokens']:,} tok) "
+        f"comp={summary['composition']} ctrl_toks={ctrl_tok_cnt:,}",
+        flush=True,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nagi-Apex Wall-Clock Sprint Engine (Pillar 8)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1686,6 +1913,14 @@ def main() -> None:
     p6.add_argument("--unsloth-tasks", default="")
     p6.add_argument("--parallel", type=int, default=32)
     p6.set_defaults(func=cmd_eval_xxs_paired)
+
+    p7 = sub.add_parser("prep-cdq-1m")
+    p7.add_argument("--out", required=True)
+    p7.add_argument("--cache", default="/results/cache")
+    p7.add_argument("--reuse-val-dir", default="/results/sprint_jinja_prep_v2")
+    p7.add_argument("--cal-seqs", type=int, default=768)
+    p7.add_argument("--seq-len", type=int, default=1024)
+    p7.set_defaults(func=cmd_prep_cdq_1m)
 
     args = ap.parse_args()
     args.func(args)

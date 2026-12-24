@@ -1,0 +1,15 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar11_InversionFree_CDQuant_DualOracle.lean
+=== COMPILE & AXIOM AUDIT ===
+'InversionFreeCDQuantDualOracle.theorem11a_inversion_free_asymmetric_exactness' does not depend on any axioms
+'InversionFreeCDQuantDualOracle.theorem11b_cdquant_monotone_descent_step' depends on axioms: [propext]
+'InversionFreeCDQuantDualOracle.theorem11c_full_block_hessian_dominates_diagonal' depends on axioms: [propext]
+'InversionFreeCDQuantDualOracle.theorem11d_scale_range_search_dominates_max_lock' depends on axioms: [propext]
+'InversionFreeCDQuantDualOracle.theorem11e_dual_oracle_layer_induction' does not depend on any axioms
+'InversionFreeCDQuantDualOracle.QField.theorem11f_qfield_nonvacuity' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'InversionFreeCDQuantDualOracle.theorem11g_concrete_cdq_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

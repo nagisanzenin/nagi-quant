@@ -337,6 +337,64 @@ def sprint_harmony_stage3(
     return _exec_bounded(job, bundle_b64, cmd, 1260, "H200-8c-64G-harmony-stage3")
 
 
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=540,
+    startup_timeout=45,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_prep_cdq_1m(job: str, bundle_b64: str, cal_seqs: int = 768) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint prep-cdq-1m --out $OUT --cache /results/cache "
+        f"--reuse-val-dir /results/sprint_jinja_prep_v2 --cal-seqs {cal_seqs} --seq-len 1024"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 480, "H200-4c-48G-prep-cdq-1m")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=8.0,
+    memory=65536,
+    volumes={"/results": vol},
+    timeout=2100,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_compile_cdq_xxs(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    stage2_gguf: str,
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
+    n_cal: int = 768,
+    cdq_passes: int = 2,
+    cdq_alpha: float = 0.35,
+    alpha_qep: float = 0.20,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_apex qep-ldlq --out $OUT --prep-dir /results/{prep_dir} "
+        f"--stage2-gguf '{stage2_gguf}' --dst-name '{dst_name}' --n-cal {n_cal} --fw-frac -1.0 "
+        f"--alpha-qep {alpha_qep} --knee-kv-only --cdq-passes {cdq_passes} --cdq-alpha {cdq_alpha} "
+        f"--full-tuple-ldlq --dual-oracle-guard --verify-logits --template-bf16 --skip-smoke --eval-math 0 --cache /results/cache"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 1980, "H200-8c-64G-compile-cdq-xxs")
+
+
 @app.local_entrypoint()
 def main(
     action: str,
@@ -396,6 +454,14 @@ def main(
         res = sprint_harmony_stage3.remote(
             job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"),
             stage2_gguf=src_gguf, dst_name=dst_name, eval_math=n_math,
+        )
+    elif action == "prep_cdq_1m":
+        res = sprint_prep_cdq_1m.remote(job=job, bundle_b64=b64, cal_seqs=cal_seqs)
+    elif action == "compile_cdq_xxs":
+        res = sprint_compile_cdq_xxs.remote(
+            job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v1"),
+            stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
+            dst_name=dst_name, n_cal=cal_seqs,
         )
     else:
         raise ValueError(f"Unknown action: {action}")

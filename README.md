@@ -1,8 +1,8 @@
 # `nagi-quant-theory` — Formal Mathematical & Experimental Laboratory for Sub-4-Bit Flagship LLM Quantization
 
 > **Open Research Monograph, Formal Proof Canon & Reproducible Quantization Lab**  
-> [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25604535.svg)](https://doi.org/10.5281/zenodo.25604535)  
-> **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0 · **DOI:** [`10.5281/zenodo.25604535`](https://doi.org/10.5281/zenodo.25604535)  
+> [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25604534.svg)](https://doi.org/10.5281/zenodo.25604534)  
+> **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0 · **DOI:** [`10.5281/zenodo.25604534`](https://doi.org/10.5281/zenodo.25604534)  
 > **Artifacts:** [**Technical Report PDF (`v1.0.0`, 8 pp.)**](paper/nagi_quant_theory_v1.pdf) · [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
 
 ![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](docs/figures/e17_nagi_iq2_xxs_benchmark.png)
@@ -95,7 +95,7 @@ Released under the [Apache-2.0 License](LICENSE). If you build on the Lean 4 the
   institution = {Independent Research},
   year        = {2026},
   month       = dec,
-  doi         = {10.5281/zenodo.25604535},
+  doi         = {10.5281/zenodo.25604534},
   url         = {https://github.com/nagisanzenin/nagi-quant-theory}
 }
 ```

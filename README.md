@@ -1,7 +1,8 @@
 # `nagi-quant-theory` — Formal Mathematical & Experimental Laboratory for Sub-4-Bit Flagship LLM Quantization
 
 > **Open Research Monograph, Formal Proof Canon & Reproducible Quantization Lab**  
-> **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0  
+> [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25604535.svg)](https://doi.org/10.5281/zenodo.25604535)  
+> **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0 · **DOI:** [`10.5281/zenodo.25604535`](https://doi.org/10.5281/zenodo.25604535)  
 > **Artifacts:** [**Technical Report PDF (`v1.0.0`, 8 pp.)**](paper/nagi_quant_theory_v1.pdf) · [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
 
 ![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](docs/figures/e17_nagi_iq2_xxs_benchmark.png)
@@ -88,10 +89,13 @@ PYTHONPATH=src uv run --with torch --with numpy --with gguf --with jsonschema --
 Released under the [Apache-2.0 License](LICENSE). If you build on the Lean 4 theorems, boundary laws, or `Nagi-CDQ` GGUF compiler:
 
 ```bibtex
-@misc{duong2026nagiquanttheory,
-  author       = {Duong, Quan},
-  title        = {nagi-quant-theory: Machine-Checked Formal Theory and Empirical Boundary Laws for Sub-4-Bit GGUF LLM Quantization},
-  year         = {2026},
-  howpublished = {\url{https://github.com/nagisanzenin/nagi-quant-theory}}
+@techreport{duong2026nagiquanttheory,
+  author      = {Duong, Quan},
+  title       = {Why Extreme Sub-4-Bit Quantization Fails on Reasoning LLMs: 12 Empirical Boundary Laws, 128 Machine-Checked Lean 4 Theorems, and Inversion-Free Stock-GGUF Compilation (Nagi-CDQ)},
+  institution = {Independent Research},
+  year        = {2026},
+  month       = dec,
+  doi         = {10.5281/zenodo.25604535},
+  url         = {https://github.com/nagisanzenin/nagi-quant-theory}
 }
 ```

@@ -1,7 +1,12 @@
 # `nagi-quant-theory` — Formal Mathematical & Experimental Laboratory for Sub-4-Bit Flagship LLM Quantization
 
-> **Private Research Monograph & Living Formal Canon**  
-> **Author:** Duong Quan (`nagisanzenin`) · **Goal:** Build one cohesive, Lean 4 machine-checked body of quantization mathematics and systems science, and continuously extend it to achieve undisputed, reproducible **SOTA on flagship 30B+ local LLMs** (starting with `Muse-Glimmer-1.5-30B` at `<= 10.72 GiB` in unmodified stock `llama.cpp`).
+> **Open Research Monograph, Formal Proof Canon & Reproducible Quantization Lab**  
+> **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0  
+> **Artifacts:** [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
+
+![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](docs/figures/e17_nagi_iq2_xxs_benchmark.png)
+
+> **Why this repository is public:** Most extreme GGUF quantization pipelines ship only final weights (and occasionally binary `imatrix` artifacts) without publishing the mathematical theory, failure modes, calibration design, or quantization solver code. This repository releases the entire scientific record—**11 self-contained Lean 4 proof pillars (128 theorems, `0 sorry`)**, **17 full experiment suites (`E01–E17`) including every failed hypothesis and 12 empirical boundary laws**, and the **bit-exact GPU GGML compiler & unit test suite (`61/61 pytest`)**—as an open foundation for the local-LLM quantization community.
 
 ---
 
@@ -52,20 +57,20 @@ Full positive, negative, and boundary-law ledger in [`theory/01_EMPIRICAL_SYNTHE
     - **3-Way 5-Channel Harmony `--jinja` Diagnostic (`Boundary Law #9`):** Proved that `Stage 3` (`QEP+AWQ+LDLQ` calibrated on plain text) actually **beat `Unsloth` `-13.3%` on held-out `FineWeb`** (`0.05217 vs 0.06018`) while exploding **`3.87×–4.66×` in KL / `7.33×` in Margin** on native Harmony `--jinja` tokens (`200000–200023`) due to zero Hessian energy in the Harmony control-token nullspace (`Pillar9 :: theorem9a`).
     - **Harmony-Native `Post-RCO` on `Unsloth UD-IQ2_XS` (`0 B` diff, `0.6536%` bytes patched):** Swept **`16 / 16` Harmony metrics** (`Overall KL -14.96%`, `FineWeb -7.40%`, `Jinja-Code -18.07%`, `Jinja-Math -18.04%`, `Jinja-Sci -16.58%`, **`Jinja-Ctrl -20.75%`**, **`Jinja-Math Margin -48.20%`**, `Jinja-Code Flip -1.021 pp`, `verify-logits 3/3`), yet STILL inflated `MATH-250` generation length (`323s/250`, `trunc=20/250`, `193/250 = 77.20%`; fail-fast stopped, HF release withheld) — proving **`Boundary Law #10` (`Pillar9 :: theorem9b`)**: unconstrained **Forward-KL** uniquely shrinks logit temperature ($\beta^* = v/(v+s) < 1$), inflating thinking length on `4/4` runs (`E11, E13, E14, E15`).
     - **E16 `< 10 GiB` Harmony-Hessian Stage 3 on `UD-IQ2_XXS` (`9.9964 GiB`, `-7.04 MB`, `ZERO` Forward-KL, `Boundary Law #11`):** Won **`417/417` (`100%`)** matrices (`verify-logits 3/3`) and **completely cured Boundary Law #9** (`Overall Harmony KL -9.51%`, **`Jinja-Ctrl KL -45.67%`**, **`Jinja-Math KL -40.17%`**, `Jinja-Code KL -18.02%` — beating even `+721 MB` bigger `UD-IQ2_XS` on Math & Ctrl KL!). Yet `FineWeb` degraded `+8.79%` KL / `+24.03%` Margin (`Jinja-Sci +3.21%`) from `n_cal=160` narrow GSM8K/MBPP Hessian overfitting + `14` mid-layer `ffn_gate/up` (`1.47B` params) `IQ3_S→IQ3_XXS` donors, dropping live `MATH-64` from `51/64 (79.69%, trunc=1)` → `48/64 (75.00%, trunc=4, p90=821)` (fail-fast aborted at `~$3.41/$4.50`, HF withheld, formalized in **Pillar X**).
-    - **E17 Pillar XI `Nagi-CDQ` Sub-10 GiB SOTA Win (`9.9983 GiB`, `-4.79 MiB`, HF LIVE):** Eliminated FFN donor downgrades (`56/56` crushed K/V → `Q4_K` paid purely by `27/27` `Q4_K → IQ4_XS`), scaled calibration to `512 × 1,024` diverse + strict-greedy `temp=0.0` Harmony tokens, and deployed inversion-free full-$H_{I_t,I_t}$ `CDQuant` + `Full-Tuple LDLQ` + 3-Stream Dual-Oracle Guard (`413/417` wins, `-38.34%` LM-head MSE, `verify-logits 3/3`). Swept **`12/12` Harmony `val_64` metrics** (`Overall KL -12.98%`, `Math KL -39.65%`, `Code KL -21.20%`, `Sci KL -9.10%`, `Ctrl KL -39.93%`) and crushed `Unsloth UD-IQ2_XXS` on paired `A100-80GB` downstream eval: **`MMLU-Pro STEM` `86.00%` vs `83.50%` (`+2.50 pp`, McNemar 11–6, `-12.6` mean tok, `17.5%` faster!)**, **`HumanEval` `96.95%` tie**, **`Strict JSON` `100.0%` (`19.6%` faster)**, **`0.000%` loops**. Released live at [`nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF).
+    - **E17 Pillar XI `Nagi-CDQ` Sub-10 GiB Win (`9.9983 GiB`, `-4.79 MiB`, HF LIVE):** Eliminated FFN donor downgrades (`56/56` crushed K/V → `Q4_K` funded purely by `27/27` `Q4_K → IQ4_XS`), scaled calibration to `512 × 1,024` zero-contamination diverse + strict-greedy `temp=0.0` Harmony tokens, and deployed inversion-free full-$H_{I_t,I_t}$ `CDQuant` + `Full-Tuple LDLQ` + 3-Stream Dual-Oracle Guard (`413/417` wins, `-38.34%` LM-head MSE, `verify-logits 3/3`). Swept **`12/12` Harmony `val_64` metrics** (`Overall KL -12.98%`, `Math KL -39.65%`, `Code KL -21.20%`, `Sci KL -9.10%`, `Ctrl KL -39.93%`; honest `+10.60%` plain-text FineWeb KL trade-off via EIV attenuation) and beat `Unsloth UD-IQ2_XXS` on the full **`1,064`-prompt** paired greedy eval (`3-Bench Macro Avg: 87.25% vs 86.68% [+0.57 pp]`): **`MMLU-Pro STEM (200)` `86.00%` vs `83.50%` (`+2.50 pp`, McNemar 11–6, `-12.6` mean tok, `17.5%` faster)**, **`HumanEval (164)` `96.95%` tie**, **`Full MATH-500 (500, max_tok=2048)` `78.80%` vs `79.60%` (`-0.80 pp`, `2×` fewer loops on split 2)**, **`Strict JSON (200)` `100.0%` (`19.6%` faster)**, **`0.000%` loops** across MMLU+JSON. Released live at [`nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) and [`ggml-org/llama.cpp#35799`](https://github.com/ggml-org/llama.cpp/discussions/35799).
 
 ---
 
 ## 3. Repository Map & Verification Commands
 
 ```text
-theory/          Unified mathematical monograph (11 Pillars), empirical synthesis (E01–E17, 12 Findings/Boundary Laws), SOTA roadmap, open problems (P1–P11)
+theory/          Unified mathematical monograph (11 Pillars), empirical synthesis (E01–E17, 12 Findings/Boundary Laws), SOTA roadmap, open problems (P1–P12)
 formal/          11 pure Lean 4.37.1 proof pillars (128 theorems, 0 sorry) + verify_all.sh + axiom receipts
 src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Inversion-Free Asymmetric Nagi-CDQ + Full-Tuple LDLQ + Scale-Range Search + Dual-Oracle compiler, Polyak T2b/c engine, M-OPKL & Harmony Sprint trainer, EB-MoE, eval harness
 tests/           Unit & brute-force optimality tests (61/61 pytest PASS: all 15 formats, 262K/32K/8K lattices, CDQuant lazy-BLAS3 & AWQ invariance, Knee-KV allocator, Dual-Oracle guard, Harmony boundary mask, Reverse-KL, EB-MoE)
 experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (E01–E17)
 paper/           LaTeX technical report source
-docs/            Nagi-Apex v1 technical report & benchmark visual evidence plots
+docs/            Technical reports, Hugging Face Model Card mirror & publication benchmark figures
 ```
 
 ### Run All Tests Locally
@@ -76,4 +81,17 @@ PYTHONPATH=src uv run --with torch --with numpy --with gguf --with jsonschema --
 ### Re-Verify All 128 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
 ```bash
 ./formal/verify_all.sh
+```
+
+## 4. Citation & License
+
+Released under the [Apache-2.0 License](LICENSE). If you build on the Lean 4 theorems, boundary laws, or `Nagi-CDQ` GGUF compiler:
+
+```bibtex
+@misc{duong2026nagiquanttheory,
+  author       = {Duong, Quan},
+  title        = {nagi-quant-theory: Machine-Checked Formal Theory and Empirical Boundary Laws for Sub-4-Bit GGUF LLM Quantization},
+  year         = {2026},
+  howpublished = {\url{https://github.com/nagisanzenin/nagi-quant-theory}}
+}
 ```

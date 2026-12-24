@@ -19,7 +19,9 @@ Every `.lean` file in this directory is **100% self-contained in pure Lean 4 cor
 | [`Pillar7_ParetoSOTA_Dominance.lean`](Pillar7_ParetoSOTA_Dominance.lean) | `ParetoSOTADominance` | 10 | [`receipts/Pillar7_receipt.txt`](receipts/Pillar7_receipt.txt) |
 | [`Pillar8_JinjaControlShift_Sprint.lean`](Pillar8_JinjaControlShift_Sprint.lean) | `JinjaControlShiftSprint` | 8 | [`receipts/Pillar8_receipt.txt`](receipts/Pillar8_receipt.txt) |
 | [`Pillar9_Nullspace_ForwardKL_Shrinkage.lean`](Pillar9_Nullspace_ForwardKL_Shrinkage.lean) | `NullspaceForwardKLShrinkage` | 7 | [`receipts/Pillar9_receipt.txt`](receipts/Pillar9_receipt.txt) |
-| **Total (9 Pillars)** | **Pure Lean 4.37.1 core** | **114** | **All `0 sorry`, `0` custom axioms** |
+| [`Pillar10_CalibrationSupport_DonorTradeoff.lean`](Pillar10_CalibrationSupport_DonorTradeoff.lean) | `CalibrationSupportDonorTradeoff` | 7 | [`receipts/Pillar10_receipt.txt`](receipts/Pillar10_receipt.txt) |
+| [`Pillar11_InversionFree_CDQuant_DualOracle.lean`](Pillar11_InversionFree_CDQuant_DualOracle.lean) | `InversionFreeCDQuantDualOracle` | 7 | [`receipts/Pillar11_receipt.txt`](receipts/Pillar11_receipt.txt) |
+| **Total (11 Pillars)** | **Pure Lean 4.37.1 core** | **128** | **All `0 sorry`, `0` custom axioms** |
 
 ## Re-Verify Everything
 

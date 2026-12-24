@@ -1,4 +1,4 @@
-# Open Mathematical Problems (`P1–P9`)
+# Open Mathematical Problems (`P1–P12`)
 
 This living ledger tracks solved and open formal theorems in Lean 4 as our unified body of quantization science evolves toward undisputed SOTA on 30B+ flagship models.
 
@@ -15,12 +15,19 @@ This living ledger tracks solved and open formal theorems in Lean 4 as our unifi
 ### ~~P6~~ — Exact Margin-to-Pass@1 Transfer Bound for Multi-Step Greedy Reasoning — **RESOLVED (`Pillar7 :: theorem7g + theorem7h` & `Pillar8 :: theorem8a–8d`)**
 - **Resolution:** Proved exact strict monotonicity and telescoping linear lower bound $(1 - p_{\text{v2}})^K - (1 - p_U)^K \ge (p_U - p_{\text{v2}}) K (1 - p_U)^{K-1} > 0$ for multi-step greedy trajectory survival (`theorem7g`), coupled with the empirical 30B Pinsker scaling law $\text{Acc} = 91.18\% - 23.28\sqrt{\text{KL}_{\text{gen}}}$ ($R^2 = 0.9593$) and algebraic Cantelli finite-sample win-probability monotonicity (`theorem7h`). Extended in **Pillar VIII** to exact Harmony control-token subspace covariate shift (`theorem8a`), geometric stopping-hazard truncation amplification (`theorem8b`), 5-channel deployment simplex $\Delta^4$ Pareto dominance (`theorem8c`), and truncation-penalized accuracy recovery (`theorem8d`).
 
+### ~~P8~~ — Optimal Multi-Domain Calibration Hessian Mixing Ratio (`FineWeb` vs On-Policy) for Pareto-Strict QEP+LDLQ — **RESOLVED (`Pillar10 :: theorem10d + 10e`)**
+- **Resolution:** `Pillar10 :: theorem10d` derived the exact feasible mixing band $(E_{\text{fw,max}} - B_{\text{fw}})/s_{\text{fw}} < \lambda < (B_{\text{harm}} - E_{\text{harm,min}})/s_{\text{harm}}$ where both `FineWeb` and `Harmony` strictly beat baseline; E16 proved $\lambda = 0.50$ at `n_cal=160` falls below $\lambda_{\min}$ (`FineWeb +8.79%`, `Margin +24.0%`), motivating $\lambda \in [0.75, 0.85]$ with `n_cal >= 512` + `0` FFN donor downgrades (`theorem10b`).
+
+### ~~P10~~ — Zero-Nullspace Hessian Coverage Bounds for Special Control-Token Subspaces in Second-Order PTQ (`LDLQ` / `QEP`) — **RESOLVED (`Pillar9 :: theorem9a` + `Pillar10 :: theorem10a + 10d`, Empirically Confirmed in E16–E17)**
+- **Resolution:** `E16` proved empirically that mixing Harmony into $H_{\text{cal}}$ completely eliminates the `4.66×` nullspace blowup (`Jinja-Ctrl KL -45.67%`, `Jinja-Math KL -40.17%`), while `E17` confirmed that scaling to `512 × 1,024` diverse + strict-greedy `temp=0.0` Harmony tokens with zero FFN donor downgrades cures `Jinja-Sci` (`+3.21% → -9.10%`) and sweeps `12/12` Harmony metrics.
+
 ---
 
-## Active Open Problems (`P3–P5, P7–P10`)
+## Active Open Problems (`P3–P5, P7, P9, P11–P12`)
 
-### ~~P10~~ — Zero-Nullspace Hessian Coverage Bounds for Special Control-Token Subspaces in Second-Order PTQ (`LDLQ` / `QEP`) — **RESOLVED (`Pillar9 :: theorem9a` + `Pillar10 :: theorem10a + 10d`, Empirically Confirmed in E16)**
-- **Resolution:** `E16` proved empirically that mixing `50%` Harmony into $H_{\text{cal}}$ completely eliminates the `4.66×` nullspace blowup (`Jinja-Ctrl KL -45.67%`, `Jinja-Math KL -40.17%`), while `Pillar10 :: theorem10a + 10d` established the exact upper bound on Harmony share (`<= 25%` at `n_cal >= 512`) needed to prevent `FineWeb` OOD degradation (`Boundary Law #11`).
+### P12 — Variance-Debiased Errors-in-Variables (`EIV`) Asymmetric CDQuant (`E17` Discovery)
+- **Motivation (`E17` + `Pillar9 :: theorem9b`):** In `E17`, `Nagi-CDQ` cut LM-Head `output.weight` L2 MSE by `-38.34%` overall (`-18.1%` on FineWeb, `-49.4%` on Harmony) and swept `12/12` Harmony KL metrics (`-39.65%` Math, `-39.93%` Control), yet plain-text `FineWeb` KL increased `+10.60%` (`0.0824 → 0.0911`). Classical Errors-in-Variables regression shows that minimizing $\|Q x_q - W x_{\text{bf}}\|_2^2$ under noisy quantized upstream inputs $x_q = x_{\text{bf}} + \epsilon$ induces a strictly contractive slope bias $\beta^* = v / (v + \sigma_\epsilon^2) < 1$ (identical algebra to Forward-KL logit shrinkage in `Pillar9 :: theorem9b`), softening out-of-distribution logit temperature.
+- **Statement to Formalize:** Prove in Lean 4 that subtracting the empirical activation-error covariance $\alpha \Sigma_\epsilon$ (regularized total least squares / EIV debiasing) or enforcing post-projection logit-variance preservation $\text{Var}(Q x_q) = \text{Var}(W x_{\text{bf}})$ on `output.weight` eliminates EIV logit-scale attenuation and recovers simultaneous strict KL dominance on **both** `FineWeb` and all 4 `Harmony` channels.
 
 ### P11 — Mode-Seeking Reverse-KL vs Norm-Locked Forward-KL Distillation for Reasoning Models (`Boundary Law #10`)
 - **Motivation (`Pillar9 :: theorem9b + theorem9c`):** All `4/4` unconstrained Forward-KL Post-RCO runs (`E11, E13, E14, E15`) inflated `MATH-500` reasoning length (`+9%` to `+26%`) because mass-covering Forward KL uniquely shrinks global logit scale $\beta^* = v/(v+s) < 1$ under irreducible 2-bit angular noise $s > 0$.
@@ -38,9 +45,6 @@ This living ledger tracks solved and open formal theorems in Lean 4 as our unifi
 
 ### P7 — Zero-Overhead Block-Local Gauge Equivariance Without `RMSNorm` Folding
 - **Statement to Formalize:** `Pillar3 :: theorem6` proved offline global `R1` rotation fails on `W2A16` because it folds `RMSNorm` gains into 2-bit weights. Investigate whether **in-block paired Hadamard / Givens rotations** that exclude `RMSNorm` gains (e.g., per-sub-block `Q/K` head rotations or post-`SiLU` `FFN` `down` transforms) contract weight outliers without violating `theorem6`.
-
-### ~~P8~~ — Optimal Multi-Domain Calibration Hessian Mixing Ratio (`FineWeb` vs On-Policy) for Pareto-Strict QEP+LDLQ — **RESOLVED (`Pillar10 :: theorem10d + 10e`)**
-- **Resolution:** `Pillar10 :: theorem10d` derived the exact feasible mixing band $(E_{\text{fw,max}} - B_{\text{fw}})/s_{\text{fw}} < \lambda < (B_{\text{harm}} - E_{\text{harm,min}})/s_{\text{harm}}$ where both `FineWeb` and `Harmony` strictly beat baseline; E16 proved $\lambda = 0.50$ at `n_cal=160` falls below $\lambda_{\min}$ (`FineWeb +8.79%`, `Margin +24.0%`), motivating $\lambda \in [0.75, 0.85]$ with `n_cal >= 512` + `0` FFN donor downgrades (`theorem10b`).
 
 ### P9 — Minimum-Cost Paired Benchmark Power Design (`< 0.45 pp` McNemar SE)
 - **Statement to Formalize:** Combine `Pillar7 :: theorem7h` with domain-specific discordant rates $p_{\text{disc},m}$ and inference token-cost $c_m$ to solve the minimum-dollar benchmark allocation $(N_1, \dots, N_M)$ achieving `> 97%` paired statistical power at true margin $\Delta = +1.0\text{ pp}$ under indie GPU budgets (`< $2.00`).

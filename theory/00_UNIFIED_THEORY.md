@@ -6,7 +6,7 @@
 
 ## Architecture of the Body of Knowledge
 
-Our theory unifies nine mathematical pillars that govern extreme weight-only LLM quantization (`1.5 – 3.5 bpw`) from single-weight information theory up to 52-layer 30B flagship Pareto-dominant SOTA engineering, Harmony `--jinja` control-token alignment, and Forward-KL logit-shrinkage physics:
+Our theory unifies eleven mathematical pillars (`128` machine-checked Lean 4 theorems) that govern extreme weight-only LLM quantization (`1.5 – 3.5 bpw`) from single-weight information theory up to 52-layer 30B flagship sub-10 GiB stock `llama.cpp` compilation, Harmony `--jinja` control-token alignment, Forward-KL logit-shrinkage physics, convex-knee bit-budget allocation, and inversion-free asymmetric coordinate descent:
 
 ```
   Pillar I:    Rate-Distortion & LUT Geometry           (30 Lean 4 theorems)
@@ -30,6 +30,12 @@ Our theory unifies nine mathematical pillars that govern extreme weight-only LLM
   Pillar IX:   Nullspace & Forward-KL Shrinkage (T9a–g) ( 7 Lean 4 theorems)
       ↓  Zero-Hessian Harmony nullspace blowup (Boundary Law #9: 4.66× KL),
          Forward-KL optimal logit-scale shrinkage beta* = v/(v+s) < 1 (Law #10)
+  Pillar X:    Calibration Support & Donor Tradeoff     ( 7 Lean 4 theorems)
+      ↓  Simpson's domain overfitting (Law #11), convex-knee donor asymmetry
+         (zero FFN downgrades), token-cap truncation loss, two-domain mixing band
+  Pillar XI:   Inversion-Free CDQuant & Dual Oracle     ( 7 Lean 4 theorems)
+      ↓  Zero-inversion asymmetric quadratic exactness, monotone lazy-BLAS3 CDQuant,
+         full H_{I_t,I_t} Top-K re-ranking, scale-range clipping, 3-stream induction
 ```
 
 ---

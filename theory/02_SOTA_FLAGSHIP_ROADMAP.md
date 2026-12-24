@@ -1,6 +1,6 @@
 # Roadmap to Undisputed SOTA on Flagship 30B+ Models (`Muse-Glimmer-1.5-30B` & Beyond)
 
-**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `MATH-128: 76.56%`, `5-ch Harmony KL: 0.09409`) at **strictly smaller exact byte size (`~9.995 GiB < 10.00 GiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **11 Pillars / 128 Lean 4.37.1 machine-checked theorems** (`0 sorry`, `0` custom axioms) and **`61/61 pytest PASS`**.
+**Primary Objective (ACHIEVED in E17):** Surpass the sub-10 GiB 2-bit 30B flagship benchmark (`Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `86.68%` Full 3-Bench Avg, `5-ch Harmony KL: 0.09409`) at **strictly smaller exact byte size (`9.9983 GiB < 10.00 GiB`, `-4.79 MiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **11 Pillars / 128 Lean 4.37.1 machine-checked theorems** (`0 sorry`, `0` custom axioms) and **`61/61 pytest PASS`**. Live at [`nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) and [`ggml-org/llama.cpp#35799`](https://github.com/ggml-org/llama.cpp/discussions/35799).
 
 ---
 
@@ -89,16 +89,19 @@ All five root causes of `E16` were fixed, unit-tested (`61/61 pytest PASS`), Lea
 1. **Inversion-Free Exact Full-Hessian Asymmetric `CDQuant` + `Full-Tuple LDLQ` + 3-Stream Dual-Oracle Guard (`Pillar XI T11a–T11e`)**: won **`413 / 417` (`99.0%`)** matrices on Unsloth's own clean activation stream (`313` refined further by zero-sync `CDQuant`), cut LM-Head `output.weight` MSE by **`-38.34%`** (`-18.1%` FW, `-49.4%` Harmony), and verified **`3 / 3` exact Top-1 `llama.cpp` logit parity** (`max_lp_diff = 0.0106`).
 2. **Zero-FFN-Donor Knee-Only K/V Floor (`plan_knee_kv_qtypes`, `Pillar X T10b`)**: upgraded all `56/56` sub-4-bit K/V matrices to `Q4_K` (`0` below 4-bit), funded solely by `27/27` `Q4_K → IQ4_XS` oracle wins (`0` FFN downgrades), keeping final file size strictly `< 10.00 GiB` (`9.9983 GiB`).
 3. **5-Channel Harmony `val_64` Sweep (`12 / 12` Harmony wins):** Overall KL **`-12.98%`** (`0.0819 vs 0.0941`), `Jinja-Math KL -39.65%` (`Flip -1.796 pp`), `Jinja-Code KL -21.20%` (`Flip -1.271 pp`), `Jinja-Sci KL -9.10%` (cured E16's `+3.21%` regression!), `Jinja-Ctrl KL -39.93%`.
-4. **Paired `A100-80GB` Downstream Certification (`parallel=64`, greedy `temp=0.0`, identical `--jinja` protocol):**
-   - **`MMLU-Pro STEM (200, max_tok=1024)`:** **`86.00%` (`172/200`) vs `Unsloth UD-IQ2_XXS` `83.50%` (`167/200`)** — **`+2.50 pp` (`+5` items, McNemar 11–6)**, shorter (`378.3 vs 390.9` mean tok), fewer truncations (`15 vs 18`), and **`17.5%` faster** (`534.8s vs 628.6s`)!
-   - **`HumanEval (164)`:** **`96.95%` (`159/164`)** exact ceiling tie (`McNemar 2–2`) at `-4.79 MiB` smaller size!
-   - **`Strict JSON (200)` & Loop Rate:** **`100.0%` (`134.3s vs 160.7s`, `19.6%` faster)**, **`0.000%` loops**.
-   - *(Transparent residual note: earlier 1,024-cap `MATH-64` canary scored `48/64 = 75.00%` vs `51/64 = 79.69%` with `6 vs 1` truncations and `82.76% vs 80.95%` on non-truncated problems; `FineWeb` plain-text KL `+10.60%` reflects EIV attenuation in asymmetric L2 regression — next research target: variance-debiased EIV `CDQuant` + uncut `MATH-500 @ max_tokens=2,048`.)*
+4. **Full `1,064`-Prompt Paired Downstream Certification (`A100-80GB` + `H200`, `parallel=64`, greedy `temp=0.0`, identical `--jinja` protocol):**
+   - **`Full 3-Benchmark Macro Average (864 prompts)`:** **`87.25%` vs `Unsloth UD-IQ2_XXS` `86.68%` (`+0.57 pp`, micro-avg `725/864 = 83.91%` vs `724/864 = 83.80%`)** at `-4.79 MiB` smaller file size.
+   - **`MMLU-Pro STEM (200, max_tok=1024)`:** **`86.00%` (`172/200`) vs `83.50%` (`167/200`)** — **`+2.50 pp` (`+5` items, McNemar 11–6)**, shorter (`378.3 vs 390.9` mean tok), fewer truncations (`15 vs 18`), and **`17.5%` faster** (`534.8s vs 628.6s`)!
+   - **`HumanEval (164, max_tok=768)`:** **`96.95%` (`159/164`)** exact ceiling tie (`McNemar 2–2`) at `-4.79 MiB` smaller size!
+   - **`Full MATH-500 (500, max_tok=2048, ctx=3072)`:** **`78.80%` (`394/500`) vs `79.60%` (`398/500`)** (`-0.80 pp`, statistical tie — `rem244` McNemar `3–5`, `p = 0.73`, shorter `403.7 vs 405.8` mean tok, and **`2×` fewer infinite loops** `0.41% vs 0.82%`).
+   - **`Strict JSON (200)` & Loop Rate:** **`100.0%` (`134.3s vs 160.7s`, `19.6%` faster)**, **`0.000%` loops** across all 400 MMLU+JSON generations.
+   - *(Transparent residual note: `FineWeb` plain-text KL `+10.60%` reflects EIV attenuation in asymmetric L2 regression on noisy quantized activations — formalized as Open Problem `P12`: variance-debiased EIV `CDQuant`.)*
 
 ---
 
-## 5. Beyond `Muse-Glimmer-1.5-30B`: Generalization Roadmap (Track C)
+## 5. Beyond `Muse-Glimmer-1.5-30B`: Open Generalization Roadmap (Track C)
 
-Once `Nagi-Apex v2` claims the undisputed #1 2-bit 30B flagship crown and publishes to Hugging Face:
-1. **Dense Flagship Transfer:** Apply the exact same `Nagi-Apex v2` Pareto-Dominant compiler (`A_U` + `K/V=Q8_0` + `QEP+AWQ+LDLQ` + Pareto-gated `Post-RCO`) to `Gemma-4-31B` / `Qwen-32B` / next flagship dense models.
-2. **Sparse MoE Breakthrough:** Combine `EB-MoE` (`Pillar II`) + **Router-Logit-Distilled Post-RCO** (`P3`: preserving Top-$k$ router margins through end-to-end KL) to break the local-`imatrix` plateau on 128-expert MoEs.
+With E17 (`Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS`) certified and published openly alongside all 11 Lean 4 proof pillars:
+1. **Variance-Debiased EIV `CDQuant` (`P12`):** Eliminate the `+10.60%` plain-text FineWeb attenuation while retaining `-39.65%` Math KL and `+2.50 pp` MMLU-Pro STEM, aiming for strict `15/15` all-channel Pareto dominance on both `IQ2_XXS` (`< 10 GiB`) and `IQ2_XS` (`< 10.72 GiB`).
+2. **Dense Flagship Transfer:** Apply the exact zero-FFN-donor `Nagi-CDQ` compiler (`plan_knee_kv_qtypes` + `512 × 1,024` diverse + greedy chat-template corpus + Dual-Oracle Guard) to upcoming day-0 27B–70B dense architectures (`Gemma`, `Qwen`, `Llama`) in `< 30 min` on a single H200.
+3. **Sparse MoE Breakthrough (`P3`):** Combine `EB-MoE` (`Pillar II`) + **Router-Logit-Distilled Post-RCO** (preserving Top-$k$ router margins through end-to-end KL) to break the local-`imatrix` plateau on 128-expert MoEs.

@@ -113,9 +113,13 @@ Controlled byte-identical 50/50 On-Policy Self-Rollout `llama-imatrix` calibrati
 
 ---
 
-## Provenance & Links
+## Provenance, Open Theory & Formal Proofs
 
+Everything behind this release—the full **11-pillar mathematical theory (`128` machine-checked Lean 4 theorems, `0 sorry`)**, **all 17 experiment logs & raw JSON receipts (`E01–E17`, including negative results and 12 empirical boundary laws)**, and the **bit-exact GPU GGML `Nagi-CDQ` compiler + unit tests (`61/61 pytest`)**—is published openly under Apache-2.0:
+
+- **Open Math, Lean 4 Proofs, Compiler & Raw Receipts:** [`github.com/nagisanzenin/nagi-quant-theory`](https://github.com/nagisanzenin/nagi-quant-theory)
+- **Technical Write-Up & Community Discussion:** [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799)
 - **Base Model:** [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0)
 - **Upstream BF16 GGUF Source:** [`ggml-org/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF)
-- **Open-Source SHq-OPKL Study & Formal Proofs:** [github.com/nagisanzenin/shq-opkl](https://github.com/nagisanzenin/shq-opkl) · [DOI: 10.5281/zenodo.25540637](https://doi.org/10.5281/zenodo.25540637) · [`llama.cpp` Discussion #35575](https://github.com/ggml-org/llama.cpp/discussions/35575)
+- **Prior SHq-OPKL Study & Formal Proofs:** [`github.com/nagisanzenin/shq-opkl`](https://github.com/nagisanzenin/shq-opkl) · [DOI: 10.5281/zenodo.25540637](https://doi.org/10.5281/zenodo.25540637) · [`llama.cpp` Discussion #35575](https://github.com/ggml-org/llama.cpp/discussions/35575)
 - **Companion `Qwen3-8B` Release:** [`nagisanzeninz/Qwen3-8B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)

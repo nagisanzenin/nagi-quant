@@ -1696,6 +1696,9 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
 def cmd_post_rco(args: argparse.Namespace) -> None:
     t0 = time.time()
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     out_dir = Path(args.out)
     prep_dir = Path(args.prep_dir)
     src_gguf = Path(args.src_gguf)
@@ -1799,20 +1802,24 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
             handles.append(mod.ls.register_post_accumulate_grad_hook(_mk(buf)))
 
         sw_seqs = int(args.sweep_seqs)
+        sw_idxs = _next_batch(sw_seqs)
+        sw_mb = 2
+        n_sw_chunks = max(1, (len(sw_idxs) + sw_mb - 1) // sw_mb)
         loss_sw = 0.0
-        for idx in _next_batch(sw_seqs):
-            x = train_t["input_ids"][idx : idx + 1].to(device)
+        for si in range(0, len(sw_idxs), sw_mb):
+            bi = sw_idxs[si : si + sw_mb]
+            x = train_t["input_ids"][bi].to(device)
             logits = model(x)[:, :-1, :]
             tot, _, _, _ = _mopkl_loss_and_metrics(
                 logits,
-                train_t["top_idx"][idx : idx + 1].to(device, dtype=torch.long),
-                train_t["top_prob"][idx : idx + 1].to(device),
-                train_t["tail_prob"][idx : idx + 1].to(device),
+                train_t["top_idx"][bi].to(device, dtype=torch.long),
+                train_t["top_prob"][bi].to(device),
+                train_t["tail_prob"][bi].to(device),
                 lambda_margin=lambda_margin,
                 margin_cap=margin_cap,
             )
-            (tot / sw_seqs).backward()
-            loss_sw += float(tot.item()) / sw_seqs
+            (tot / n_sw_chunks).backward()
+            loss_sw += float(tot.item()) / n_sw_chunks
 
         for h in handles:
             h.remove()
@@ -1860,7 +1867,8 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
     best_snap = _snap()
     history = [{"step": 0, "val64": init_val}]
     total_sub_flips = 0
-    sweep_steps = {40, 80} if total_steps >= 80 else set()
+    sweep_steps = {35, 70} if total_steps >= 80 else set()
+    micro_bs = 2
 
     model.train()
     for step in range(1, total_steps + polish_steps + 1):
@@ -1875,21 +1883,24 @@ def cmd_post_rco(args: argparse.Namespace) -> None:
         opt.zero_grad(set_to_none=True)
 
         loss_acc, kl_acc, m_acc = 0.0, 0.0, 0.0
-        for idx in _next_batch(grad_accum):
-            x = train_t["input_ids"][idx : idx + 1].to(device)
+        step_idxs = _next_batch(grad_accum)
+        n_mb = max(1, (len(step_idxs) + micro_bs - 1) // micro_bs)
+        for bi_s in range(0, len(step_idxs), micro_bs):
+            bi = step_idxs[bi_s : bi_s + micro_bs]
+            x = train_t["input_ids"][bi].to(device)
             logits = model(x)[:, :-1, :]
             tot, kl_v, m_v, _ = _mopkl_loss_and_metrics(
                 logits,
-                train_t["top_idx"][idx : idx + 1].to(device, dtype=torch.long),
-                train_t["top_prob"][idx : idx + 1].to(device),
-                train_t["tail_prob"][idx : idx + 1].to(device),
+                train_t["top_idx"][bi].to(device, dtype=torch.long),
+                train_t["top_prob"][bi].to(device),
+                train_t["tail_prob"][bi].to(device),
                 lambda_margin=lambda_margin,
                 margin_cap=margin_cap,
             )
-            (tot / grad_accum).backward()
-            loss_acc += float(tot.item()) / grad_accum
-            kl_acc += float(kl_v.item()) / grad_accum
-            m_acc += float(m_v.item()) / grad_accum
+            (tot / n_mb).backward()
+            loss_acc += float(tot.item()) / n_mb
+            kl_acc += float(kl_v.item()) / n_mb
+            m_acc += float(m_v.item()) / n_mb
 
         torch.nn.utils.clip_grad_norm_(scale_params + norm_params, max_norm=1.0)
         opt.step()

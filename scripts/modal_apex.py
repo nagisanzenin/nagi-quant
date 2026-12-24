@@ -221,8 +221,8 @@ def apex_qep_ldlq(
 @app.function(
     image=spin_image,
     gpu="H200",
-    cpu=8.0,
-    memory=65536,
+    cpu=4.0,
+    memory=49152,
     volumes={"/results": vol},
     timeout=1080,
     startup_timeout=180,
@@ -239,7 +239,7 @@ def apex_post_rco(
     prep_dir: str,
     src_gguf: str,
     dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
-    steps: int = 120,
+    steps: int = 100,
     polish_steps: int = 20,
 ) -> Dict[str, object]:
     cmd = (
@@ -247,17 +247,17 @@ def apex_post_rco(
         f"--src-gguf '{src_gguf}' --dst-name '{dst_name}' --steps {steps} --polish-steps {polish_steps} "
         f"--grad-accum 4 --lr-scale 3e-4 --lr-norm 1e-4 --lambda-margin 0.20 --margin-cap 2.0 --sweep-seqs 16"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 960, "H200-8c-64G-apex-post-rco")
+    return _exec_bounded(job, bundle_b64, cmd, 960, "H200-4c-48G-apex-post-rco")
 
 
 @app.function(
     image=spin_image,
     gpu="H200",
-    cpu=8.0,
+    cpu=4.0,
     memory=32768,
     volumes={"/results": vol},
-    timeout=1500,
-    startup_timeout=180,
+    timeout=1260,
+    startup_timeout=120,
     retries=0,
     max_containers=1,
     min_containers=0,
@@ -270,7 +270,7 @@ def apex_eval(job: str, bundle_b64: str, specs: str, reasoning_effort: str = "lo
         f"python -m nagi_quant.run_post_rco eval --out $OUT --cache /results/cache "
         f"--specs '{specs}' --reasoning-effort {reasoning_effort}"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 1380, "H200-8c-32G-apex-eval")
+    return _exec_bounded(job, bundle_b64, cmd, 1180, "H200-4c-32G-apex-eval")
 
 
 @app.local_entrypoint()
@@ -293,7 +293,7 @@ def main(
     n_cal: int = 256,
     alpha_qep: float = 0.50,
     embd_out_override: str = "",
-    steps: int = 120,
+    steps: int = 100,
     polish_steps: int = 20,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]

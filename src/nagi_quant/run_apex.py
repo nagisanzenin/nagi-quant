@@ -1556,6 +1556,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         Xv_in_q: torch.Tensor,
         Xv_in_u: torch.Tensor,
         damp_frac: float = 0.01,
+        probe_awq: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, Tuple[np.ndarray, torch.Tensor]], Dict[str, torch.Tensor], Dict[str, Any]]:
         """Optimize FP32 RMSNorm + coupled matrices with Pareto-safe QEP + AWQ Gauge + Block-LDLQ + CDQuant."""
         nonlocal n_ldlq_wins, n_iq4xs_wins, n_iq4xs_total, n_awq_wins, n_total_mats
@@ -1648,7 +1649,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         final_qids = best_g0_qids
         final_sum = best_g0_sum
 
-        if n_low > 0:
+        if probe_awq and n_low > 0:
             w_rms = (w_sq_acc / n_low).sqrt()
             cs_ratio = float(((a_rms * w_rms).sum().square() / (a_rms.square().sum() * w_rms.square().sum()).clamp_min(1e-18)).item())
             if cs_ratio < awq_norm_thresh:
@@ -1727,7 +1728,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             t_a0 = time.time()
             attn_names = [f"{p}.attn_q.weight", f"{p}.attn_k.weight", f"{p}.attn_v.weight", f"{p}.attn_gate.weight"]
             attn_norm_q, attn_mats, attn_u_mats, info_a = _optimize_coupled_norm_group(
-                f"{p}.attn_norm.weight", attn_names, X_bf, X_q, Xv_bf, Xv_q, Xv_u, damp_frac=0.01
+                f"{p}.attn_norm.weight", attn_names, X_bf, X_q, Xv_bf, Xv_q, Xv_u, damp_frac=0.01, probe_awq=False
             )
             t_a = time.time() - t_a0
 
@@ -1827,7 +1828,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             t_c0 = time.time()
             ffn_in_names = [f"{p}.ffn_gate.weight", f"{p}.ffn_up.weight"]
             ffn_norm_q, ffn_mats, ffn_u_mats, info_c = _optimize_coupled_norm_group(
-                f"{p}.ffn_norm.weight", ffn_in_names, X_bf, X_q, Xv_bf, Xv_q, Xv_u, damp_frac=0.01
+                f"{p}.ffn_norm.weight", ffn_in_names, X_bf, X_q, Xv_bf, Xv_q, Xv_u, damp_frac=0.01, probe_awq=(il == 0)
             )
             t_c = time.time() - t_c0
 
@@ -2019,7 +2020,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         lm_best_cfg = {"alpha_qep": -1.0, "gamma": 0.0, "qtype": TYPE_NAMES[lm_s2_qid]}
         lm_best_qid = lm_s2_qid
         pc_lm = prepare_ldlq_cholesky(H_lm, bsz=256, damp_frac=0.01, use_block_order=True)
-        lm_alphas = (0.0, 0.35) if cdq_passes > 0 else ((0.0, 0.35, 0.65) if alpha_qep <= 0.40 else (0.0, 0.50, 0.85))
+        lm_alphas = (0.35,) if cdq_passes > 0 else ((0.0, 0.35, 0.65) if alpha_qep <= 0.40 else (0.0, 0.50, 0.85))
         best_a_for_awq = lm_alphas[0]
         if lm_qid in SUPPORTED_LDLQ_QTYPES:
             for a_try in lm_alphas:
@@ -2038,24 +2039,25 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     lm_best_cfg = {"alpha_qep": a_try, "gamma": 0.0, "qtype": TYPE_NAMES[lm_qid]}
                     best_a_for_awq = a_try
                 del wq_try
-            w_tgt_lm, _ = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=best_a_for_awq, damp_frac=0.02)
-            s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=0.25, s_min=0.25, s_max=4.0)
-            pc_try = scale_ldlq_cholesky_awq(pc_lm, s_lm)
-            n_try = lm_norm_cur / s_lm
-            hv_try = _rms_norm(Xv_q, n_try, rms_eps)
-            inv_slm = 1.0 / s_lm
-            rb_try, wq_try, m_try = _quant_and_cdq(
-                lm_bf * s_lm[None, :], w_tgt_lm * s_lm[None, :], H_lm * (inv_slm[:, None] * inv_slm[None, :]),
-                C_lm * inv_slm[None, :], lm_qid, 0.01, hv_try, hv_lm_bf, pc=pc_try, row_chunk=32_768, W_bf_ref=lm_bf,
-            )
-            print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={best_a_for_awq:.2f} gamma=0.25 -> val={m_try[0]:.5f} fw={m_try[1]:.5f} hm={m_try[2]:.5f}", flush=True)
-            if m_try[0] < lm_best_m[0] * 0.998 and m_try[1] <= lm_best_m[1] * 1.002 and m_try[2] <= lm_best_m[2] * 1.002:
-                lm_best_m = m_try
-                lm_best_rb = rb_try
-                lm_best_norm = n_try
-                lm_best_qid = lm_qid
-                lm_best_cfg = {"alpha_qep": best_a_for_awq, "gamma": 0.25, "qtype": TYPE_NAMES[lm_qid]}
-            del wq_try
+            if cdq_passes <= 0:
+                w_tgt_lm, _ = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=best_a_for_awq, damp_frac=0.02)
+                s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=0.25, s_min=0.25, s_max=4.0)
+                pc_try = scale_ldlq_cholesky_awq(pc_lm, s_lm)
+                n_try = lm_norm_cur / s_lm
+                hv_try = _rms_norm(Xv_q, n_try, rms_eps)
+                inv_slm = 1.0 / s_lm
+                rb_try, wq_try, m_try = _quant_and_cdq(
+                    lm_bf * s_lm[None, :], w_tgt_lm * s_lm[None, :], H_lm * (inv_slm[:, None] * inv_slm[None, :]),
+                    C_lm * inv_slm[None, :], lm_qid, 0.01, hv_try, hv_lm_bf, pc=pc_try, row_chunk=32_768, W_bf_ref=lm_bf,
+                )
+                print(f"  [lm-head {TYPE_NAMES[lm_qid]}] alpha={best_a_for_awq:.2f} gamma=0.25 -> val={m_try[0]:.5f} fw={m_try[1]:.5f} hm={m_try[2]:.5f}", flush=True)
+                if m_try[0] < lm_best_m[0] * 0.998 and m_try[1] <= lm_best_m[1] * 1.002 and m_try[2] <= lm_best_m[2] * 1.002:
+                    lm_best_m = m_try
+                    lm_best_rb = rb_try
+                    lm_best_norm = n_try
+                    lm_best_qid = lm_qid
+                    lm_best_cfg = {"alpha_qep": best_a_for_awq, "gamma": 0.25, "qtype": TYPE_NAMES[lm_qid]}
+                del wq_try
 
         lm_best_err, lm_best_fw = lm_best_m[0], lm_best_m[1]
         n_total_mats += 1

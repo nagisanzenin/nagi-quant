@@ -366,7 +366,7 @@ def sprint_prep_cdq_1m(job: str, bundle_b64: str, cal_seqs: int = 768) -> Dict[s
     cpu=8.0,
     memory=65536,
     volumes={"/results": vol},
-    timeout=2100,
+    timeout=2400,
     startup_timeout=60,
     retries=0,
     max_containers=1,
@@ -381,7 +381,7 @@ def sprint_compile_cdq_xxs(
     prep_dir: str,
     stage2_gguf: str,
     dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
-    n_cal: int = 768,
+    n_cal: int = 512,
     cdq_passes: int = 1,
     cdq_alpha: float = 0.30,
     alpha_qep: float = 0.20,
@@ -392,7 +392,7 @@ def sprint_compile_cdq_xxs(
         f"--alpha-qep {alpha_qep} --knee-kv-only --cdq-passes {cdq_passes} --cdq-alpha {cdq_alpha} "
         f"--full-tuple-ldlq --dual-oracle-guard --verify-logits --template-bf16 --skip-smoke --eval-math 0 --cache /results/cache"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 1980, "H200-8c-64G-compile-cdq-xxs")
+    return _exec_bounded(job, bundle_b64, cmd, 2280, "H200-8c-64G-compile-cdq-xxs")
 
 
 @app.local_entrypoint()

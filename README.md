@@ -5,7 +5,7 @@
 
 ---
 
-## 1. The Cohesive 5-Pillar Mathematical Body (`80` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
+## 1. The Cohesive 6-Pillar Mathematical Body (`89` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
 
 Every algorithmic decision in this repository is anchored to pure Lean 4 proofs (`0` Mathlib dependencies, explicit `QField` rational non-vacuity witnesses, verified `#print axioms` receipts):
 
@@ -13,10 +13,11 @@ Every algorithmic decision in this repository is anchored to pure Lean 4 proofs 
 |---|---|---:|---|---|
 | **Pillar I** | [`formal/Pillar1_RateDistortion_LUT.lean`](formal/Pillar1_RateDistortion_LUT.lean) | 30 | Bennett non-uniform bit-gain, scale-sign mirror folding, Sylvester–Hadamard spike contraction, heterogeneous GPTQ-EM descent, branchless LUT / NEON exactness | [`Pillar1_receipt.txt`](formal/receipts/Pillar1_receipt.txt) |
 | **Pillar II** | [`formal/Pillar2_Calibration_EBMoE.lean`](formal/Pillar2_Calibration_EBMoE.lean) | 16 | MSE-optimal Empirical-Bayes per-expert shrinkage (`EB-MoE`), exact stock GGUF imatrix quotient realizability, $E/k$ MoE union-bound risk, router-margin perturbation | [`Pillar2_receipt.txt`](formal/receipts/Pillar2_receipt.txt) |
-| **Pillar III** | [`formal/Pillar3_PostRCO_Horizon_Gauge.lean`](formal/Pillar3_PostRCO_Horizon_Gauge.lean) | 15 | Long-horizon variance compounding, cross-layer scale stitching, 13-format GGML homogeneity/bi-homogeneity, `SalientRMSMomentum` selectivity, hysteresis, **W2A16 RMSNorm-folding blowup** | [`Pillar3_receipt.txt`](formal/receipts/Pillar3_receipt.txt) |
+| **Pillar III** | [`formal/Pillar3_PostRCO_Horizon_Gauge.lean`](formal/Pillar3_PostRCO_Horizon_Gauge.lean) | 15 | Long-horizon variance compounding, cross-layer scale stitching, 15-format GGML homogeneity/bi-homogeneity, `SalientRMSMomentum` selectivity, hysteresis, **W2A16 RMSNorm-folding blowup** | [`Pillar3_receipt.txt`](formal/receipts/Pillar3_receipt.txt) |
 | **Pillar IV** | [`formal/Pillar4_SOTA_Breakthrough_T1_T4.lean`](formal/Pillar4_SOTA_Breakthrough_T1_T4.lean) | 11 | **T1** Embedding-vs-depth KKT exchange, **T2a/b/c** radial/angular Pythagoras floor + Cauchy–Schwarz sub-scale dominance + closed-form `IQ2_S` (`262,144`) & `IQ3_S` (`8,192`) lattice optimality, **T3** RMSNorm gauge & $2^{-2b}$ bottleneck concentration, **T4** diagonal `imatrix` blindness & Top-2 margin hinge (`M-OPKL`) | [`Pillar4_receipt.txt`](formal/receipts/Pillar4_receipt.txt) |
 | **Pillar V** | [`formal/Pillar5_Polyak_Discrete_Descent.lean`](formal/Pillar5_Polyak_Discrete_Descent.lean) | 8 | **T5a** Polyak efficiency-ranked multi-flip descent, **T5b** exact quadratic-bowl $4 L_0$ overshoot explosion threshold, **T5c** exact odd-parity `IQ2_XXS` (`32,768`) singleton-flip optimality, **T5d** finite-sample calibration SNR generalization ceiling, **T5e** held-out backtracking invariance | [`Pillar5_receipt.txt`](formal/receipts/Pillar5_receipt.txt) |
-| **Total** | **5 self-contained Lean 4 modules** | **80** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
+| **Pillar VI** | [`formal/Pillar6_NagiApex_QEP_KKT.lean`](formal/Pillar6_NagiApex_QEP_KKT.lean) | 9 | **T6a** Damped QEP orthogonal descent, **T6b** Block-Cholesky LDLQ Schur-complement dominance, **T6c** KKT Lagrangian exchange, **T6d** 16× GQA K/V precision dominance, **T6e** Cauchy–Schwarz AWQ gauge, **T6f** exact 8,388,608-codeword `IQ3_XXS` paired-parity argmin, **T6g** seeded `(1+λ)`-EvoPress monotonicity | [`Pillar6_receipt.txt`](formal/receipts/Pillar6_receipt.txt) |
+| **Total** | **6 self-contained Lean 4 modules** | **89** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
 
 Read the complete narrative synthesis in [`theory/00_UNIFIED_THEORY.md`](theory/00_UNIFIED_THEORY.md).
 
@@ -33,9 +34,12 @@ Full positive, negative, and boundary-law ledger in [`theory/01_EMPIRICAL_SYNTHE
 - **Dense `50/50` On-Policy `llama-imatrix` Scaling Law (`4/4` byte-identical wins):** `Qwen3-1.7B` (`+3.70 pp`), `Qwen3-8B` (`+2.55 pp`), `Muse-Glimmer-1.5-30B IQ3_XXS` (`+0.80 pp` MATH-500, `100%` JSON).
 
 ### Current Flagship Target (`Muse-Glimmer-1.5-30B` at `<= 10.72 GiB`)
-- **Current 2-bit benchmark to beat:** `Unsloth UD-IQ2_XS` (`10.7179 GiB`, `KL = 0.0483`, `MATH-500: 78.20%`, `HumanEval: 96.95%`, `MMLU-Pro STEM: 84.50%`, **`3-Bench Avg: 86.55%`**).
-- **What our controlled diagnostics proved:** Patching `Unsloth UD-IQ2_XS` post-hoc with `226K` calibration tokens hits the **Theorem 5d SNR ceiling** (`-30.0%` train KL vs `-5.31%` held-out KL; `Math+Sci` Top-1 flip `-0.036 pp`; `6/6` lattice sweeps backtracked).
-- **Next SOTA Attack (Track A in [`theory/02_SOTA_FLAGSHIP_ROADMAP.md`](theory/02_SOTA_FLAGSHIP_ROADMAP.md)):** Build a **Theorem-1 KKT Optimal Mixed-Precision Compiler** (`Pillar6_KKT_Allocation.lean`) directly from cached `Muse-Glimmer-1.5-30B-BF16.gguf` (`B_max = 10.65 GiB`, `Q3_K` embd, 0 1-bit tensors, exact Fisher-weighted per-tensor bit assignment) + `128×1024` On-Policy `imatrix` + gentle Post-RCO `M-OPKL` calibration!
+- **Current 2-bit benchmark to beat:** `Unsloth UD-IQ2_XS` (`10.7179 GiB`, `val_64 KL = 0.040947`, `MATH-500: 78.20%`, `HumanEval: 96.95%`, `MMLU-Pro STEM: 84.50%`, **`3-Bench Avg: 86.55%`**).
+- **Track A (`Nagi-Apex v1`, [`docs/NAGI_APEX_V1_REPORT.md`](docs/NAGI_APEX_V1_REPORT.md)) — Completed (`10.6462 GiB`, `38/38 pytest PASS`):**
+  - **Stage 3 (`QEP + AWQ + Block-ActOrder Schur LDLQ`):** Won **`417 / 417` (`100%`)** matrices vs stock `llama-quantize --imatrix` (`-10%` to `-62%` layer MSE, `-31.05%` LM-head MSE).
+  - **Stage 4 (`Post-RCO M-OPKL` + `8,788` Polyak flips):** Beat `Unsloth UD-IQ2_XS` on overall held-out `val_64` KL (`0.040078 vs 0.040947`), Top-1 Flip (`6.826% vs 7.188%`), `math_science` KL (`-15.47%`), and `code` KL (`-13.72%`).
+  - **Stage 5 (Stock `llama-server` 1,064-prompt greedy eval):** **`85.21%` 3-Bench Avg** (`MATH-500: 76.80%`, `HumanEval: 96.34%`, `MMLU-Pro STEM: 82.50%`, `Strict JSON: 100.00%`, `Loops: 0.0%`) — **`+1.93 pp` above v0.5.0 (`83.28%`)**, `-1.34 pp` short of `Unsloth UD-IQ2_XS` (`86.55%`) due to Stage 2 EvoPress assigning `IQ2_XXS` to `blk.0..3` under unweighted `output.weight` (`fineweb KL 0.0549 vs 0.0483`).
+- **Next SOTA Attack (`Nagi-Apex v2`, `~$3.50`):** Apply our verified `417/417`-winning Stage 3 (`QEP+AWQ+LDLQ`) + Stage 4 (`Post-RCO`) directly onto `Unsloth UD-IQ2_XS`'s `L00–L05`/`L47–L51`-protected bit-allocation (`+ K/V=Q8_0`) so `fineweb` starts at `<= 0.0483` instead of `0.0625`.
 
 ---
 

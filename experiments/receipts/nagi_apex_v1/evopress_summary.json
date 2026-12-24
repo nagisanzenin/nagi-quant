@@ -1,0 +1,278 @@
+{
+  "stage": "apex_evopress",
+  "stage2_gguf": "/results/apex_evopress_v1/Muse-Glimmer-1.5-30B-Nagi-Apex-Stage2.gguf",
+  "asm_stats": {
+    "dst": "/results/apex_evopress_v1/Muse-Glimmer-1.5-30B-Nagi-Apex-Stage2.gguf",
+    "n_tensors": 731,
+    "bytes": 11431272160,
+    "gib": 10.6462
+  },
+  "qtype_counts": {
+    "Q2_K": 1,
+    "IQ4_XS": 32,
+    "IQ2_XXS": 13,
+    "Q8_0": 104,
+    "IQ3_XXS": 116,
+    "IQ2_S": 34,
+    "IQ2_XS": 15,
+    "IQ3_S": 84,
+    "Q4_K": 16,
+    "Q5_K": 3
+  },
+  "token_embd_qtype": "Q2_K",
+  "output_qtype": "IQ4_XS",
+  "seed_winner": "kkt_knapsack",
+  "seed_kkt_val64": {
+    "kl": {
+      "overall": 0.054881,
+      "fineweb": 0.062226,
+      "code": 0.048128,
+      "math_science": 0.052821
+    },
+    "margin": {
+      "overall": 0.215837,
+      "fineweb": 0.233658,
+      "code": 0.198636,
+      "math_science": 0.211654
+    },
+    "flip_pct": {
+      "overall": 8.231,
+      "fineweb": 10.264,
+      "code": 6.73,
+      "math_science": 7.292
+    },
+    "composite": 0.098048
+  },
+  "seed_unsloth_upgraded_val64": {
+    "kl": {
+      "overall": 0.059188,
+      "fineweb": 0.061324,
+      "code": 0.050869,
+      "math_science": 0.064943
+    },
+    "margin": {
+      "overall": 0.235975,
+      "fineweb": 0.227307,
+      "code": 0.201818,
+      "math_science": 0.280532
+    },
+    "flip_pct": {
+      "overall": 8.595,
+      "fineweb": 10.537,
+      "code": 7.019,
+      "math_science": 7.84
+    },
+    "composite": 0.106383
+  },
+  "final_val64": {
+    "kl": {
+      "overall": 0.055267,
+      "fineweb": 0.058776,
+      "code": 0.046371,
+      "math_science": 0.059952
+    },
+    "margin": {
+      "overall": 0.222896,
+      "fineweb": 0.220311,
+      "code": 0.188964,
+      "math_science": 0.259931
+    },
+    "flip_pct": {
+      "overall": 8.298,
+      "fineweb": 10.28,
+      "code": 6.598,
+      "math_science": 7.62
+    },
+    "composite": 0.099846
+  },
+  "unsloth_val64": {
+    "kl": {
+      "overall": 0.040947,
+      "fineweb": 0.048304,
+      "code": 0.032014,
+      "math_science": 0.041053
+    },
+    "margin": {
+      "overall": 0.154319,
+      "fineweb": 0.174234,
+      "code": 0.124531,
+      "math_science": 0.16021
+    },
+    "flip_pct": {
+      "overall": 7.188,
+      "fineweb": 9.242,
+      "code": 5.455,
+      "math_science": 6.457
+    },
+    "composite": 0.071811
+  },
+  "kl_drop_vs_unsloth_pct": -34.97,
+  "flip_delta_vs_unsloth_pp": 1.11,
+  "n_accepted": 39,
+  "n_evals": 840,
+  "smoke": {
+    "ok": true,
+    "content": "391",
+    "reasoning": "What is 17 * 23? Answer with just the number.\n\nWe need just number. 17*23 = 391.",
+    "tokens": 38
+  },
+  "evo_log": [
+    {
+      "gen": 20,
+      "accepted": 12,
+      "fit16": 0.096096,
+      "val64": {
+        "kl": {
+          "overall": 0.055461,
+          "fineweb": 0.058834,
+          "code": 0.046607,
+          "math_science": 0.060268
+        },
+        "margin": {
+          "overall": 0.227545,
+          "fineweb": 0.227079,
+          "code": 0.194323,
+          "math_science": 0.261327
+        },
+        "flip_pct": {
+          "overall": 8.312,
+          "fineweb": 10.256,
+          "code": 6.647,
+          "math_science": 7.644
+        },
+        "composite": 0.10097
+      }
+    },
+    {
+      "gen": 40,
+      "accepted": 17,
+      "fit16": 0.09444,
+      "val64": {
+        "kl": {
+          "overall": 0.055288,
+          "fineweb": 0.058989,
+          "code": 0.046152,
+          "math_science": 0.059984
+        },
+        "margin": {
+          "overall": 0.225249,
+          "fineweb": 0.225675,
+          "code": 0.190306,
+          "math_science": 0.259681
+        },
+        "flip_pct": {
+          "overall": 8.217,
+          "fineweb": 10.121,
+          "code": 6.642,
+          "math_science": 7.507
+        },
+        "composite": 0.100338
+      }
+    },
+    {
+      "gen": 60,
+      "accepted": 22,
+      "fit16": 0.092958,
+      "val64": {
+        "kl": {
+          "overall": 0.055357,
+          "fineweb": 0.05896,
+          "code": 0.046117,
+          "math_science": 0.060274
+        },
+        "margin": {
+          "overall": 0.227486,
+          "fineweb": 0.229479,
+          "code": 0.191088,
+          "math_science": 0.261491
+        },
+        "flip_pct": {
+          "overall": 8.284,
+          "fineweb": 10.158,
+          "code": 6.769,
+          "math_science": 7.551
+        },
+        "composite": 0.100854
+      }
+    },
+    {
+      "gen": 80,
+      "accepted": 29,
+      "fit16": 0.091941,
+      "val64": {
+        "kl": {
+          "overall": 0.055319,
+          "fineweb": 0.058669,
+          "code": 0.046307,
+          "math_science": 0.06031
+        },
+        "margin": {
+          "overall": 0.225908,
+          "fineweb": 0.225297,
+          "code": 0.191188,
+          "math_science": 0.261361
+        },
+        "flip_pct": {
+          "overall": 8.263,
+          "fineweb": 10.056,
+          "code": 6.745,
+          "math_science": 7.63
+        },
+        "composite": 0.100501
+      }
+    },
+    {
+      "gen": 100,
+      "accepted": 35,
+      "fit16": 0.090868,
+      "val64": {
+        "kl": {
+          "overall": 0.0552,
+          "fineweb": 0.058906,
+          "code": 0.046297,
+          "math_science": 0.059656
+        },
+        "margin": {
+          "overall": 0.225368,
+          "fineweb": 0.225319,
+          "code": 0.191281,
+          "math_science": 0.259512
+        },
+        "flip_pct": {
+          "overall": 8.292,
+          "fineweb": 10.211,
+          "code": 6.652,
+          "math_science": 7.63
+        },
+        "composite": 0.100274
+      }
+    },
+    {
+      "gen": 120,
+      "accepted": 39,
+      "fit16": 0.089866,
+      "val64": {
+        "kl": {
+          "overall": 0.055267,
+          "fineweb": 0.058776,
+          "code": 0.046371,
+          "math_science": 0.059952
+        },
+        "margin": {
+          "overall": 0.222896,
+          "fineweb": 0.220311,
+          "code": 0.188964,
+          "math_science": 0.259931
+        },
+        "flip_pct": {
+          "overall": 8.298,
+          "fineweb": 10.28,
+          "code": 6.598,
+          "math_science": 7.62
+        },
+        "composite": 0.099846
+      }
+    }
+  ],
+  "wall_s": 1043.8
+}

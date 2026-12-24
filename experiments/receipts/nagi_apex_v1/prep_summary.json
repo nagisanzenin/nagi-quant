@@ -1,0 +1,53 @@
+{
+  "stage": "apex_prep",
+  "bf16_path": "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-BF16.gguf",
+  "unsloth_path": "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf",
+  "unsloth_bytes": 11508309792,
+  "unsloth_gib": 10.7179,
+  "imatrix_path": "/results/apex_prep_v2/im_apex_onpolicy.gguf",
+  "im_chunks": 96,
+  "train_seqs": 853,
+  "val_seqs": 64,
+  "val_slices": {
+    "fineweb": [
+      0,
+      24
+    ],
+    "code": [
+      24,
+      44
+    ],
+    "math_science": [
+      44,
+      64
+    ]
+  },
+  "seq_len": 1024,
+  "unsloth_val_64": {
+    "kl": {
+      "overall": 0.040947,
+      "fineweb": 0.048304,
+      "code": 0.032014,
+      "math_science": 0.041053
+    },
+    "margin": {
+      "overall": 0.154319,
+      "fineweb": 0.174234,
+      "code": 0.124531,
+      "math_science": 0.16021
+    },
+    "flip_pct": {
+      "overall": 7.188,
+      "fineweb": 9.242,
+      "code": 5.455,
+      "math_science": 6.457
+    },
+    "composite": 0.071811
+  },
+  "timings_s": {
+    "rollouts_tok": 651.1,
+    "imatrix": 393.02,
+    "teacher_extract": 161.88,
+    "wall": 669.44
+  }
+}

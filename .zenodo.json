@@ -1,0 +1,42 @@
+{
+  "title": "Why Extreme Sub-4-Bit Quantization Fails on Reasoning LLMs: 12 Empirical Boundary Laws, 128 Machine-Checked Lean 4 Theorems, and Inversion-Free Stock-GGUF Compilation (Nagi-CDQ)",
+  "upload_type": "publication",
+  "publication_type": "technicalnote",
+  "description": "An open formal mathematical canon (11 self-contained Lean 4.37.1 proof pillars, 128 theorems, 0 sorry, 0 custom axioms), 17 controlled empirical experiments (E01-E17) across 1.5B to 30B dense and 128-expert MoE LLMs documenting 12 empirical boundary laws (including every negative result), and the bit-exact GPU GGML Nagi-CDQ compiler (61/61 unit tests). On Muse-Glimmer-1.5-30B in unmodified stock llama.cpp, Nagi-CDQ produces Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf (9.9983 GiB, -4.79 MiB smaller than Unsloth UD-IQ2_XXS) in 29.4 minutes on a single H200 GPU, achieving 87.25% vs 86.68% (+0.57 pp) full 3-benchmark macro average across 1,064 paired greedy prompts, +2.50 pp on MMLU-Pro STEM (86.00% vs 83.50%, 17.5% faster), 96.95% HumanEval tie, 78.80% vs 79.60% Full MATH-500 (2x fewer loops on split 2), 100.0% Strict JSON (19.6% faster), and a 12/12 Harmony held-out KL sweep (-12.98% overall, -39.65% Math, -39.93% Control), alongside an open analysis of plain-text FineWeb EIV attenuation (+10.60%).",
+  "creators": [
+    {
+      "name": "Duong, Quan",
+      "affiliation": "Independent Researcher"
+    }
+  ],
+  "license": "apache-2.0",
+  "keywords": [
+    "LLM quantization",
+    "GGUF",
+    "llama.cpp",
+    "2-bit quantization",
+    "Lean 4",
+    "formal verification",
+    "coordinate descent",
+    "reasoning models",
+    "post-training quantization",
+    "boundary laws"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF",
+      "relation": "isSupplementedBy",
+      "resource_type": "model"
+    },
+    {
+      "identifier": "https://github.com/ggml-org/llama.cpp/discussions/35799",
+      "relation": "isDocumentedBy",
+      "resource_type": "other"
+    },
+    {
+      "identifier": "10.5281/zenodo.25540637",
+      "relation": "continues",
+      "resource_type": "software"
+    }
+  ]
+}

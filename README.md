@@ -2,7 +2,7 @@
 
 > **Open Research Monograph, Formal Proof Canon & Reproducible Quantization Lab**  
 > **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0  
-> **Artifacts:** [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
+> **Artifacts:** [**Technical Report PDF (`v1.0.0`, 8 pp.)**](paper/nagi_quant_theory_v1.pdf) · [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
 
 ![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](docs/figures/e17_nagi_iq2_xxs_benchmark.png)
 
@@ -69,7 +69,7 @@ formal/          11 pure Lean 4.37.1 proof pillars (128 theorems, 0 sorry) + ver
 src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Inversion-Free Asymmetric Nagi-CDQ + Full-Tuple LDLQ + Scale-Range Search + Dual-Oracle compiler, Polyak T2b/c engine, M-OPKL & Harmony Sprint trainer, EB-MoE, eval harness
 tests/           Unit & brute-force optimality tests (61/61 pytest PASS: all 15 formats, 262K/32K/8K lattices, CDQuant lazy-BLAS3 & AWQ invariance, Knee-KV allocator, Dual-Oracle guard, Harmony boundary mask, Reverse-KL, EB-MoE)
 experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (E01–E17)
-paper/           LaTeX technical report source
+paper/           Compiled Technical Report PDF (`nagi_quant_theory_v1.pdf`, 8 pp.) + LaTeX source (`nagi_quant_theory_v1.tex`)
 docs/            Technical reports, Hugging Face Model Card mirror & publication benchmark figures
 ```
 

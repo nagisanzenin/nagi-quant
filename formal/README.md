@@ -17,7 +17,9 @@ Every `.lean` file in this directory is **100% self-contained in pure Lean 4 cor
 | [`Pillar5_Polyak_Discrete_Descent.lean`](Pillar5_Polyak_Discrete_Descent.lean) | `PolyakDiscreteDescent` | 8 | [`receipts/Pillar5_receipt.txt`](receipts/Pillar5_receipt.txt) |
 | [`Pillar6_NagiApex_QEP_KKT.lean`](Pillar6_NagiApex_QEP_KKT.lean) | `NagiApexTheory` | 9 | [`receipts/Pillar6_receipt.txt`](receipts/Pillar6_receipt.txt) |
 | [`Pillar7_ParetoSOTA_Dominance.lean`](Pillar7_ParetoSOTA_Dominance.lean) | `ParetoSOTADominance` | 10 | [`receipts/Pillar7_receipt.txt`](receipts/Pillar7_receipt.txt) |
-| **Total (7 Pillars)** | **Pure Lean 4.37.1 core** | **99** | **All `0 sorry`, `0` custom axioms** |
+| [`Pillar8_JinjaControlShift_Sprint.lean`](Pillar8_JinjaControlShift_Sprint.lean) | `JinjaControlShiftSprint` | 8 | [`receipts/Pillar8_receipt.txt`](receipts/Pillar8_receipt.txt) |
+| [`Pillar9_Nullspace_ForwardKL_Shrinkage.lean`](Pillar9_Nullspace_ForwardKL_Shrinkage.lean) | `NullspaceForwardKLShrinkage` | 7 | [`receipts/Pillar9_receipt.txt`](receipts/Pillar9_receipt.txt) |
+| **Total (9 Pillars)** | **Pure Lean 4.37.1 core** | **114** | **All `0 sorry`, `0` custom axioms** |
 
 ## Re-Verify Everything
 

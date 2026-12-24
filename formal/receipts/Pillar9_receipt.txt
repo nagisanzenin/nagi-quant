@@ -1,0 +1,15 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean
+=== COMPILE & AXIOM AUDIT ===
+'NullspaceForwardKLShrinkage.theorem9a_zero_hessian_nullspace_blowup' depends on axioms: [propext]
+'NullspaceForwardKLShrinkage.theorem9b_forward_kl_logit_shrinkage_law' depends on axioms: [propext]
+'NullspaceForwardKLShrinkage.theorem9c_shrinkage_margin_compression' depends on axioms: [propext]
+'NullspaceForwardKLShrinkage.theorem9d_lower_noise_reduces_shrinkage' depends on axioms: [propext]
+'NullspaceForwardKLShrinkage.theorem9e_norm_locked_harmony_ptq_dominance' depends on axioms: [propext]
+'NullspaceForwardKLShrinkage.QField.theorem9f_qfield_nonvacuity' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'NullspaceForwardKLShrinkage.theorem9g_concrete_e15_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

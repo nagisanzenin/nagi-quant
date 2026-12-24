@@ -12,12 +12,19 @@ This living ledger tracks solved and open formal theorems in Lean 4 as our unifi
 ### ~~P2~~ — Exact Non-Diagonal Cholesky/LDLQ Advantage over Diagonal `imatrix` on Non-Uniform `IQ2_S`/`IQ3_S` Lattices — **RESOLVED (`Pillar6 :: theorem6b + theorem6f`)**
 - **Resolution:** Proved strict Schur-complement dominance of Block-Cholesky LDLQ over diagonal projection (`theorem6b_block_ldlq_schur_dominance`) and exact `8,388,608`-codeword paired-parity `IQ3_XXS` argmin (`theorem6f_iq3_xxs_paired_parity_optimality`). Empirically validated on `Muse-Glimmer-1.5-30B` with **`417 / 417` (`100.0%`)** matrix wins (`-10%` to `-62%` MSE; `-31.05%` LM head).
 
-### ~~P6~~ — Exact Margin-to-Pass@1 Transfer Bound for Multi-Step Greedy Reasoning — **RESOLVED (`Pillar7 :: theorem7g + theorem7h`)**
-- **Resolution:** Proved exact strict monotonicity and telescoping linear lower bound $(1 - p_{\text{v2}})^K - (1 - p_U)^K \ge (p_U - p_{\text{v2}}) K (1 - p_U)^{K-1} > 0$ for multi-step greedy trajectory survival (`theorem7g`), coupled with the empirical 30B Pinsker scaling law $\text{Acc} = 91.18\% - 23.28\sqrt{\text{KL}_{\text{gen}}}$ ($R^2 = 0.9593$) and algebraic Cantelli finite-sample win-probability monotonicity (`theorem7h`).
+### ~~P6~~ — Exact Margin-to-Pass@1 Transfer Bound for Multi-Step Greedy Reasoning — **RESOLVED (`Pillar7 :: theorem7g + theorem7h` & `Pillar8 :: theorem8a–8d`)**
+- **Resolution:** Proved exact strict monotonicity and telescoping linear lower bound $(1 - p_{\text{v2}})^K - (1 - p_U)^K \ge (p_U - p_{\text{v2}}) K (1 - p_U)^{K-1} > 0$ for multi-step greedy trajectory survival (`theorem7g`), coupled with the empirical 30B Pinsker scaling law $\text{Acc} = 91.18\% - 23.28\sqrt{\text{KL}_{\text{gen}}}$ ($R^2 = 0.9593$) and algebraic Cantelli finite-sample win-probability monotonicity (`theorem7h`). Extended in **Pillar VIII** to exact Harmony control-token subspace covariate shift (`theorem8a`), geometric stopping-hazard truncation amplification (`theorem8b`), 5-channel deployment simplex $\Delta^4$ Pareto dominance (`theorem8c`), and truncation-penalized accuracy recovery (`theorem8d`).
 
 ---
 
-## Active Open Problems (`P3–P5, P7–P9`)
+## Active Open Problems (`P3–P5, P7–P10`)
+
+### ~~P10~~ — Zero-Nullspace Hessian Coverage Bounds for Special Control-Token Subspaces in Second-Order PTQ (`LDLQ` / `QEP`) — **PARTIALLY RESOLVED (`Pillar9 :: theorem9a + theorem9e`)**
+- **Resolution & Remaining Tightness:** `Pillar9 :: theorem9a` proved the exact KKT nullspace error amplification identity $e_2^* = \frac{\lambda_1}{\lambda_1 + \epsilon} E$ explaining Stage 3's `-13.3%` FineWeb win paired with `4.66×` Harmony KL / `7.33×` Margin blowup (`E15`). Remaining work: derive the tightest empirical Harmony rollout fraction $p_{\text{jinja}}^*$ in $H_{\text{cal}}$ (`Track B`: `50%` FineWeb + `50%` greedy Harmony `--jinja`) for multi-layer `QEP + LDLQ`.
+
+### P11 — Mode-Seeking Reverse-KL vs Norm-Locked Forward-KL Distillation for Reasoning Models (`Boundary Law #10`)
+- **Motivation (`Pillar9 :: theorem9b + theorem9c`):** All `4/4` unconstrained Forward-KL Post-RCO runs (`E11, E13, E14, E15`) inflated `MATH-500` reasoning length (`+9%` to `+26%`) because mass-covering Forward KL uniquely shrinks global logit scale $\beta^* = v/(v+s) < 1$ under irreducible 2-bit angular noise $s > 0$.
+- **Statement to Formalize:** Prove that replacing Forward KL $D_{\text{KL}}(P \,\|\, Q)$ with mode-seeking Reverse KL $D_{\text{KL}}(Q \,\|\, P)$ (or enforcing hard `||output_norm||_2` norm-locking + greedy `temp=0.0` teacher rollouts) yields $\beta_{\text{RKL}}^* \ge 1$, preserving or sharpening `<|end|>` stopping hazards without sacrificing `FineWeb` or `HumanEval` fidelity.
 
 ### P3 — End-to-End Router-Margin Preservation for Sparse MoE (`128+` Experts)
 - **Statement to Formalize:** Extend `Pillar2 :: theorem4b` (single-layer Cauchy–Schwarz router margin) to $L$-layer cascaded sparse MoEs, bounding the compound routing-path divergence probability under quantization perturbation and proving that an explicit **Router Top-$k$ Margin Hinge** term reduces cross-layer expert-switch cascades.

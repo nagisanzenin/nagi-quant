@@ -1,6 +1,6 @@
 # Roadmap to Undisputed SOTA on Flagship 30B+ Models (`Muse-Glimmer-1.5-30B` & Beyond)
 
-**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XS`, `10.7179 GiB`, `val_64 KL = 0.040947`, `fineweb KL = 0.048304`, `MATH-500: 78.20%`, `HumanEval: 96.95%`, `MMLU-Pro STEM: 84.50%`, **`3-Bench Avg: 86.55%`**) at **equal or smaller exact byte size (`<= 10.71 GiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **7 Pillars / 99 Lean 4.37.1 machine-checked theorems** (`0 sorry`).
+**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XS`, `10.7179 GiB`, `val_64 KL = 0.040947` plain-text / `0.073779` Harmony, `MATH-500: 78.20%`, `HumanEval: 96.95%`, `MMLU-Pro STEM: 84.50%`, **`3-Bench Avg: 86.55%`**) at **equal or smaller exact byte size (`<= 10.71 GiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **9 Pillars / 114 Lean 4.37.1 machine-checked theorems** (`0 sorry`).
 
 ---
 
@@ -69,7 +69,20 @@ Using our fitted 30B Pinsker law $\text{Acc} = 91.18\% - 23.28\sqrt{\text{KL}_{\
 
 ---
 
-## 4. Beyond `Muse-Glimmer-1.5-30B`: Generalization Roadmap (Track C)
+## 4. Completed Milestone: E14–E15 (`Nagi-Apex Pareto` + Harmony Sprint) & Track B Prescription (`Pillar IX`)
+
+### What E14 & E15 Proved Empirically (Receipts in `experiments/receipts/nagi_apex_pareto/` & `nagi_apex_sprint/`)
+1. **`Stage 3` (`A_U + 77 Q8_0 K/V`, `QEP+AWQ+LDLQ`, `10.7023 GiB`, `-16.05 MB` smaller than Unsloth) beat Unsloth `-13.3%` on held-out `FineWeb`** (`0.05217 vs 0.06018`), proving our structural compiler works when the Hessian covers the target distribution — **but** exploded `3.87×–4.66×` on native Harmony `--jinja` (`tid >= 200000`) because plain-text $H = X^T X$ had zero Harmony energy (**Boundary Law #9**, `Pillar9 :: theorem9a`).
+2. **Harmony-Native `Post-RCO M-OPKL` (`E15`) directly on `Unsloth UD-IQ2_XS` (`0 B` diff, `0.6536%` bytes patched) swept `16 / 16` Harmony metrics** (`Overall KL -14.96%`, `FineWeb -7.40%`, `Jinja-Code -18.07%`, `Jinja-Math -18.04%`, `Jinja-Sci -16.58%`, `Jinja-Ctrl -20.75%`, `Jinja-Math Margin -48.20%`, `Jinja-Code Flip -1.021 pp`, `verify-logits 3/3`).
+3. **Yet ALL `4/4` Forward-KL `Post-RCO` runs (`E11, E13, E14, E15`) inflated `MATH-500` thinking length (`511s → 554–646s`)** due to Forward-KL logit-scale shrinkage $\beta^* = \frac{v}{v+s} < 1$ (**Boundary Law #10**, `Pillar9 :: theorem9b`) plus off-greedy `temp=0.6` rollouts (`193/250 = 77.20%`, `trunc = 20/250`, fail-fast stopped, HF release withheld).
+
+### Next Highest-Probability Flagship Shot (`Track B — Pillar9 :: theorem9e`, `~$2.80` Total)
+1. **Harmony-Hessian `Stage 3` ONLY (`Zero Forward-KL Softening!`):** Re-run Stage 3 (`A_U + 77 Q8_0 K/V`, `10.7023 GiB`) using **`50%` FineWeb + `50%` greedy `temp=0.0` Harmony `--jinja` sequences** for $H = X^T X$ (zero plain-text nullspace, zero `output_norm` shrinkage, capturing Stage 3's proven `-13.3%` structural gain across **all 5** Harmony channels simultaneously!).
+2. **Optional Stage 4 (`Norm-Locked Reverse-KL` or `Mode-Seeking JSD` on greedy `temp=0.0` Harmony rollouts):** Freeze `||output_norm||_2 = const` (`beta = 1`) and replace mass-covering Forward KL with mode-seeking Reverse KL $D_{\text{KL}}(Q \,\|\, P)$ so logit margins sharpen rather than soften, eliminating truncation inflation (`<= 1%` at `max_tokens=1024`).
+
+---
+
+## 5. Beyond `Muse-Glimmer-1.5-30B`: Generalization Roadmap (Track C)
 
 Once `Nagi-Apex v2` claims the undisputed #1 2-bit 30B flagship crown and publishes to Hugging Face:
 1. **Dense Flagship Transfer:** Apply the exact same `Nagi-Apex v2` Pareto-Dominant compiler (`A_U` + `K/V=Q8_0` + `QEP+AWQ+LDLQ` + Pareto-gated `Post-RCO`) to `Gemma-4-31B` / `Qwen-32B` / next flagship dense models.

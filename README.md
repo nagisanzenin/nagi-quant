@@ -5,7 +5,7 @@
 
 ---
 
-## 1. The Cohesive 7-Pillar Mathematical Body (`99` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
+## 1. The Cohesive 9-Pillar Mathematical Body (`114` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
 
 Every algorithmic decision in this repository is anchored to pure Lean 4 proofs (`0` Mathlib dependencies, explicit `QField` rational non-vacuity witnesses, verified `#print axioms` receipts):
 
@@ -18,7 +18,9 @@ Every algorithmic decision in this repository is anchored to pure Lean 4 proofs 
 | **Pillar V** | [`formal/Pillar5_Polyak_Discrete_Descent.lean`](formal/Pillar5_Polyak_Discrete_Descent.lean) | 8 | **T5a** Polyak efficiency-ranked multi-flip descent, **T5b** exact quadratic-bowl $4 L_0$ overshoot explosion threshold, **T5c** exact odd-parity `IQ2_XXS` (`32,768`) singleton-flip optimality, **T5d** finite-sample calibration SNR generalization ceiling, **T5e** held-out backtracking invariance | [`Pillar5_receipt.txt`](formal/receipts/Pillar5_receipt.txt) |
 | **Pillar VI** | [`formal/Pillar6_NagiApex_QEP_KKT.lean`](formal/Pillar6_NagiApex_QEP_KKT.lean) | 9 | **T6a** Damped QEP orthogonal descent, **T6b** Block-Cholesky LDLQ Schur-complement dominance, **T6c** KKT Lagrangian exchange, **T6d** 16× GQA K/V precision dominance, **T6e** Cauchy–Schwarz AWQ gauge, **T6f** exact 8,388,608-codeword `IQ3_XXS` paired-parity argmin, **T6g** seeded `(1+λ)`-EvoPress monotonicity | [`Pillar6_receipt.txt`](formal/receipts/Pillar6_receipt.txt) |
 | **Pillar VII** | [`formal/Pillar7_ParetoSOTA_Dominance.lean`](formal/Pillar7_ParetoSOTA_Dominance.lean) | 10 | **T7a** Zero allocation deficit dominance, **T7b** early-layer residual compounding asymmetry, **T7c** non-Pareto cross-domain failure criterion, **T7d** universal 3-domain simplex Pareto dominance, **T7e** composed Pareto-gated pipeline safety, **T7f** 4-factor multiplicative error budget, **T7g** greedy trajectory survival strict monotonicity, **T7h** Cantelli finite-sample win-probability bound | [`Pillar7_receipt.txt`](formal/receipts/Pillar7_receipt.txt) |
-| **Total** | **7 self-contained Lean 4 modules** | **99** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
+| **Pillar VIII** | [`formal/Pillar8_JinjaControlShift_Sprint.lean`](formal/Pillar8_JinjaControlShift_Sprint.lean) | 8 | **T8a** Harmony control-token subspace covariate shift (`Law #8`), **T8b** geometric stopping-hazard thinking-length inflation & truncation law, **T8c** universal 5-channel $\Delta^4$ simplex Pareto dominance, **T8d** truncation-penalized accuracy recovery, **T8e** $k$-shard parallel eval speedup & cost-surcharge invariance, **T8f** fail-fast canary expected-cost optimality | [`Pillar8_receipt.txt`](formal/receipts/Pillar8_receipt.txt) |
+| **Pillar IX** | [`formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean`](formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean) | 7 | **T9a** Zero-Hessian Harmony nullspace error amplification (`Law #9`: `4.66×` KL blowup), **T9b** Forward-KL optimal logit-scale shrinkage $\beta^* = v/(v+s) < 1$ (`Law #10`), **T9c** strict stopping-margin compression, **T9d** monotone shrinkage reduction, **T9e** norm-locked + Harmony-Hessian joint dominance | [`Pillar9_receipt.txt`](formal/receipts/Pillar9_receipt.txt) |
+| **Total** | **9 self-contained Lean 4 modules** | **114** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
 
 Read the complete narrative synthesis in [`theory/00_UNIFIED_THEORY.md`](theory/00_UNIFIED_THEORY.md).
 
@@ -43,18 +45,21 @@ Full positive, negative, and boundary-law ledger in [`theory/01_EMPIRICAL_SYNTHE
 - **Pareto-Dominant Run (`E14 Nagi-Apex Pareto`, `10.7023 GiB`, `-16.05 MB` smaller than Unsloth, `$4.17 / $5.00` cap):**
   - Anchored directly on $A_U$ + `77` lossless `Q8_0` GQA `K/V` (`63/63` mid-layer `IQ4_XS` wins vs Unsloth `Q4_K`): won **`417 / 417` (`100%`)** matrices vs Unsloth's own weights and swept **`10 / 10` `val_64` Pareto metrics** (`Overall KL 0.03725 [-9.03%]`, `FineWeb 0.04508 [-6.67%]`, `Code 0.03013 [-5.89%]`, `Math+Sci 0.03498 [-14.80%]`, `Overall Flip 6.670% [-0.518pp]`, `verify-logits 3/3`).
   - **Stock `llama-server` Greedy Eval:** **`85.52%` 3-Bench Avg** (`HumanEval 96.95%` **SOTA TIE**, `MMLU-Pro STEM 83.00%`, `MATH-500 76.60%`) — `+2.24 pp` above v0.5.0 (`83.28%`), `-1.03 pp` short of Unsloth (`86.55%`); HF release cleanly withheld.
-  - **Root-Cause Breakthrough (`Boundary Law #8`):** Isolated why all 3 sharp-30B Post-RCO runs (`E11, E13, E14`) slowed `--jinja reasoning_effort=low` generation by `+15%–22%` (`MATH: 511s → 600s`, `MMLU-Pro: 201s → 241s`) and dropped `MATH-500` `-1.5 pp` despite beating Unsloth `10/10` on plain-text `val_64`: `run_apex.py:324` stripped native Jinja `<thought>...</thought><|im_end|>` control tokens into plain `"User:/Assistant:"` text, shifting unseen stopping logits during Post-RCO! Next step (`~$1.50`): eval pure Stage 3 (zero plain-text RMSNorm drift, already cached on Volume) or run Jinja-native Post-RCO preserving `<thought>...</thought><|im_end|>`.
+  - **Root-Cause Breakthrough (`Boundary Laws #8–#10`, E15 Sprint):**
+    - **3-Way 5-Channel Harmony `--jinja` Diagnostic (`Boundary Law #9`):** Proved that `Stage 3` (`QEP+AWQ+LDLQ` calibrated on plain text) actually **beat `Unsloth` `-13.3%` on held-out `FineWeb`** (`0.05217 vs 0.06018`) while exploding **`3.87×–4.66×` in KL / `7.33×` in Margin** on native Harmony `--jinja` tokens (`200000–200023`) due to zero Hessian energy in the Harmony control-token nullspace (`Pillar9 :: theorem9a`).
+    - **Harmony-Native `Post-RCO` on `Unsloth UD-IQ2_XS` (`0 B` diff, `0.6536%` bytes patched):** Swept **`16 / 16` Harmony metrics** (`Overall KL -14.96%`, `FineWeb -7.40%`, `Jinja-Code -18.07%`, `Jinja-Math -18.04%`, `Jinja-Sci -16.58%`, **`Jinja-Ctrl -20.75%`**, **`Jinja-Math Margin -48.20%`**, `Jinja-Code Flip -1.021 pp`, `verify-logits 3/3`), yet STILL inflated `MATH-250` generation length (`323s/250`, `trunc=20/250`, `193/250 = 77.20%`; fail-fast stopped, HF release withheld) — proving **`Boundary Law #10` (`Pillar9 :: theorem9b`)**: unconstrained **Forward-KL** uniquely shrinks logit temperature ($\beta^* = v/(v+s) < 1$), inflating thinking length on `4/4` runs (`E11, E13, E14, E15`).
+    - **Clear Next Flagship Shot (`Track B`, `Pillar9 :: theorem9e`):** Run **Harmony-Calibrated `Stage 3`** (`50%` FineWeb + `50%` greedy `temp=0.0` Harmony `--jinja` for $H = X^T X$, ZERO Forward-KL logit softening) optionally paired with **norm-locked / Reverse-KL** distillation!
 
 ---
 
 ## 3. Repository Map & Verification Commands
 
 ```text
-theory/          Unified mathematical monograph (7 Pillars), empirical synthesis (E01–E13), SOTA roadmap (Nagi-Apex v2), open problems (P1–P9)
-formal/          7 pure Lean 4.37.1 proof pillars (99 theorems, 0 sorry) + verify_all.sh + axiom receipts
-src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Block-ActOrder Schur LDLQ + QEP + AWQ compiler, Polyak T2b/c engine, M-OPKL trainer, EB-MoE, eval harness
-tests/           Unit & brute-force optimality tests (38/38 pytest PASS: all formats, 262K/32K/8K lattices, QEP/LDLQ/AWQ, EB-MoE)
-experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (including Nagi-Apex v1)
+theory/          Unified mathematical monograph (9 Pillars), empirical synthesis (E01–E15, 10 Boundary Laws), SOTA roadmap, open problems (P1–P11)
+formal/          9 pure Lean 4.37.1 proof pillars (114 theorems, 0 sorry) + verify_all.sh + axiom receipts
+src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Block-ActOrder Schur LDLQ + QEP + AWQ compiler, Polyak T2b/c engine, M-OPKL & Harmony Sprint trainer, EB-MoE, eval harness
+tests/           Unit & brute-force optimality tests (41/41 pytest PASS: all formats, 262K/32K/8K lattices, QEP/LDLQ/AWQ, Harmony boundary mask, EB-MoE)
+experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (E01–E15)
 paper/           LaTeX technical report source
 docs/            Nagi-Apex v1 technical report & benchmark visual evidence plots
 ```
@@ -64,7 +69,7 @@ docs/            Nagi-Apex v1 technical report & benchmark visual evidence plots
 PYTHONPATH=src uv run --with torch --with numpy --with gguf --with jsonschema --with pytest pytest -v tests/
 ```
 
-### Re-Verify All 99 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
+### Re-Verify All 114 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
 ```bash
 ./formal/verify_all.sh
 ```

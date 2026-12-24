@@ -15,6 +15,8 @@ PILLARS=(
   "Pillar5_Polyak_Discrete_Descent.lean:Pillar5_receipt.txt"
   "Pillar6_NagiApex_QEP_KKT.lean:Pillar6_receipt.txt"
   "Pillar7_ParetoSOTA_Dominance.lean:Pillar7_receipt.txt"
+  "Pillar8_JinjaControlShift_Sprint.lean:Pillar8_receipt.txt"
+  "Pillar9_Nullspace_ForwardKL_Shrinkage.lean:Pillar9_receipt.txt"
 )
 
 mkdir -p "$ROOT/formal/receipts"
@@ -49,4 +51,4 @@ for entry in "${PILLARS[@]}"; do
   echo "PASS: formal/$src -> formal/receipts/$rcpt"
 done
 
-echo "ALL 7 PILLARS VERIFIED CLEANLY (0 sorry, 0 custom axioms)."
+echo "ALL 9 PILLARS VERIFIED CLEANLY (0 sorry, 0 custom axioms)."

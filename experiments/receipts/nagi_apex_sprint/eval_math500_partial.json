@@ -1,0 +1,9 @@
+{
+  "task": "math500",
+  "done": 250,
+  "ok": 193,
+  "pct": 77.2,
+  "n_truncated": 20,
+  "mean_tokens": 364.69,
+  "elapsed_s": 323.01
+}

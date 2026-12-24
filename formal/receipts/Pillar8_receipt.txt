@@ -1,0 +1,18 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar8_JinjaControlShift_Sprint.lean
+=== COMPILE & AXIOM AUDIT ===
+'JinjaControlShiftSprint.theorem8a_subspace_covariate_shift_failure' depends on axioms: [propext]
+'JinjaControlShiftSprint.theorem8b_hazard_depression_truncation_law' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'JinjaControlShiftSprint.theorem8c_five_channel_simplex_pareto_dominance' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'JinjaControlShiftSprint.theorem8d_truncation_accuracy_decomposition' depends on axioms: [propext]
+'JinjaControlShiftSprint.theorem8e_sharded_eval_wall_clock_and_cost' depends on axioms: [propext]
+'JinjaControlShiftSprint.theorem8f_fail_fast_canary_expected_cost' depends on axioms: [propext]
+'JinjaControlShiftSprint.QField.theorem8g_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'JinjaControlShiftSprint.theorem8h_concrete_sprint_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

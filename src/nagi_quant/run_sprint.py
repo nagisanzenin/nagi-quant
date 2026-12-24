@@ -248,8 +248,9 @@ def _weighted_mopkl_loss_and_metrics(
     ctrl_weight: float = 2.0,
     lambda_margin: float = 0.20,
     margin_cap: float = 2.0,
+    rkl_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute M-OPKL with optional extra weight on special control tokens (`<thought>`, `</thought>`, `<|im_end|>`)."""
+    """Compute M-OPKL (Forward KL + optional Mode-Seeking Reverse KL on Top-K+Tail) with control-token protection."""
     lsm = F.log_softmax(student_logits.float(), dim=-1)  # (B, T, V)
     top_lp = torch.gather(lsm, dim=-1, index=top_idx)  # (B, T, K)
     tp = top_prob.float()
@@ -257,7 +258,15 @@ def _weighted_mopkl_loss_and_metrics(
     s_top_sum = torch.exp(top_lp).sum(dim=-1).clamp(0.0, 1.0 - 1e-7)
     s_tail_lp = torch.log((1.0 - s_top_sum).clamp_min(1e-7))
 
-    kl_tok = (tp * (torch.log(tp.clamp_min(1e-7)) - top_lp)).sum(dim=-1) + tl * (torch.log(tl) - s_tail_lp)
+    fkl_tok = (tp * (torch.log(tp.clamp_min(1e-7)) - top_lp)).sum(dim=-1) + tl * (torch.log(tl) - s_tail_lp)
+    if rkl_weight > 0.0:
+        q_top = torch.exp(top_lp).clamp_min(1e-7)
+        q_tail = (1.0 - s_top_sum).clamp_min(1e-7)
+        rkl_tok = (q_top * (top_lp - torch.log(tp.clamp_min(1e-7)))).sum(dim=-1) + q_tail * (s_tail_lp - torch.log(tl))
+        kl_obj_tok = (1.0 - rkl_weight) * fkl_tok + rkl_weight * rkl_tok
+    else:
+        kl_obj_tok = fkl_tok
+    kl_tok = fkl_tok
 
     # Top-2 margin hinge
     v1 = top_idx[..., 0]
@@ -276,11 +285,11 @@ def _weighted_mopkl_loss_and_metrics(
     if ctrl_mask is not None and ctrl_mask.any():
         cm = ctrl_mask.float()
         w = 1.0 + (ctrl_weight - 1.0) * cm
-        loss_kl = (kl_tok * w).sum() / w.sum().clamp_min(1.0)
+        loss_kl = (kl_obj_tok * w).sum() / w.sum().clamp_min(1.0)
         loss_m = (margin_tok * w).sum() / w.sum().clamp_min(1.0)
         ctrl_kl = (kl_tok * cm).sum() / cm.sum().clamp_min(1.0)
     else:
-        loss_kl = kl_tok.mean()
+        loss_kl = kl_obj_tok.mean()
         loss_m = margin_tok.mean()
         ctrl_kl = torch.zeros((), device=student_logits.device)
 
@@ -760,6 +769,8 @@ def cmd_jinja_postrco(args: argparse.Namespace) -> None:
     lambda_margin = float(args.lambda_margin)
     margin_cap = float(args.margin_cap)
     ctrl_weight = float(args.ctrl_weight)
+    rkl_weight = float(getattr(args, "rkl_weight", 0.0))
+    freeze_output_norm = bool(getattr(args, "freeze_output_norm", False))
 
     model = MuseGlimmerGGUFModel(
         src_gguf, device=device, trainable=True, train_lmhead_subscales=True, bottleneck_mode=True, train_lattice_codes=False
@@ -767,13 +778,21 @@ def cmd_jinja_postrco(args: argparse.Namespace) -> None:
     model.gradient_checkpointing = True
 
     init_val = _eval_4domain(model, val_t, val_slices, ctrl_ids, device=device, bs=4, lambda_margin=lambda_margin, margin_cap=margin_cap)
-    print(f"[jinja-postrco] INIT ({src_gguf.name}) val64={init_val}", flush=True)
+    print(f"[jinja-postrco] INIT ({src_gguf.name}, rkl_w={rkl_weight}, freeze_out_norm={freeze_output_norm}) val64={init_val}", flush=True)
 
     scale_params: List[nn.Parameter] = []
-    norm_params: List[nn.Parameter] = list(model.gguf_norm_map.values())
+    norm_params: List[nn.Parameter] = []
+    for nm, p in model.gguf_norm_map.items():
+        if freeze_output_norm and nm == "output_norm.weight":
+            p.requires_grad_(False)
+            continue
+        norm_params.append(p)
     iq_sub_mods: List[Tuple[str, nn.Module]] = []
     for nm, mod in model.gguf_linear_map.items():
-        scale_params.append(mod.d_mult)
+        if freeze_output_norm and nm == "output.weight":
+            mod.d_mult.requires_grad_(False)
+        else:
+            scale_params.append(mod.d_mult)
         if hasattr(mod, "dmin_mult"):
             scale_params.append(mod.dmin_mult)
         if hasattr(mod, "ls"):
@@ -853,7 +872,7 @@ def cmd_jinja_postrco(args: argparse.Namespace) -> None:
                 t_idx_b,
                 train_t["top_prob"][bi].to(device),
                 train_t["tail_prob"][bi].to(device),
-                ctrl_mask=cm, ctrl_weight=ctrl_weight, lambda_margin=lambda_margin, margin_cap=margin_cap,
+                ctrl_mask=cm, ctrl_weight=ctrl_weight, lambda_margin=lambda_margin, margin_cap=margin_cap, rkl_weight=rkl_weight,
             )
             (tot / n_chunks).backward()
             loss_sw += float(tot.item()) / n_chunks
@@ -940,7 +959,7 @@ def cmd_jinja_postrco(args: argparse.Namespace) -> None:
                 t_idx_b,
                 train_t["top_prob"][bi].to(device),
                 train_t["tail_prob"][bi].to(device),
-                ctrl_mask=cm, ctrl_weight=ctrl_weight, lambda_margin=lambda_margin, margin_cap=margin_cap,
+                ctrl_mask=cm, ctrl_weight=ctrl_weight, lambda_margin=lambda_margin, margin_cap=margin_cap, rkl_weight=rkl_weight,
             )
             (tot / n_mb).backward()
             kl_acc += float(kl_v.item()) / n_mb
@@ -1035,7 +1054,7 @@ def cmd_eval_shard(args: argparse.Namespace) -> None:
     shard = str(args.shard)
     benches = _load_eval_benchmarks(cache_dir)
 
-    par = 32
+    par = int(getattr(args, "parallel", 32) or 32)
     port = 18960
     srv, log_path = _start_llama_server(gguf_path, port=port, ctx_size=2048, parallel=par, reasoning_effort=args.reasoning_effort)
     res: Dict[str, Any] = {
@@ -1043,14 +1062,16 @@ def cmd_eval_shard(args: argparse.Namespace) -> None:
         "gguf": gguf_path.name,
         "bytes": gguf_path.stat().st_size,
         "gib": round(gguf_path.stat().st_size / (1024**3), 4),
+        "parallel": par,
     }
     all_texts: List[str] = []
     all_nt: List[int] = []
     try:
-        if shard in ("math_a", "math_b", "math500"):
+        if shard in ("math_a", "math_b", "math_tail", "math500"):
             rows = (
                 benches["math500"][:250] if shard == "math_a"
-                else (benches["math500"][250:500] if shard == "math_b" else benches["math500"])
+                else (benches["math500"][250:500] if shard == "math_b"
+                      else (benches["math500"][128:500] if shard == "math_tail" else benches["math500"]))
             )
             ts = time.time()
             prompts = [f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{r['problem']}" for r in rows]
@@ -1167,6 +1188,428 @@ def cmd_eval_shard(args: argparse.Namespace) -> None:
     print(f"[eval-shard:{shard}] COMPLETE in {res['wall_s']}s!", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# 5. PROBE-XXS: Fast Method-1 Diagnostic on Unsloth UD-IQ2_XXS (10.00 GiB) + Law #10 Norm Audit
+# ---------------------------------------------------------------------------
+
+def cmd_probe_xxs(args: argparse.Namespace) -> None:
+    """Download Unsloth UD-IQ2_XXS (10.00 GiB), audit qtype map, measure 5-channel Harmony val_64 + MATH-128,
+    and physically measure Boundary Law #10 output_norm ratio between Unsloth UD-IQ2_XS and E15 Harmony Post-RCO.
+    """
+    t0 = time.time()
+    out_dir = Path(args.out)
+    cache_dir = Path(args.cache)
+    prep_dir = Path(args.prep_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    xxs_file = "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"
+    xxs_path = _download_cached(UNSLOTH_REPO, xxs_file, cache_dir)
+    xs_path = _download_cached(UNSLOTH_REPO, UNSLOTH_FILE, cache_dir)
+
+    # 1. Exact GGUF tensor qtype map & size audit for UD-IQ2_XXS
+    from nagi_quant.post_rco_codecs import TYPE_NAMES, read_tensor_raw
+    _, tindex = read_gguf_index(xxs_path)
+    qtype_counts: Dict[str, int] = {}
+    qtype_bytes: Dict[str, int] = {}
+    kv_qtypes: Dict[str, int] = {}
+    special_qtypes: Dict[str, str] = {}
+    for name, info in tindex.items():
+        qname = TYPE_NAMES.get(info.qtype_id, f"T{info.qtype_id}")
+        qtype_counts[qname] = qtype_counts.get(qname, 0) + 1
+        qtype_bytes[qname] = qtype_bytes.get(qname, 0) + int(info.n_bytes)
+        if name.endswith(("attn_k.weight", "attn_v.weight")):
+            kv_qtypes[qname] = kv_qtypes.get(qname, 0) + 1
+        if name in ("token_embd.weight", "output.weight", "blk.0.attn_q.weight", "blk.0.ffn_down.weight", "blk.51.ffn_down.weight"):
+            special_qtypes[name] = qname
+
+    # 2. Physical Law #10 audit: compare output_norm & RMSNorm L2 norms of Unsloth UD-IQ2_XS vs E15 Harmony Post-RCO
+    norm_audit: Dict[str, Any] = {}
+    e15_path = Path(args.e15_gguf)
+    if e15_path.exists() and xs_path.exists():
+        _, idx_u = read_gguf_index(xs_path)
+        _, idx_e = read_gguf_index(e15_path)
+        with open(xs_path, "rb") as fu, open(e15_path, "rb") as fe:
+            nu = read_tensor_raw(fu, idx_u["output_norm.weight"]).view(np.float32)
+            ne = read_tensor_raw(fe, idx_e["output_norm.weight"]).view(np.float32)
+            out_ratio = float(np.linalg.norm(ne) / max(1e-12, np.linalg.norm(nu)))
+            out_mean_ratio = float(np.mean(ne) / max(1e-12, np.mean(nu)))
+            layer_ratios: List[float] = []
+            for name in idx_u:
+                if name.endswith("norm.weight") and name != "output_norm.weight" and name in idx_e:
+                    ru = read_tensor_raw(fu, idx_u[name]).view(np.float32)
+                    re = read_tensor_raw(fe, idx_e[name]).view(np.float32)
+                    layer_ratios.append(float(np.linalg.norm(re) / max(1e-12, np.linalg.norm(ru))))
+            norm_audit = {
+                "output_norm_l2_ratio_e15_vs_unsloth": round(out_ratio, 6),
+                "output_norm_mean_ratio_e15_vs_unsloth": round(out_mean_ratio, 6),
+                "layer_norm_l2_ratio_min": round(min(layer_ratios), 6) if layer_ratios else None,
+                "layer_norm_l2_ratio_median": round(float(np.median(layer_ratios)), 6) if layer_ratios else None,
+                "layer_norm_l2_ratio_max": round(max(layer_ratios), 6) if layer_ratios else None,
+            }
+            print(f"[probe-xxs] LAW #10 NORM AUDIT: {norm_audit}", flush=True)
+
+    # 3. 5-Channel Harmony val_64 evaluation on cached sprint_jinja_prep_v2 targets (~20s!)
+    vb = torch.load(prep_dir / "teacher_val_jinja_64.pt", map_location="cpu", weights_only=True)
+    val_t, val_slices, ctrl_ids = vb["val"], vb["slices"], vb["ctrl_ids"]
+    prep_meta = json.loads((prep_dir / "jinja_prep_summary.json").read_text())
+    xs_val64 = prep_meta["unsloth_val_64"]
+
+    xxs_model = MuseGlimmerGGUFModel(xxs_path, device=device, trainable=False)
+    xxs_val64 = _eval_4domain(xxs_model, val_t, val_slices, ctrl_ids, device=device, bs=4)
+    del xxs_model
+    gc.collect()
+    torch.cuda.empty_cache()
+    print(f"[probe-xxs] UD-IQ2_XXS 5-CHANNEL VAL64: {xxs_val64}", flush=True)
+    print(f"[probe-xxs] UD-IQ2_XS  5-CHANNEL VAL64: {xs_val64}", flush=True)
+
+    # 4. Live greedy MATH-128 (reporting both MATH-64 apples-to-apples vs UD-IQ2_XS 51/64 AND full MATH-128!)
+    benches = _load_eval_benchmarks(cache_dir)
+    n_math = int(args.n_math)
+    math_rows = benches["math500"][:n_math]
+    srv, log_path = _start_llama_server(xxs_path, port=18970, ctx_size=2048, parallel=32, reasoning_effort="low")
+    try:
+        m_full = _eval_math_subset(18970, math_rows, max_tokens=1024, concurrency=32)
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+
+    flags_64 = m_full["flags"][:64]
+    toks_64 = m_full["tokens_per_item"][:64]
+    ok_64 = sum(1 for f in flags_64 if f)
+    trunc_64 = sum(1 for t in toks_64 if t >= 1020)
+    m64_slice = {
+        "n": len(flags_64),
+        "ok": ok_64,
+        "pct": round(100.0 * ok_64 / max(1, len(flags_64)), 2),
+        "mean_tokens": round(float(np.mean(toks_64)), 2) if toks_64 else 0.0,
+        "p90_tokens": round(float(np.percentile(toks_64, 90)), 1) if toks_64 else 0.0,
+        "n_truncated_1024": trunc_64,
+    }
+    mfull_compact = {k: v for k, v in m_full.items() if k not in ("flags", "tokens_per_item")}
+    print(f"[probe-xxs] UD-IQ2_XXS MATH-64:  {m64_slice}", flush=True)
+    print(f"[probe-xxs] UD-IQ2_XXS MATH-{n_math}: {mfull_compact}", flush=True)
+
+    kl_ratio = round(xxs_val64["kl"]["overall"] / max(1e-9, xs_val64["kl"]["overall"]), 4)
+    summary = {
+        "stage": "probe_xxs",
+        "xxs_file": xxs_file,
+        "xxs_bytes": xxs_path.stat().st_size,
+        "xxs_gib": round(xxs_path.stat().st_size / (1024**3), 4),
+        "qtype_counts": qtype_counts,
+        "qtype_gib": {k: round(v / (1024**3), 4) for k, v in qtype_bytes.items()},
+        "kv_qtypes": kv_qtypes,
+        "special_qtypes": special_qtypes,
+        "law10_norm_audit": norm_audit,
+        "xxs_val64": xxs_val64,
+        "xs_val64": xs_val64,
+        "xxs_vs_xs_harmony_kl_ratio": kl_ratio,
+        "math64": m64_slice,
+        "math_full": mfull_compact,
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "probe_xxs_summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[probe-xxs] DONE in {summary['wall_s']}s | KL_ratio={kl_ratio}x | MATH-64={m64_slice['pct']}% | MATH-{n_math}={mfull_compact['pct']}%", flush=True)
+
+
+def cmd_eval_xxs_gate(args: argparse.Namespace) -> None:
+    """Fast unified gate: 5-channel Harmony val_64 + MATH-128 + JSON-200 + HumanEval (164) at parallel=64."""
+    t0 = time.time()
+    out_dir = Path(args.out)
+    cache_dir = Path(args.cache)
+    prep_dir = Path(args.prep_dir)
+    gguf_path = Path(args.gguf)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    # 1. 5-channel Harmony val_64 (~25s)
+    vb = torch.load(prep_dir / "teacher_val_jinja_64.pt", map_location="cpu", weights_only=True)
+    val_t, val_slices, ctrl_ids = vb["val"], vb["slices"], vb["ctrl_ids"]
+    model = MuseGlimmerGGUFModel(gguf_path, device=device, trainable=False)
+    val64 = _eval_4domain(model, val_t, val_slices, ctrl_ids, device=device, bs=4)
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    val64_s = round(time.time() - t0, 2)
+    res: Dict[str, Any] = {
+        "stage": "eval_xxs_gate",
+        "gguf": gguf_path.name,
+        "bytes": gguf_path.stat().st_size,
+        "gib": round(gguf_path.stat().st_size / (1024**3), 4),
+        "val64": val64,
+        "val64_s": val64_s,
+    }
+    (out_dir / "gate_summary.json").write_text(json.dumps(res, indent=2))
+    print(
+        f"[eval-xxs-gate] 5-CH VAL64 ({val64_s}s): overall_kl={val64['kl']['overall']:.6f} "
+        f"fw={val64['kl']['fineweb']:.6f} code={val64['kl']['jinja_code']:.6f} "
+        f"math={val64['kl']['jinja_math']:.6f} sci={val64['kl']['jinja_sci']:.6f} "
+        f"ctrl={val64['kl']['jinja_ctrl']:.6f} margin={val64['margin']['overall']:.6f} "
+        f"flip={val64['flip_pct']['overall']:.3f}%",
+        flush=True,
+    )
+
+    # 2. Live stock llama-server greedy eval at parallel=64: MATH-128 + JSON-200 + HumanEval(164)
+    benches = _load_eval_benchmarks(cache_dir)
+    par = int(args.parallel)
+    n_math = int(args.n_math)
+    port = 18972
+    srv, log_path = _start_llama_server(gguf_path, port=port, ctx_size=2048, parallel=par, reasoning_effort="low")
+    all_texts: List[str] = []
+    all_nt: List[int] = []
+    try:
+        # 2a. MATH-128
+        m_full = _eval_math_subset(port, benches["math500"][:n_math], max_tokens=1024, concurrency=par)
+        flags_64 = m_full["flags"][:64]
+        toks_64 = m_full["tokens_per_item"][:64]
+        res["math64"] = {
+            "n": len(flags_64),
+            "ok": sum(1 for f in flags_64 if f),
+            "pct": round(100.0 * sum(1 for f in flags_64 if f) / max(1, len(flags_64)), 2),
+            "mean_tokens": round(float(np.mean(toks_64)), 2),
+            "p90_tokens": round(float(np.percentile(toks_64, 90)), 1),
+            "n_truncated_1024": sum(1 for t in toks_64 if t >= 1020),
+        }
+        res["math128"] = {k: v for k, v in m_full.items() if k not in ("flags", "tokens_per_item")}
+        res["math128_flags"] = m_full["flags"]
+        all_nt.extend(m_full["tokens_per_item"])
+        (out_dir / "gate_summary.json").write_text(json.dumps(res, indent=2))
+        print(
+            f"[eval-xxs-gate] MATH-{n_math}: {res['math128']['ok']}/{n_math} ({res['math128']['pct']}%) "
+            f"trunc={res['math128']['n_truncated_1024']} mean_tok={res['math128']['mean_tokens']} "
+            f"in {res['math128']['wall_s']}s | MATH-64={res['math64']['ok']}/64 ({res['math64']['pct']}%)",
+            flush=True,
+        )
+
+        # 2b. JSON-200
+        tsj = time.time()
+        j_rows = benches["json200"]
+        jc, _, jnt = _chat_batch(port, [r["prompt"] for r in j_rows], max_tokens=512, concurrency=par, temperature=0.0)
+        jres = evaluate_json_schema_compliance(jc, [r["schema"] for r in j_rows])
+        all_texts.extend(jc)
+        all_nt.extend(jnt)
+        res["strict_json_pct"] = round(100.0 * jres["strict_pass_rate"], 2)
+        res["fenced_json_pct"] = round(100.0 * jres["fenced_pass_rate"], 2)
+        res["json200_s"] = round(time.time() - tsj, 2)
+        (out_dir / "gate_summary.json").write_text(json.dumps(res, indent=2))
+        print(f"[eval-xxs-gate] JSON-200: strict={res['strict_json_pct']}% fenced={res['fenced_json_pct']}% ({res['json200_s']}s)", flush=True)
+
+        # 2c. HumanEval (164)
+        tsh = time.time()
+        he_rows = benches["humaneval"]
+        he_p = [f"Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n```python\n{r['prompt']}\n```" for r in he_rows]
+        hc, _, hnt = _chat_batch(port, he_p, max_tokens=768, concurrency=par, temperature=0.0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            he_flags = list(ex.map(lambda a: _grade_humaneval_one(*a), [(r["prompt"], c, r["test"], r["entry_point"]) for r, c in zip(he_rows, hc)]))
+        he_ok = sum(1 for f in he_flags if f)
+        all_texts.extend(hc)
+        all_nt.extend(hnt)
+        res["humaneval_ok"] = he_ok
+        res["humaneval_total"] = len(he_rows)
+        res["humaneval_pct"] = round(100.0 * he_ok / len(he_rows), 2)
+        res["humaneval_s"] = round(time.time() - tsh, 2)
+        print(f"[eval-xxs-gate] HumanEval: {he_ok}/{len(he_rows)} ({res['humaneval_pct']}%, {res['humaneval_s']}s)", flush=True)
+
+        tok_seqs = [_tokenize_server(port, t, add_special=False) for t in all_texts]
+        health = analyze_generation_health(tok_seqs)
+        res["loop_rate_pct"] = round(100.0 * float(health.get("infinite_loop_rate", 0.0)), 3)
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+
+    res["wall_s"] = round(time.time() - t0, 2)
+    (out_dir / "gate_summary.json").write_text(json.dumps(res, indent=2))
+    print(f"[eval-xxs-gate] COMPLETE in {res['wall_s']}s | loop={res['loop_rate_pct']}%", flush=True)
+
+
+def _run_model_live_suite(
+    gguf_path: Path,
+    benches: Dict[str, Any],
+    port: int,
+    par: int,
+    run_math: int,
+    save_cb,
+    tag: str,
+    tasks: str = "math,he,mmlu,json",
+) -> Dict[str, Any]:
+    """Run greedy live llama-server suite (selectable subset of math,he,mmlu,json + loop rate)."""
+    t0 = time.time()
+    task_set = {x.strip().lower() for x in tasks.split(",") if x.strip()}
+    rec: Dict[str, Any] = {
+        "gguf": gguf_path.name,
+        "bytes": gguf_path.stat().st_size,
+        "gib": round(gguf_path.stat().st_size / (1024**3), 4),
+        "parallel": par,
+        "tasks": sorted(task_set),
+    }
+    all_texts: List[str] = []
+    all_nt: List[int] = []
+    srv, log_path = _start_llama_server(gguf_path, port=port, ctx_size=2048, parallel=par, reasoning_effort="low")
+    try:
+        if "math" in task_set and run_math > 0:
+            ts_m = time.time()
+            all_flags: List[bool] = []
+            all_m_toks: List[int] = []
+            n_no_boxed = 0
+            chunk = 64
+            for ci in range(0, run_math, chunk):
+                sub_rows = benches["math500"][ci : min(run_math, ci + chunk)]
+                m_part = _eval_math_subset(port, sub_rows, max_tokens=1024, concurrency=par)
+                all_flags.extend(m_part["flags"])
+                all_m_toks.extend(m_part["tokens_per_item"])
+                n_no_boxed += int(m_part.get("n_no_boxed", 0))
+                if ci == 0:
+                    ok_64 = sum(1 for f in all_flags[:64] if f)
+                    t_64 = all_m_toks[:64]
+                    rec["math64"] = {
+                        "n": len(t_64),
+                        "ok": ok_64,
+                        "pct": round(100.0 * ok_64 / max(1, len(t_64)), 2),
+                        "mean_tokens": round(float(np.mean(t_64)), 2),
+                        "p90_tokens": round(float(np.percentile(t_64, 90)), 1),
+                        "n_truncated_1024": sum(1 for t in t_64 if t >= 1020),
+                        "wall_s": round(time.time() - ts_m, 2),
+                    }
+                    save_cb(rec)
+                    print(
+                        f"[{tag}] MATH-64: {ok_64}/{len(t_64)} ({rec['math64']['pct']}%) "
+                        f"trunc={rec['math64']['n_truncated_1024']} mean_tok={rec['math64']['mean_tokens']} "
+                        f"in {rec['math64']['wall_s']}s",
+                        flush=True,
+                    )
+            ok_tot = sum(1 for f in all_flags if f)
+            tot_m_s = round(time.time() - ts_m, 2)
+            rec["math128"] = {
+                "n": len(all_flags),
+                "ok": ok_tot,
+                "pct": round(100.0 * ok_tot / max(1, len(all_flags)), 2),
+                "wall_s": tot_m_s,
+                "mean_tokens": round(float(np.mean(all_m_toks)), 2),
+                "p90_tokens": round(float(np.percentile(all_m_toks, 90)), 1),
+                "tot_tokens": int(sum(all_m_toks)),
+                "tok_per_s": round(sum(all_m_toks) / max(1e-3, tot_m_s), 1),
+                "n_truncated_1024": sum(1 for t in all_m_toks if t >= 1020),
+                "n_no_boxed": n_no_boxed,
+            }
+            rec["math128_flags"] = all_flags
+            all_nt.extend(all_m_toks)
+            save_cb(rec)
+            print(
+                f"[{tag}] MATH-{len(all_flags)}: {ok_tot}/{len(all_flags)} ({rec['math128']['pct']}%) "
+                f"trunc={rec['math128']['n_truncated_1024']} mean_tok={rec['math128']['mean_tokens']} "
+                f"tok/s={rec['math128']['tok_per_s']} in {tot_m_s}s",
+                flush=True,
+            )
+
+        if "he" in task_set:
+            tsh = time.time()
+            he_rows = benches["humaneval"]
+            he_p = [f"Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n```python\n{r['prompt']}\n```" for r in he_rows]
+            hc, _, hnt = _chat_batch(port, he_p, max_tokens=768, concurrency=par, temperature=0.0)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                he_flags = list(ex.map(lambda a: _grade_humaneval_one(*a), [(r["prompt"], c, r["test"], r["entry_point"]) for r, c in zip(he_rows, hc)]))
+            he_ok = sum(1 for f in he_flags if f)
+            all_texts.extend(hc)
+            all_nt.extend(hnt)
+            rec.update({
+                "humaneval_ok": he_ok,
+                "humaneval_total": len(he_rows),
+                "humaneval_pct": round(100.0 * he_ok / len(he_rows), 2),
+                "humaneval_s": round(time.time() - tsh, 2),
+                "humaneval_flags": he_flags,
+            })
+            save_cb(rec)
+            print(f"[{tag}] HumanEval: {he_ok}/{len(he_rows)} ({rec['humaneval_pct']}%, {rec['humaneval_s']}s)", flush=True)
+
+        if "mmlu" in task_set:
+            tsm = time.time()
+            letters = "ABCDEFGHIJ"
+            mp_rows = benches["mmlu_pro_stem"]
+            mp_p = []
+            for r in mp_rows:
+                opts = "\n".join(f"{letters[i]}) {opt}" for i, opt in enumerate(r["options"][:10]))
+                mp_p.append(f"Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n{r['question']}\n\n{opts}")
+            spc, spr, spnt = _chat_batch(port, mp_p, max_tokens=768, concurrency=par, temperature=0.0)
+            mp_flags = [(_extract_mc_letter(c) or _extract_mc_letter(r)) == str(row["answer"]).strip().upper() for c, r, row in zip(spc, spr, mp_rows)]
+            mp_ok = sum(1 for f in mp_flags if f)
+            mp_trunc = sum(1 for nt in spnt if nt >= 764)
+            all_texts.extend(spc)
+            all_nt.extend(spnt)
+            rec.update({
+                "mmlu_pro_stem_ok": mp_ok,
+                "mmlu_pro_stem_total": len(mp_rows),
+                "mmlu_pro_stem_pct": round(100.0 * mp_ok / len(mp_rows), 2),
+                "mmlu_truncated": mp_trunc,
+                "mmlu_s": round(time.time() - tsm, 2),
+                "mmlu_flags": mp_flags,
+            })
+            save_cb(rec)
+            print(f"[{tag}] MMLU-Pro STEM: {mp_ok}/{len(mp_rows)} ({rec['mmlu_pro_stem_pct']}%, trunc={mp_trunc}, {rec['mmlu_s']}s)", flush=True)
+
+        if "json" in task_set:
+            tsj = time.time()
+            j_rows = benches["json200"]
+            jc, _, jnt = _chat_batch(port, [r["prompt"] for r in j_rows], max_tokens=512, concurrency=par, temperature=0.0)
+            jres = evaluate_json_schema_compliance(jc, [r["schema"] for r in j_rows])
+            all_texts.extend(jc)
+            all_nt.extend(jnt)
+            rec.update({
+                "strict_json_pct": round(100.0 * jres["strict_pass_rate"], 2),
+                "fenced_json_pct": round(100.0 * jres["fenced_pass_rate"], 2),
+                "json200_s": round(time.time() - tsj, 2),
+            })
+
+        if all_texts:
+            tok_seqs = [_tokenize_server(port, t, add_special=False) for t in all_texts]
+            health = analyze_generation_health(tok_seqs)
+            rec["loop_rate_pct"] = round(100.0 * float(health.get("infinite_loop_rate", 0.0)), 3)
+        rec["wall_s"] = round(time.time() - t0, 2)
+        save_cb(rec)
+        print(f"[{tag}] DONE tasks={sorted(task_set)} strict_json={rec.get('strict_json_pct')} loop={rec.get('loop_rate_pct')} (total {rec['wall_s']}s)", flush=True)
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+    return rec
+
+
+def cmd_eval_xxs_paired(args: argparse.Namespace) -> None:
+    """Single-container live benchmark for Nagi-IQ2_XXS and optional Unsloth UD-IQ2_XXS."""
+    t0 = time.time()
+    out_dir = Path(args.out)
+    cache_dir = Path(args.cache)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    benches = _load_eval_benchmarks(cache_dir)
+    par = int(args.parallel)
+    summary: Dict[str, Any] = {"stage": "eval_xxs_paired", "parallel": par}
+
+    def _flush(key: str):
+        def _cb(rec: Dict[str, Any]) -> None:
+            summary[key] = rec
+            summary["elapsed_s"] = round(time.time() - t0, 2)
+            (out_dir / "paired_summary.json").write_text(json.dumps(summary, indent=2))
+        return _cb
+
+    _run_model_live_suite(
+        Path(args.nagi_gguf), benches, port=18974, par=par,
+        run_math=int(args.n_math), save_cb=_flush("nagi_xxs"), tag="NAGI-XXS", tasks=str(args.tasks),
+    )
+    if args.unsloth_gguf:
+        _run_model_live_suite(
+            Path(args.unsloth_gguf), benches, port=18976, par=par,
+            run_math=int(args.unsloth_math), save_cb=_flush("unsloth_xxs"), tag="UNSLOTH-XXS",
+            tasks=str(args.unsloth_tasks or args.tasks),
+        )
+    summary["wall_s"] = round(time.time() - t0, 2)
+    (out_dir / "paired_summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[eval-xxs-paired] COMPLETE in {summary['wall_s']}s!", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nagi-Apex Wall-Clock Sprint Engine (Pillar 8)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1201,6 +1644,8 @@ def main() -> None:
     p2.add_argument("--lambda-margin", type=float, default=0.20)
     p2.add_argument("--margin-cap", type=float, default=2.0)
     p2.add_argument("--ctrl-weight", type=float, default=2.0)
+    p2.add_argument("--rkl-weight", type=float, default=0.0)
+    p2.add_argument("--freeze-output-norm", action="store_true")
     p2.add_argument("--sweep-seqs", type=int, default=16)
     p2.set_defaults(func=cmd_jinja_postrco)
 
@@ -1208,9 +1653,39 @@ def main() -> None:
     p3.add_argument("--out", required=True)
     p3.add_argument("--cache", default="/results/cache")
     p3.add_argument("--gguf", required=True)
-    p3.add_argument("--shard", required=True, choices=["math_a", "math_b", "math500", "he_json", "he_mmlu_json", "mmlu"])
+    p3.add_argument("--shard", required=True, choices=["math_a", "math_b", "math_tail", "math500", "he_json", "he_mmlu_json", "mmlu"])
+    p3.add_argument("--parallel", type=int, default=64)
     p3.add_argument("--reasoning-effort", default="low")
     p3.set_defaults(func=cmd_eval_shard)
+
+    p4 = sub.add_parser("probe-xxs")
+    p4.add_argument("--out", required=True)
+    p4.add_argument("--cache", default="/results/cache")
+    p4.add_argument("--prep-dir", default="/results/sprint_jinja_prep_v2")
+    p4.add_argument("--e15-gguf", default="/results/sprint_jinja_postrco_v1/Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf")
+    p4.add_argument("--n-math", type=int, default=128)
+    p4.set_defaults(func=cmd_probe_xxs)
+
+    p5 = sub.add_parser("eval-xxs-gate")
+    p5.add_argument("--out", required=True)
+    p5.add_argument("--cache", default="/results/cache")
+    p5.add_argument("--prep-dir", default="/results/sprint_jinja_prep_v2")
+    p5.add_argument("--gguf", required=True)
+    p5.add_argument("--n-math", type=int, default=128)
+    p5.add_argument("--parallel", type=int, default=64)
+    p5.set_defaults(func=cmd_eval_xxs_gate)
+
+    p6 = sub.add_parser("eval-xxs-paired")
+    p6.add_argument("--out", required=True)
+    p6.add_argument("--cache", default="/results/cache")
+    p6.add_argument("--nagi-gguf", required=True)
+    p6.add_argument("--unsloth-gguf", default="")
+    p6.add_argument("--n-math", type=int, default=128)
+    p6.add_argument("--unsloth-math", type=int, default=0)
+    p6.add_argument("--tasks", default="math,he,mmlu,json")
+    p6.add_argument("--unsloth-tasks", default="")
+    p6.add_argument("--parallel", type=int, default=32)
+    p6.set_defaults(func=cmd_eval_xxs_paired)
 
     args = ap.parse_args()
     args.func(args)

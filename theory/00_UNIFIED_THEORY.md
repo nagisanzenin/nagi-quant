@@ -156,6 +156,20 @@ Formalizes our two deepest empirical discoveries from **E15** (`Boundary Law #9`
 
 ---
 
+## Pillar X — Calibration Support Overfitting, Convex-Knee Donor Asymmetry & Truncation Loss
+**Lean 4 Source:** [`formal/Pillar10_CalibrationSupport_DonorTradeoff.lean`](../formal/Pillar10_CalibrationSupport_DonorTradeoff.lean) · **7 theorems, `0 sorry`**
+
+Formalizes **Boundary Law #11** from **E16** (`Nagi-IQ2_XXS`, `9.9964 GiB`, `-7.04 MB` smaller than `Unsloth UD-IQ2_XXS`), where Harmony-Hessian Stage 3 (`ZERO` Forward-KL!) completely **cured Boundary Law #9** (`-45.67%` Jinja-Ctrl KL, `-40.17%` Jinja-Math KL, `-18.02%` Jinja-Code KL, `-9.51%` overall KL — beating even `+721 MB` larger `UD-IQ2_XS` on Math & Ctrl KL!) yet still trailed `Unsloth UD-IQ2_XXS` on live `MATH-64` (`48/64 = 75.00%, trunc=4, p90=821` vs `51/64 = 79.69%, trunc=1, p90=673`) because `FineWeb` degraded `+8.79%` KL / `+24.03%` Margin (`Sci +3.21%`):
+
+1. **Theorem 10a — Calibration Support Overfitting / Simpson's Domain Tradeoff (`theorem10a_simpson_ood_degradation_under_aggregate_kl_drop`):** Proves that whenever narrow in-distribution gains satisfy $w_{\text{in}} \Delta_{\text{in}} > w_{\text{out}} \Delta_{\text{out}}$, aggregate weighted validation KL strictly decreases ($L_{\text{agg}}' < L_{\text{agg}}$) **simultaneously** with strict out-of-distribution general-knowledge degradation ($L_{\text{out}}' > L_{\text{out}}$). Aggregate KL reduction is therefore mathematically insufficient to certify OOD reasoning!
+2. **Theorem 10b — Convex-Knee Donor Asymmetry (`theorem10b_diminishing_return_donor_asymmetry`):** Proves that upgrading saturated low-parameter tensors (`48` GQA `K/V` tensors already at `Q4_K → Q8_0`, tiny flat-tail gain $g_{\text{tail}}$) paid by downgrading high-parameter donors (`14` mid-layer `ffn_gate/up` tensors = `1.47B` params, `IQ3_S → IQ3_XXS`, OOD penalty $p_{\text{ffn}} > g_{\text{tail}}$) strictly underperforms a **knee-only** upgrade (`56` K/V tensors `IQ2_S/IQ3_XXS → Q4_K`, `0` FFN downgrades!).
+3. **Theorem 10c — Autoregressive Token-Cap Truncation Accuracy Loss Identity (`theorem10c_truncation_cap_exact_accuracy_loss`):** Under zero-recovery truncation at token cap $B = 1024$, increasing truncation rate $\tau_0 \to \tau_1$ incurs an exact strict accuracy drop $(\tau_1 - \tau_0) a > 0$ (matching E16's exact `1 → 4` truncations = `-3/64 = -4.69 pp` loss!).
+4. **Theorem 10d — Two-Domain Hessian Mixing Feasibility Band (`theorem10d_hessian_mixing_feasibility_band`, resolves Open Problem `P8`):** Derives the exact FineWeb mixing band $(E_{\text{fw,max}} - B_{\text{fw}})/s_{\text{fw}} < \lambda < (B_{\text{harm}} - E_{\text{harm,min}})/s_{\text{harm}}$ where **both** `FineWeb` and `Harmony` strictly beat baseline simultaneously.
+5. **Theorem 10e — Every-Channel Strict Pareto Guard Sufficiency (`theorem10e_every_channel_pareto_guard_dominance`):** Proves that enforcing per-channel non-degradation across all 5 channels eliminates Simpson's calibration-overfitting failure mode over every unknown downstream task mixture.
+6. **Theorems 10f–10g (`QField.theorem10f_qfield_nonvacuity`, `theorem10g_concrete_e16_witnesses`):** Exact rational non-vacuity certification and zero-axiom numerical verification of E16's byte budget beat, Law #9 cure, and Law #11 Simpson/donor witnesses.
+
+---
+
 ## Theorem Registry Summary
 
 | Pillar | Lean 4 Module | Theorems | `sorry` | Custom Axioms | Primary Domain |
@@ -169,4 +183,5 @@ Formalizes our two deepest empirical discoveries from **E15** (`Boundary Law #9`
 | **VII** | `formal/Pillar7_ParetoSOTA_Dominance.lean` | 10 | 0 | 0 | Zero allocation deficit, early-layer compounding, universal Pareto, Cantelli |
 | **VIII** | `formal/Pillar8_JinjaControlShift_Sprint.lean` | 8 | 0 | 0 | Harmony control-token shift, stopping-hazard truncation, $\Delta^4$ Pareto, $k$-shard eval |
 | **IX** | `formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean` | 7 | 0 | 0 | Zero-Hessian Harmony nullspace blowup (`4.66×`), Forward-KL shrinkage $\beta^* = v/(v+s) < 1$ |
-| **Total** | **9 self-contained Lean 4.37.1 files** | **114** | **0** | **0** | **Cohesive end-to-end quantization science** |
+| **X** | `formal/Pillar10_CalibrationSupport_DonorTradeoff.lean` | 7 | 0 | 0 | Calibration support overfitting (`Law #11`), convex-knee donor asymmetry, `P8` Hessian mixing band |
+| **Total** | **10 self-contained Lean 4.37.1 files** | **121** | **0** | **0** | **Cohesive end-to-end quantization science** |

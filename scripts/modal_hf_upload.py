@@ -12,7 +12,7 @@ from pathlib import Path
 
 import modal
 
-APP_NAME = "nagi-apex-hf-upload"
+APP_NAME = "nagi-hf-upload"
 VOLUME_NAME = "unilut3-results"
 
 app = modal.App(APP_NAME)
@@ -65,14 +65,14 @@ def upload_gguf_and_card(
         path_in_repo=path_in_repo,
         repo_id=repo_id,
         repo_type="model",
-        commit_message=f"Release {path_in_repo} (Nagi-Apex SOTA 2-bit GGUF)",
+        commit_message=f"Release {path_in_repo} (Nagi 2-bit GGUF)",
     )
     api.upload_file(
         path_or_fileobj=readme_text.encode("utf-8"),
         path_in_repo="README.md",
         repo_id=repo_id,
         repo_type="model",
-        commit_message="Upload verified Nagi-Apex SOTA model card & benchmark receipts",
+        commit_message="Upload model card and verified benchmark receipts",
     )
     res = {
         "status": "ok",

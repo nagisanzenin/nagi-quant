@@ -527,7 +527,7 @@ def _chat_one(port: int, user_msg: str, max_tokens: int, temperature: float = 0.
         "cache_prompt": False,
     }).encode("utf-8")
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=240) as resp:
+    with urllib.request.urlopen(req, timeout=480) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     msg = data["choices"][0]["message"]
     return str(msg.get("content") or ""), str(msg.get("reasoning_content") or ""), int((data.get("usage") or {}).get("completion_tokens", 0))

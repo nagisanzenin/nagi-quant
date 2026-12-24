@@ -1,0 +1,33 @@
+{
+  "stage": "eval_xxs_gate",
+  "gguf": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
+  "bytes": 10733536992,
+  "gib": 9.9964,
+  "val64": {
+    "kl": {
+      "overall": 0.085139,
+      "fineweb": 0.089618,
+      "jinja_code": 0.08251,
+      "jinja_math": 0.044486,
+      "jinja_sci": 0.135382,
+      "jinja_ctrl": 0.126768
+    },
+    "margin": {
+      "overall": 0.450707,
+      "fineweb": 0.388849,
+      "jinja_code": 0.465023,
+      "jinja_math": 0.233168,
+      "jinja_sci": 0.824767
+    },
+    "flip_pct": {
+      "overall": 9.876,
+      "fineweb": 13.28,
+      "jinja_code": 8.352,
+      "jinja_math": 6.122,
+      "jinja_sci": 11.241
+    },
+    "composite": 0.17528,
+    "ctrl_tokens_eval": 1550
+  },
+  "val64_s": 24.14
+}

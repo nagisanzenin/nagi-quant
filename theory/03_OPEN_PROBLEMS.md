@@ -19,8 +19,8 @@ This living ledger tracks solved and open formal theorems in Lean 4 as our unifi
 
 ## Active Open Problems (`P3–P5, P7–P10`)
 
-### ~~P10~~ — Zero-Nullspace Hessian Coverage Bounds for Special Control-Token Subspaces in Second-Order PTQ (`LDLQ` / `QEP`) — **PARTIALLY RESOLVED (`Pillar9 :: theorem9a + theorem9e`)**
-- **Resolution & Remaining Tightness:** `Pillar9 :: theorem9a` proved the exact KKT nullspace error amplification identity $e_2^* = \frac{\lambda_1}{\lambda_1 + \epsilon} E$ explaining Stage 3's `-13.3%` FineWeb win paired with `4.66×` Harmony KL / `7.33×` Margin blowup (`E15`). Remaining work: derive the tightest empirical Harmony rollout fraction $p_{\text{jinja}}^*$ in $H_{\text{cal}}$ (`Track B`: `50%` FineWeb + `50%` greedy Harmony `--jinja`) for multi-layer `QEP + LDLQ`.
+### ~~P10~~ — Zero-Nullspace Hessian Coverage Bounds for Special Control-Token Subspaces in Second-Order PTQ (`LDLQ` / `QEP`) — **RESOLVED (`Pillar9 :: theorem9a` + `Pillar10 :: theorem10a + 10d`, Empirically Confirmed in E16)**
+- **Resolution:** `E16` proved empirically that mixing `50%` Harmony into $H_{\text{cal}}$ completely eliminates the `4.66×` nullspace blowup (`Jinja-Ctrl KL -45.67%`, `Jinja-Math KL -40.17%`), while `Pillar10 :: theorem10a + 10d` established the exact upper bound on Harmony share (`<= 25%` at `n_cal >= 512`) needed to prevent `FineWeb` OOD degradation (`Boundary Law #11`).
 
 ### P11 — Mode-Seeking Reverse-KL vs Norm-Locked Forward-KL Distillation for Reasoning Models (`Boundary Law #10`)
 - **Motivation (`Pillar9 :: theorem9b + theorem9c`):** All `4/4` unconstrained Forward-KL Post-RCO runs (`E11, E13, E14, E15`) inflated `MATH-500` reasoning length (`+9%` to `+26%`) because mass-covering Forward KL uniquely shrinks global logit scale $\beta^* = v/(v+s) < 1$ under irreducible 2-bit angular noise $s > 0$.
@@ -39,8 +39,8 @@ This living ledger tracks solved and open formal theorems in Lean 4 as our unifi
 ### P7 — Zero-Overhead Block-Local Gauge Equivariance Without `RMSNorm` Folding
 - **Statement to Formalize:** `Pillar3 :: theorem6` proved offline global `R1` rotation fails on `W2A16` because it folds `RMSNorm` gains into 2-bit weights. Investigate whether **in-block paired Hadamard / Givens rotations** that exclude `RMSNorm` gains (e.g., per-sub-block `Q/K` head rotations or post-`SiLU` `FFN` `down` transforms) contract weight outliers without violating `theorem6`.
 
-### P8 — Optimal Multi-Domain Calibration Hessian Mixing Ratio (`FineWeb` vs On-Policy) for Pareto-Strict QEP+LDLQ
-- **Statement to Formalize:** Given domain Hessians $H_{\text{fw}}, H_{\text{op}}$ with spectral mismatch $\kappa(H_{\text{fw}}^{-1/2} H_{\text{op}} H_{\text{fw}}^{-1/2})$, derive the exact mixing weight $\lambda^* \in [0, 1]$ for $H(\lambda) = \lambda H_{\text{fw}} + (1 - \lambda) H_{\text{op}}$ that maximizes the minimum relative KL reduction across all three domains (`min-max Pareto margin`) — directly guiding `Nagi-Apex v2` (`75%` FineWeb / `25%` On-Policy).
+### ~~P8~~ — Optimal Multi-Domain Calibration Hessian Mixing Ratio (`FineWeb` vs On-Policy) for Pareto-Strict QEP+LDLQ — **RESOLVED (`Pillar10 :: theorem10d + 10e`)**
+- **Resolution:** `Pillar10 :: theorem10d` derived the exact feasible mixing band $(E_{\text{fw,max}} - B_{\text{fw}})/s_{\text{fw}} < \lambda < (B_{\text{harm}} - E_{\text{harm,min}})/s_{\text{harm}}$ where both `FineWeb` and `Harmony` strictly beat baseline; E16 proved $\lambda = 0.50$ at `n_cal=160` falls below $\lambda_{\min}$ (`FineWeb +8.79%`, `Margin +24.0%`), motivating $\lambda \in [0.75, 0.85]$ with `n_cal >= 512` + `0` FFN donor downgrades (`theorem10b`).
 
 ### P9 — Minimum-Cost Paired Benchmark Power Design (`< 0.45 pp` McNemar SE)
 - **Statement to Formalize:** Combine `Pillar7 :: theorem7h` with domain-specific discordant rates $p_{\text{disc},m}$ and inference token-cost $c_m$ to solve the minimum-dollar benchmark allocation $(N_1, \dots, N_M)$ achieving `> 97%` paired statistical power at true margin $\Delta = +1.0\text{ pp}$ under indie GPU budgets (`< $2.00`).

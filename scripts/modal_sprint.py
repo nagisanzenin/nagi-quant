@@ -181,12 +181,20 @@ def sprint_jinja_postrco(
     steps: int = 80,
     polish_steps: int = 16,
     ctrl_weight: float = 2.5,
+    rkl_weight: float = 0.0,
+    freeze_output_norm: bool = False,
+    lr_scale: float = 2.0e-4,
+    lr_norm: float = 5.0e-5,
 ) -> Dict[str, object]:
+    extra = f" --rkl-weight {rkl_weight}" if rkl_weight > 0 else ""
+    if freeze_output_norm:
+        extra += " --freeze-output-norm"
     cmd = (
         f"python -m nagi_quant.run_sprint jinja-postrco --out $OUT --prep-dir /results/{prep_dir} "
         f"--cache /results/cache --src-gguf '{src_gguf}' --dst-name '{dst_name}' "
         f"--steps {steps} --polish-steps {polish_steps} --grad-accum 4 "
-        f"--lr-scale 2.0e-4 --lr-norm 5e-5 --lambda-margin 0.25 --margin-cap 2.0 --ctrl-weight {ctrl_weight} --sweep-seqs 16"
+        f"--lr-scale {lr_scale} --lr-norm {lr_norm} --lambda-margin 0.25 --margin-cap 2.0 "
+        f"--ctrl-weight {ctrl_weight} --sweep-seqs 16{extra}"
     )
     return _exec_bounded(job, bundle_b64, cmd, 820, "H200-4c-48G-jinja-postrco")
 
@@ -194,10 +202,10 @@ def sprint_jinja_postrco(
 @app.function(
     image=spin_image,
     gpu="H200",
-    cpu=4.0,
-    memory=32768,
+    cpu=2.0,
+    memory=24576,
     volumes={"/results": vol},
-    timeout=635,
+    timeout=540,
     startup_timeout=45,
     retries=0,
     max_containers=4,
@@ -206,12 +214,127 @@ def sprint_jinja_postrco(
     scaledown_window=2,
     single_use_containers=True,
 )
-def sprint_eval_shard(job: str, bundle_b64: str, gguf: str, shard: str, reasoning_effort: str = "low", work_s: int = 590) -> Dict[str, object]:
+def sprint_eval_shard(job: str, bundle_b64: str, gguf: str, shard: str, reasoning_effort: str = "low", work_s: int = 480, parallel: int = 64) -> Dict[str, object]:
     cmd = (
         f"python -m nagi_quant.run_sprint eval-shard --out $OUT --cache /results/cache "
-        f"--gguf '{gguf}' --shard {shard} --reasoning-effort {reasoning_effort}"
+        f"--gguf '{gguf}' --shard {shard} --parallel {parallel} --reasoning-effort {reasoning_effort}"
     )
-    return _exec_bounded(job, bundle_b64, cmd, work_s, f"H200-4c-32G-shard-{shard}")
+    return _exec_bounded(job, bundle_b64, cmd, work_s, f"H200-2c-24G-shard-{shard}")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=2.0,
+    memory=32768,
+    volumes={"/results": vol},
+    timeout=390,
+    startup_timeout=45,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_xxs_gate(job: str, bundle_b64: str, gguf: str, prep_dir: str = "sprint_jinja_prep_v2", n_math: int = 128, parallel: int = 64) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-gate --out $OUT --cache /results/cache "
+        f"--prep-dir /results/{prep_dir} --gguf '{gguf}' --n-math {n_math} --parallel {parallel}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 340, "H200-2c-32G-eval-xxs-gate")
+
+
+@app.function(
+    image=spin_image,
+    gpu="A100-40GB",
+    cpu=2.0,
+    memory=16384,
+    volumes={"/results": vol},
+    timeout=440,
+    startup_timeout=45,
+    retries=0,
+    max_containers=2,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_a100(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    unsloth_gguf: str = "",
+    n_math: int = 128,
+    tasks: str = "math,json",
+    unsloth_tasks: str = "",
+    parallel: int = 32,
+) -> Dict[str, object]:
+    extra_u = f" --unsloth-gguf '{unsloth_gguf}'" if unsloth_gguf else ""
+    extra_ut = f" --unsloth-tasks '{unsloth_tasks}'" if unsloth_tasks else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}'{extra_u} --n-math {n_math} --tasks '{tasks}'{extra_ut} --parallel {parallel}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 395, "A100-40GB-2c-16G-eval")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=32768,
+    volumes={"/results": vol},
+    timeout=480,
+    startup_timeout=45,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_probe_xxs(job: str, bundle_b64: str, prep_dir: str = "sprint_jinja_prep_v2", n_math: int = 128) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint probe-xxs --out $OUT --cache /results/cache "
+        f"--prep-dir /results/{prep_dir} --n-math {n_math}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 420, "H200-4c-32G-probe-xxs")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=8.0,
+    memory=65536,
+    volumes={"/results": vol},
+    timeout=1350,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_harmony_stage3(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    stage2_gguf: str,
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
+    n_cal: int = 160,
+    fw_frac: float = 0.50,
+    alpha_qep: float = 0.25,
+    eval_math: int = 128,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_apex qep-ldlq --out $OUT --prep-dir /results/{prep_dir} "
+        f"--stage2-gguf '{stage2_gguf}' --dst-name '{dst_name}' --n-cal {n_cal} --fw-frac {fw_frac} "
+        f"--alpha-qep {alpha_qep} --kv-to-q8 --allow-mid-iq3s-donors --template-bf16 --skip-smoke "
+        f"--eval-math {eval_math} --cache /results/cache"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, 1260, "H200-8c-64G-harmony-stage3")
 
 
 @app.local_entrypoint()
@@ -229,8 +352,14 @@ def main(
     steps: int = 80,
     polish_steps: int = 16,
     ctrl_weight: float = 2.5,
+    rkl_weight: float = 0.0,
+    freeze_output_norm: bool = False,
+    lr_scale: float = 2.0e-4,
+    lr_norm: float = 5.0e-5,
     gguf: str = "",
     shard: str = "math_a",
+    tasks: str = "math,json",
+    unsloth_tasks: str = "",
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
@@ -245,10 +374,29 @@ def main(
         res = sprint_jinja_postrco.remote(
             job=job, bundle_b64=b64, prep_dir=prep_dir, src_gguf=src_gguf,
             dst_name=dst_name, steps=steps, polish_steps=polish_steps, ctrl_weight=ctrl_weight,
+            rkl_weight=rkl_weight, freeze_output_norm=freeze_output_norm,
+            lr_scale=lr_scale, lr_norm=lr_norm,
         )
     elif action == "eval_shard":
-        ws = 590 if shard == "math500" else (530 if shard == "he_mmlu_json" else 420)
+        ws = 480 if shard in ("math500", "math_tail") else (420 if shard == "he_mmlu_json" else 360)
         res = sprint_eval_shard.remote(job=job, bundle_b64=b64, gguf=gguf, shard=shard, work_s=ws)
+    elif action == "eval_xxs_gate":
+        res = sprint_eval_xxs_gate.remote(
+            job=job, bundle_b64=b64, gguf=gguf, prep_dir=(prep_dir or "sprint_jinja_prep_v2"), n_math=n_math,
+        )
+    elif action == "eval_a100":
+        u_path = "" if unsloth_gguf == "none" else unsloth_gguf
+        res = sprint_eval_a100.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
+            n_math=n_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
+        )
+    elif action == "probe_xxs":
+        res = sprint_probe_xxs.remote(job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"), n_math=n_math)
+    elif action == "harmony_stage3":
+        res = sprint_harmony_stage3.remote(
+            job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"),
+            stage2_gguf=src_gguf, dst_name=dst_name, eval_math=n_math,
+        )
     else:
         raise ValueError(f"Unknown action: {action}")
     print(json.dumps(res, indent=2), flush=True)

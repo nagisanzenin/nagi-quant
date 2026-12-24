@@ -47,3 +47,58 @@ def test_weighted_mopkl_ctrl_mask_amplifies_ctrl_grad_and_reports_exact_ctrl_kl(
     assert abs(float(ckl_w1) - float(ckl_w3)) < 1e-6
     assert abs(float(kl_w1) - float(kl_w3)) < 1e-6
     assert float(tot_w3) > float(tot_w1) * 1.5
+
+
+def test_plan_pareto_qtypes_xxs_upgrades_lowbit_kv_and_protects_boundaries() -> None:
+    from types import SimpleNamespace
+    from nagi_quant.post_rco_codecs import TYPE_IQ2_S, TYPE_IQ3_S, TYPE_IQ3_XXS, TYPE_Q4_K, TYPE_Q8_0
+    from nagi_quant.run_apex import plan_pareto_qtypes
+
+    s2_tidx = {"output.weight": SimpleNamespace(qtype_id=TYPE_IQ3_S, n_elements=202240 * 6656)}
+    for il in range(52):
+        p = f"blk.{il}"
+        kv_q = TYPE_IQ2_S if il < 4 else (TYPE_IQ3_XXS if il < 28 else TYPE_Q4_K)
+        s2_tidx[f"{p}.attn_q.weight"] = SimpleNamespace(qtype_id=TYPE_IQ3_S, n_elements=4096 * 6656)
+        s2_tidx[f"{p}.attn_k.weight"] = SimpleNamespace(qtype_id=kv_q, n_elements=256 * 6656)
+        s2_tidx[f"{p}.attn_v.weight"] = SimpleNamespace(qtype_id=kv_q, n_elements=256 * 6656)
+        s2_tidx[f"{p}.attn_output.weight"] = SimpleNamespace(qtype_id=TYPE_Q4_K if 10 <= il <= 40 else TYPE_IQ3_S, n_elements=6656 * 4096)
+        s2_tidx[f"{p}.attn_gate.weight"] = SimpleNamespace(qtype_id=TYPE_IQ3_S, n_elements=4096 * 6656)
+        s2_tidx[f"{p}.ffn_gate.weight"] = SimpleNamespace(qtype_id=TYPE_IQ3_S if 14 <= il <= 38 else TYPE_IQ3_XXS, n_elements=19968 * 6656)
+        s2_tidx[f"{p}.ffn_up.weight"] = SimpleNamespace(qtype_id=TYPE_IQ3_S if 14 <= il <= 38 else TYPE_IQ3_XXS, n_elements=19968 * 6656)
+        s2_tidx[f"{p}.ffn_down.weight"] = SimpleNamespace(qtype_id=TYPE_IQ3_S, n_elements=6656 * 19968)
+
+    plan, info = plan_pareto_qtypes(s2_tidx, n_layer=52, kv_to_q8=True, allow_mid_iq3s_donors=True)
+    assert info["net_delta_bytes"] <= -4 * 1024 * 1024
+    assert info["n_kv_upgraded"] >= 8
+    # All 8 catastrophic IQ2_S K/V (blk.0..3) MUST be upgraded to lossless Q8_0!
+    for il in range(4):
+        assert plan[f"blk.{il}.attn_k.weight"] == TYPE_Q8_0
+        assert plan[f"blk.{il}.attn_v.weight"] == TYPE_Q8_0
+    # Early/late layers and ALL ffn_down MUST remain untouched!
+    for il in range(52):
+        assert plan[f"blk.{il}.ffn_down.weight"] == TYPE_IQ3_S
+    assert plan["output.weight"] == TYPE_IQ3_S
+
+
+def test_symmetric_reverse_kl_mode_seeking_zero_at_match_and_penalizes_spurious_mass() -> None:
+    torch.manual_seed(11)
+    B, T, V, K = 2, 8, 64, 8
+    teacher_logits = torch.randn(B, T, V) * 2.5
+    t_probs = F.softmax(teacher_logits, dim=-1)
+    top_prob, top_idx = torch.topk(t_probs, k=K, dim=-1)
+    tail_prob = (1.0 - top_prob.sum(dim=-1)).clamp_min(1e-7)
+
+    # Zero loss when student == teacher under rkl_weight=0.5 and 1.0
+    tot_sym, kl0, _, _, _ = _weighted_mopkl_loss_and_metrics(
+        teacher_logits, top_idx, top_prob, tail_prob, lambda_margin=0.0, rkl_weight=0.5
+    )
+    tot_rkl, _, _, _, _ = _weighted_mopkl_loss_and_metrics(
+        teacher_logits, top_idx, top_prob, tail_prob, lambda_margin=0.0, rkl_weight=1.0
+    )
+    assert float(tot_sym) < 1e-5 and float(tot_rkl) < 1e-5 and float(kl0) < 1e-5
+
+    # Perturbed student -> strictly positive finite loss under rkl_weight=0.5 and 1.0
+    student = teacher_logits * 0.6 + torch.randn_like(teacher_logits) * 0.5
+    tot_fkl, _, _, _, _ = _weighted_mopkl_loss_and_metrics(student, top_idx, top_prob, tail_prob, lambda_margin=0.0, rkl_weight=0.0)
+    tot_rkl_p, _, _, _, _ = _weighted_mopkl_loss_and_metrics(student, top_idx, top_prob, tail_prob, lambda_margin=0.0, rkl_weight=1.0)
+    assert float(tot_fkl) > 0.05 and float(tot_rkl_p) > 0.05 and torch.isfinite(tot_rkl_p)

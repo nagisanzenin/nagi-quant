@@ -1,6 +1,6 @@
 # Roadmap to Undisputed SOTA on Flagship 30B+ Models (`Muse-Glimmer-1.5-30B` & Beyond)
 
-**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XS`, `10.7179 GiB`, `val_64 KL = 0.040947` plain-text / `0.073779` Harmony, `MATH-500: 78.20%`, `HumanEval: 96.95%`, `MMLU-Pro STEM: 84.50%`, **`3-Bench Avg: 86.55%`**) at **equal or smaller exact byte size (`<= 10.71 GiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **9 Pillars / 114 Lean 4.37.1 machine-checked theorems** (`0 sorry`).
+**Primary Objective:** Surpass the current 2-bit 30B SOTA (`Unsloth UD-IQ2_XS`, `10.7179 GiB`, `3-Bench Avg: 86.55%`, and `Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `MATH-128: 76.56%`) at **equal or smaller exact byte size** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **10 Pillars / 121 Lean 4.37.1 machine-checked theorems** (`0 sorry`).
 
 ---
 
@@ -76,9 +76,13 @@ Using our fitted 30B Pinsker law $\text{Acc} = 91.18\% - 23.28\sqrt{\text{KL}_{\
 2. **Harmony-Native `Post-RCO M-OPKL` (`E15`) directly on `Unsloth UD-IQ2_XS` (`0 B` diff, `0.6536%` bytes patched) swept `16 / 16` Harmony metrics** (`Overall KL -14.96%`, `FineWeb -7.40%`, `Jinja-Code -18.07%`, `Jinja-Math -18.04%`, `Jinja-Sci -16.58%`, `Jinja-Ctrl -20.75%`, `Jinja-Math Margin -48.20%`, `Jinja-Code Flip -1.021 pp`, `verify-logits 3/3`).
 3. **Yet ALL `4/4` Forward-KL `Post-RCO` runs (`E11, E13, E14, E15`) inflated `MATH-500` thinking length (`511s → 554–646s`)** due to Forward-KL logit-scale shrinkage $\beta^* = \frac{v}{v+s} < 1$ (**Boundary Law #10**, `Pillar9 :: theorem9b`) plus off-greedy `temp=0.6` rollouts (`193/250 = 77.20%`, `trunc = 20/250`, fail-fast stopped, HF release withheld).
 
-### Next Highest-Probability Flagship Shot (`Track B — Pillar9 :: theorem9e`, `~$2.80` Total)
-1. **Harmony-Hessian `Stage 3` ONLY (`Zero Forward-KL Softening!`):** Re-run Stage 3 (`A_U + 77 Q8_0 K/V`, `10.7023 GiB`) using **`50%` FineWeb + `50%` greedy `temp=0.0` Harmony `--jinja` sequences** for $H = X^T X$ (zero plain-text nullspace, zero `output_norm` shrinkage, capturing Stage 3's proven `-13.3%` structural gain across **all 5** Harmony channels simultaneously!).
-2. **Optional Stage 4 (`Norm-Locked Reverse-KL` or `Mode-Seeking JSD` on greedy `temp=0.0` Harmony rollouts):** Freeze `||output_norm||_2 = const` (`beta = 1`) and replace mass-covering Forward KL with mode-seeking Reverse KL $D_{\text{KL}}(Q \,\|\, P)$ so logit margins sharpen rather than soften, eliminating truncation inflation (`<= 1%` at `max_tokens=1024`).
+### Completed Milestone: E16 (`< 10 GiB` Harmony-Hessian Stage 3 on `UD-IQ2_XXS`) & Pillar X Diagnosis
+- **What E16 proved (`9.9964 GiB`, `-7.04 MB` smaller than `Unsloth UD-IQ2_XXS` `10.0029 GiB`, `~$3.41 / $4.50` cap, receipts in `experiments/receipts/nagi_iq2_xxs/`):**
+  1. **Boundary Law #9 Cured 100%:** `417/417` LDLQ wins + `verify-logits 3/3` (`max_lp_diff = 0.0134`); crushed `Unsloth UD-IQ2_XXS` by **`-45.67%`** on `Jinja-Ctrl KL` (`0.2333 → 0.1268`), **`-40.17%`** on `Jinja-Math KL` (`0.0744 → 0.0445`), **`-18.02%`** on `Jinja-Code KL`, and **`-9.51%`** overall Harmony KL — beating even `+721 MB` larger `UD-IQ2_XS` on Math & Ctrl KL!
+  2. **Boundary Law #11 Discovered & Formalized (`Pillar X :: theorem10a–10e`):** Despite **ZERO** Forward-KL, `FineWeb` degraded `+8.79%` KL / `+24.03%` Margin (`Jinja-Sci +3.21%`) because `n_cal=160` (`80` FW + `80` `temp=0.6` GSM8K/MBPP/SciQ) overfit narrow in-distribution templates for `d_ff=20,480` AND upgrading already-`Q4_K` K/V to `Q8_0` forced downgrading `14` huge mid-layer `ffn_gate/up` (`1.47B` params) from `IQ3_S → IQ3_XXS`. Live `MATH-64` dropped `51/64 (79.69%, trunc=1)` → `48/64 (75.00%, trunc=4, p90=821)` -> **fail-fast aborted, HF withheld, `$1.09` saved.**
+  3. **Strategic Insight Across `E11–E16`:** Unsloth's `1.5M`-sample multi-domain calibration (`~10,000×` broader than `160–384` seqs) already protects reasoning-critical FFN matrices on `Muse-Glimmer-1.5-30B` (`UD-IQ2_XXS` already hits `79.69%` on `MATH-64`, tying `UD-IQ2_XS`!). Beating Unsloth decisively requires either:
+     - **Path 1 (Zero-FFN-Donor High-Rank Hessian):** Scale `Stage 3` Hessian to **`>= 512` diverse sequences (`>= 75%` multi-domain FineWeb/Wiki/Code/Olympiad-Math + `<= 25%` greedy `temp=0.0` Harmony)** with **knee-only K/V `IQ2_S/IQ3_XXS → Q4_K` (`0` FFN donors, `theorem10b`)** + **hard 5-channel Pareto gate (`FineWeb < baseline` AND `Sci < baseline`, `theorem10e`)**; OR
+     - **Path 2 (Custom-Format / Sub-2-Bit Frontier or Fresh Day-0 Flagship Models):** Target sub-2-bit (`1.5–1.9 bpw` where `llama.cpp` stock `IQ1_S/IQ1_M` breaks down and our `Nagi-OPKL` / `QEP+LDLQ` yields massive `+10–15 pp` breakthroughs like `Qwen3-8B IQ2_XXS`), OR day-0 newly released models before `1.5M`-sample Dynamic 2.0/3.1 tables exist!
 
 ---
 

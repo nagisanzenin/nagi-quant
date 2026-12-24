@@ -1092,15 +1092,16 @@ def plan_pareto_qtypes(
     n_layer: int = 52,
     kv_to_q8: bool = True,
     max_delta_bytes: int = -16 * 1024 * 1024,
+    allow_mid_iq3s_donors: bool = False,
 ) -> Tuple[Dict[str, int], Dict[str, Any]]:
-    """Build Pillar 7 zero-allocation-deficit qtype plan anchored on SOTA A_U.
+    """Build Pillar 7 zero-allocation-deficit qtype plan anchored on `stage2_gguf`.
 
     - Keeps `token_embd.weight`, `output.weight`, and all early (`blk.0..5`) & late (`blk.47..51`)
-      layers strictly at or above their A_U precision (zero early/late downgrades!).
+      layers strictly at or above their baseline precision (zero early/late downgrades!).
     - When `kv_to_q8=True`, upgrades GQA `attn_k`/`attn_v` tensors to lossless `Q8_0` (Theorem 6d),
-      paid for strictly by converting middle-layer `Q4_K` tensors (`blk.6..46`, closest to mid-depth
-      first) to `IQ4_XS` (`136 B` vs `144 B` per 256 weights; Bennett-optimal normal LUT under LDLQ),
-      guaranteeing `net_delta_bytes <= max_delta_bytes` (strictly smaller than Unsloth `10.7179 GiB`).
+      paid for strictly by converting middle-layer `Q4_K` tensors (`blk.6..46`) to `IQ4_XS` and
+      (when `allow_mid_iq3s_donors=True`) middle-layer `blk.14..38` `ffn_gate`/`ffn_up` `IQ3_S -> IQ3_XXS`,
+      guaranteeing `net_delta_bytes <= max_delta_bytes`.
     """
     lin_names = [nm for nm in _all_418_tensor_names(n_layer) if nm != "token_embd.weight" and nm in s2_tidx]
     plan: Dict[str, int] = {nm: int(s2_tidx[nm].qtype_id) for nm in lin_names}
@@ -1110,64 +1111,67 @@ def plan_pareto_qtypes(
         return (int(s2_tidx[nm].n_elements) // bsz) * bbytes
 
     if not kv_to_q8:
-        return plan, {"kv_to_q8": False, "n_kv_upgraded": 0, "n_q4k_to_iq4xs": 0, "net_delta_bytes": 0}
+        return plan, {"kv_to_q8": False, "n_kv_upgraded": 0, "n_q4k_to_iq4xs": 0, "n_iq3s_to_iq3xxs": 0, "net_delta_bytes": 0}
 
     def _layer_idx(nm: str) -> int:
         if nm.startswith("blk."):
             return int(nm.split(".")[1])
         return -1
 
-    # Pool of safe middle-layer Q4_K -> IQ4_XS donors (protects blk.0..5, blk.47..51, output.weight, K/V!)
-    donors: List[Tuple[float, int, str, int]] = []
+    # Pool of safe middle-layer donors: Tier 0 = Q4_K -> IQ4_XS (blk.6..46); Tier 1 = mid ffn_gate/up IQ3_S -> IQ3_XXS (blk.14..38)
+    donors: List[Tuple[int, int, float, str, int, int]] = []
     for nm in lin_names:
         il = _layer_idx(nm)
-        if il < 6 or il > n_layer - 6:
-            continue
         if ".attn_k." in nm or ".attn_v." in nm:
             continue
-        if plan[nm] == TYPE_Q4_K:
+        if 6 <= il <= n_layer - 6 and plan[nm] == TYPE_Q4_K:
             saving = _nbytes(nm, TYPE_Q4_K) - _nbytes(nm, TYPE_IQ4_XS)
-            # FFN before attn, middle-most layers first
             is_attn = 1 if ".attn_" in nm else 0
-            donors.append((abs(il - (n_layer - 1) / 2.0), is_attn, nm, saving))
-    donors.sort(key=lambda x: (x[1], x[0], x[2]))
+            donors.append((0, is_attn, abs(il - (n_layer - 1) / 2.0), nm, TYPE_IQ4_XS, saving))
+        elif allow_mid_iq3s_donors and 14 <= il <= n_layer - 14 and plan[nm] == TYPE_IQ3_S and nm.endswith(("ffn_gate.weight", "ffn_up.weight")):
+            saving = _nbytes(nm, TYPE_IQ3_S) - _nbytes(nm, TYPE_IQ3_XXS)
+            donors.append((1, 0, abs(il - (n_layer - 1) / 2.0), nm, TYPE_IQ3_XXS, saving))
+    donors.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
 
-    # Priority order for K/V -> Q8_0: Global NoPE (il % 4 == 3), early (<=11), late (>=40), then mid
-    kv_cands: List[Tuple[int, int, str, int]] = []
+    # Priority order for K/V -> Q8_0: catastrophic 2-bit (IQ2_S/IQ2_XXS) FIRST, then Global NoPE/early/late IQ3_XXS, then rest!
+    kv_cands: List[Tuple[int, int, int, str, int]] = []
     for nm in lin_names:
         if (".attn_k." in nm or ".attn_v." in nm) and plan[nm] != TYPE_Q8_0:
             il = _layer_idx(nm)
             cost = _nbytes(nm, TYPE_Q8_0) - _nbytes(nm, plan[nm])
+            low_tier = 0 if plan[nm] in (TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S) else (1 if plan[nm] == TYPE_IQ3_XXS else 2)
             if il % 4 == 3 or il <= 5 or il >= n_layer - 6:
-                prio = 0
+                pos_prio = 0
             elif il <= 11 or il >= n_layer - 12:
-                prio = 1
+                pos_prio = 1
             else:
-                prio = 2
-            kv_cands.append((prio, il, nm, cost))
-    kv_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                pos_prio = 2
+            kv_cands.append((low_tier, pos_prio, il, nm, cost))
+    kv_cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
 
     net_delta = 0
     donor_cursor = 0
     n_q4k_to_iq4xs = 0
+    n_iq3s_to_iq3xxs = 0
 
     def _free_bytes_until(target_delta: int) -> bool:
-        nonlocal net_delta, donor_cursor, n_q4k_to_iq4xs
+        nonlocal net_delta, donor_cursor, n_q4k_to_iq4xs, n_iq3s_to_iq3xxs
         while net_delta > target_delta and donor_cursor < len(donors):
-            _, _, d_nm, saving = donors[donor_cursor]
+            _, _, _, d_nm, new_qid, saving = donors[donor_cursor]
             donor_cursor += 1
-            plan[d_nm] = TYPE_IQ4_XS
+            plan[d_nm] = new_qid
             net_delta -= saving
-            n_q4k_to_iq4xs += 1
+            if new_qid == TYPE_IQ4_XS:
+                n_q4k_to_iq4xs += 1
+            else:
+                n_iq3s_to_iq3xxs += 1
         return net_delta <= target_delta
 
-    # First ensure we meet max_delta_bytes headroom
     _free_bytes_until(max_delta_bytes)
 
     n_kv_upgraded = 0
-    for _, _, kv_nm, cost in kv_cands:
-        # Check if remaining donors can cover this upgrade while staying <= max_delta_bytes
-        avail_savings = sum(d[3] for d in donors[donor_cursor:])
+    for _, _, _, kv_nm, cost in kv_cands:
+        avail_savings = sum(d[5] for d in donors[donor_cursor:])
         if net_delta + cost - avail_savings <= max_delta_bytes:
             plan[kv_nm] = TYPE_Q8_0
             net_delta += cost
@@ -1177,9 +1181,11 @@ def plan_pareto_qtypes(
 
     return plan, {
         "kv_to_q8": True,
+        "allow_mid_iq3s_donors": allow_mid_iq3s_donors,
         "n_kv_upgraded": n_kv_upgraded,
         "n_kv_total_q8": sum(1 for nm in lin_names if (".attn_k." in nm or ".attn_v." in nm) and plan[nm] == TYPE_Q8_0),
         "n_q4k_to_iq4xs": n_q4k_to_iq4xs,
+        "n_iq3s_to_iq3xxs": n_iq3s_to_iq3xxs,
         "net_delta_bytes": net_delta,
         "net_delta_mb": round(net_delta / (1024**2), 2),
     }
@@ -1197,7 +1203,17 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
 
-    prep_meta = json.loads((prep_dir / "prep_summary.json").read_text())
+    is_jinja_prep = (prep_dir / "jinja_prep_summary.json").exists()
+    if is_jinja_prep:
+        prep_meta = json.loads((prep_dir / "jinja_prep_summary.json").read_text())
+        train_t = torch.load(prep_dir / "teacher_train_jinja.pt", map_location="cpu", weights_only=True)
+        val_bundle = torch.load(prep_dir / "teacher_val_jinja_64.pt", map_location="cpu", weights_only=True)
+        ctrl_ids: List[int] = list(val_bundle.get("ctrl_ids") or prep_meta.get("ctrl_ids") or [])
+    else:
+        prep_meta = json.loads((prep_dir / "prep_summary.json").read_text())
+        train_t = torch.load(prep_dir / "teacher_train_1024.pt", map_location="cpu", weights_only=True)
+        val_bundle = torch.load(prep_dir / "teacher_val_64.pt", map_location="cpu", weights_only=True)
+        ctrl_ids = []
     bf16_path = Path(prep_meta["bf16_path"])
     kv, bf16_tidx = read_gguf_index(bf16_path)
     _, s2_tidx = read_gguf_index(stage2_gguf)
@@ -1212,25 +1228,32 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     rope_theta = float(kv.get(f"{arch}.rope.freq_base_swa", kv.get(f"{arch}.rope.freq_base", 500000.0)))
     kq_scale = 1.0 / math.sqrt(float(head_dim))
 
-    train_t = torch.load(prep_dir / "teacher_train_1024.pt", map_location="cpu", weights_only=True)
-    val_bundle = torch.load(prep_dir / "teacher_val_64.pt", map_location="cpu", weights_only=True)
     val_t = val_bundle["val"]
     val_slices = val_bundle["slices"]
 
-    # Plan target qtypes (Pillar 7: zero-allocation-deficit A_U + lossless GQA K/V=Q8_0 paid by mid-layer Q4_K->IQ4_XS!)
+    # Plan target qtypes (Pillar 7: zero-allocation-deficit + lossless GQA K/V=Q8_0!)
     kv_to_q8 = bool(getattr(args, "kv_to_q8", False))
+    allow_mid_iq3s = bool(getattr(args, "allow_mid_iq3s_donors", False))
     template_bf16 = bool(getattr(args, "template_bf16", False))
     pareto_fw_tol = float(getattr(args, "pareto_fw_tol", 1.005))
     awq_norm_thresh = float(getattr(args, "awq_norm_thresh", 0.78))
-    target_qtypes, qplan_info = plan_pareto_qtypes(s2_tidx, n_layer=n_layer, kv_to_q8=kv_to_q8)
-    print(f"[qep-ldlq] Target qtype plan: {qplan_info} (template_bf16={template_bf16}, fw_tol={pareto_fw_tol})", flush=True)
+    max_delta_b = (-4 * 1024 * 1024) if allow_mid_iq3s else (-16 * 1024 * 1024)
+    target_qtypes, qplan_info = plan_pareto_qtypes(
+        s2_tidx, n_layer=n_layer, kv_to_q8=kv_to_q8, max_delta_bytes=max_delta_b, allow_mid_iq3s_donors=allow_mid_iq3s
+    )
+    print(f"[qep-ldlq] Target qtype plan: {qplan_info} (jinja_prep={is_jinja_prep}, template_bf16={template_bf16}, fw_tol={pareto_fw_tol})", flush=True)
 
-    # Pick n_cal calibration seqs with configurable FineWeb ratio (default 75% FineWeb / 25% On-Policy for Pareto safety!)
+    # Pick n_cal calibration seqs with exact Harmony vs FineWeb detection (Boundary Law #9 cure!)
     n_tr = train_t["input_ids"].shape[0]
     n_cal = min(int(args.n_cal), n_tr)
     fw_frac = float(getattr(args, "fw_frac", 0.75))
-    onp_pool = list(range(1, min(n_tr, 502), 2))
-    fw_pool = list(range(0, min(n_tr, 502), 2)) + list(range(502, n_tr))
+    if is_jinja_prep:
+        has_harmony = (train_t["input_ids"] >= 200000).any(dim=1).tolist()
+        onp_pool = [i for i, flag in enumerate(has_harmony) if flag]
+        fw_pool = [i for i, flag in enumerate(has_harmony) if not flag]
+    else:
+        onp_pool = list(range(1, min(n_tr, 502), 2))
+        fw_pool = list(range(0, min(n_tr, 502), 2)) + list(range(502, n_tr))
     n_fw_pick = min(len(fw_pool), int(round(n_cal * fw_frac)))
     n_onp_pick = min(len(onp_pool), n_cal - n_fw_pick)
     n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
@@ -1240,12 +1263,13 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     )
     n_cal = len(cal_idxs)
     tr_ids = train_t["input_ids"][cal_idxs]  # (n_cal, T)
-    print(f"[qep-ldlq] Selected {n_cal} calibration seqs (fw={n_fw_pick} [{100*n_fw_pick/n_cal:.1f}%], onp={n_onp_pick})", flush=True)
+    print(f"[qep-ldlq] Selected {n_cal} calibration seqs (fw={n_fw_pick} [{100*n_fw_pick/n_cal:.1f}%], harmony_onp={n_onp_pick})", flush=True)
 
     val_idxs = []
     n_val_fw = 0
+    per_dom = max(2, 16 // max(1, len(val_slices)))
     for dom_k, (a, b) in val_slices.items():
-        k_d = min(b - a, 6)
+        k_d = min(b - a, 6 if dom_k == "fineweb" else per_dom)
         if dom_k == "fineweb":
             n_val_fw = k_d
         val_idxs.extend(list(range(a, a + k_d)))
@@ -1836,8 +1860,9 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Assemble Stage3.gguf via bit-exact assemble_mixed_gguf (uses clean upstream BF16 metadata when template_bf16=True!)
-    stage3_gguf = out_dir / "Muse-Glimmer-1.5-30B-Nagi-Apex-Stage3.gguf"
+    # Assemble Stage3 GGUF via bit-exact assemble_mixed_gguf (uses clean upstream BF16 metadata when template_bf16=True!)
+    dst_name = str(getattr(args, "dst_name", "") or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf")
+    stage3_gguf = out_dir / dst_name
     tmpl_src = bf16_path if template_bf16 else stage2_gguf
     p_stats = assemble_mixed_gguf(tmpl_src, stage3_gguf, patched_tensors)
     print(
@@ -1846,15 +1871,60 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    # Evaluate Stage3 on full 64-seq held-out val!
-    s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
-    s3_val = _eval_model_on_targets(s3_model, val_t, val_slices, device=device, bs=4)
-    del s3_model
-    gc.collect()
-    torch.cuda.empty_cache()
+    # Evaluate Stage3 (and exact stage2 baseline if different from prep_meta!) on full 64-seq held-out val!
+    if is_jinja_prep and ctrl_ids:
+        from nagi_quant.run_sprint import _eval_4domain
+        s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
+        s3_val = _eval_4domain(s3_model, val_t, val_slices, ctrl_ids, device=device, bs=4)
+        del s3_model
+        gc.collect()
+        torch.cuda.empty_cache()
+        if stage2_gguf.name != Path(prep_meta.get("unsloth_path", "")).name:
+            base_m = MuseGlimmerGGUFModel(stage2_gguf, device=device, trainable=False)
+            u_val64 = _eval_4domain(base_m, val_t, val_slices, ctrl_ids, device=device, bs=4)
+            del base_m
+            gc.collect()
+            torch.cuda.empty_cache()
+        else:
+            u_val64 = prep_meta["unsloth_val_64"]
+    else:
+        s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
+        s3_val = _eval_model_on_targets(s3_model, val_t, val_slices, device=device, bs=4)
+        del s3_model
+        gc.collect()
+        torch.cuda.empty_cache()
+        u_val64 = prep_meta["unsloth_val_64"]
+
+    verify_res = None
+    math_canary = None
+    n_eval_math = int(getattr(args, "eval_math", 0) or 0)
+    if n_eval_math > 0:
+        from nagi_quant.run_post_rco import _load_eval_benchmarks, _start_llama_server, _stop_llama_server
+        from nagi_quant.run_sprint import _eval_math_subset
+        verify_res = _verify_pytorch_vs_llamacpp(stage3_gguf, device=device, port=18924)
+        benches = _load_eval_benchmarks(Path(getattr(args, "cache", "/results/cache")))
+        srv, log_path = _start_llama_server(stage3_gguf, port=18925, ctx_size=2048, parallel=32, reasoning_effort="low")
+        try:
+            m_full = _eval_math_subset(18925, benches["math500"][:n_eval_math], max_tokens=1024, concurrency=32)
+        except Exception:
+            _stop_llama_server(srv, log_path, dump_tail=True)
+            raise
+        else:
+            _stop_llama_server(srv, log_path, dump_tail=False)
+        f64, t64 = m_full["flags"][:64], m_full["tokens_per_item"][:64]
+        ok64 = sum(1 for f in f64 if f)
+        math_canary = {
+            "math64": {
+                "n": len(f64), "ok": ok64, "pct": round(100.0 * ok64 / max(1, len(f64)), 2),
+                "mean_tokens": round(float(np.mean(t64)), 2) if t64 else 0.0,
+                "p90_tokens": round(float(np.percentile(t64, 90)), 1) if t64 else 0.0,
+                "n_truncated_1024": sum(1 for x in t64 if x >= 1020),
+            },
+            "math_full": {k: v for k, v in m_full.items() if k not in ("flags", "tokens_per_item")},
+        }
+        print(f"[qep-ldlq] LIVE MATH-{n_eval_math} CANARY: {math_canary}", flush=True)
 
     smoke = {"skipped": True} if bool(getattr(args, "skip_smoke", False)) else _smoke_test_llama_server(stage3_gguf, port=18923)
-    u_val64 = prep_meta["unsloth_val_64"]
     kl_vs_u = round(100.0 * (u_val64["kl"]["overall"] - s3_val["kl"]["overall"]) / max(1e-9, u_val64["kl"]["overall"]), 2)
     fw_vs_u = round(100.0 * (u_val64["kl"]["fineweb"] - s3_val["kl"]["fineweb"]) / max(1e-9, u_val64["kl"]["fineweb"]), 2)
     flip_vs_u = round(s3_val["flip_pct"]["overall"] - u_val64["flip_pct"]["overall"], 3)
@@ -1875,10 +1945,12 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         "lm_head_info": info_lm,
         "patch_stats": p_stats,
         "stage3_val64": s3_val,
-        "unsloth_val64": u_val64,
-        "kl_drop_vs_unsloth_pct": kl_vs_u,
-        "fineweb_drop_vs_unsloth_pct": fw_vs_u,
-        "flip_delta_vs_unsloth_pp": flip_vs_u,
+        "baseline_val64": u_val64,
+        "kl_drop_vs_baseline_pct": kl_vs_u,
+        "fineweb_drop_vs_baseline_pct": fw_vs_u,
+        "flip_delta_vs_baseline_pp": flip_vs_u,
+        "verify_logits": verify_res,
+        "math_canary": math_canary,
         "smoke": smoke,
         "layer_stats": layer_stats,
         "wall_s": round(time.time() - t0, 2),
@@ -2316,7 +2388,11 @@ def main() -> None:
     p3.add_argument("--fw-frac", type=float, default=0.75)
     p3.add_argument("--alpha-qep", type=float, default=0.35)
     p3.add_argument("--kv-to-q8", action="store_true")
+    p3.add_argument("--allow-mid-iq3s-donors", action="store_true")
     p3.add_argument("--template-bf16", action="store_true")
+    p3.add_argument("--dst-name", default="Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf")
+    p3.add_argument("--eval-math", type=int, default=0)
+    p3.add_argument("--cache", default="/results/cache")
     p3.add_argument("--pareto-fw-tol", type=float, default=1.005)
     p3.add_argument("--awq-norm-thresh", type=float, default=0.78)
     p3.add_argument("--skip-smoke", action="store_true")

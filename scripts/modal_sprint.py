@@ -393,6 +393,122 @@ def sprint_eval_a80_fast(
 @app.function(
     image=spin_image,
     gpu="H200",
+    cpu=2.0,
+    memory=24576,
+    volumes={"/results": vol},
+    timeout=600,
+    startup_timeout=45,
+    retries=0,
+    max_containers=4,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_h200_600(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    unsloth_gguf: str = "",
+    tasks: str = "math",
+    unsloth_tasks: str = "",
+    math_start: int = 0,
+    math_end: int = 0,
+    math_ranges: str = "",
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    work_s: int = 540,
+) -> Dict[str, object]:
+    extra_u = f" --unsloth-gguf '{unsloth_gguf}'" if unsloth_gguf else ""
+    extra_ut = f" --unsloth-tasks '{unsloth_tasks}'" if unsloth_tasks else ""
+    extra_r = f" --math-ranges '{math_ranges}'" if math_ranges else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}'{extra_u} --n-math {math_end} --math-start {math_start} --math-end {math_end}{extra_r} "
+        f"--tasks '{tasks}'{extra_ut} --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s, "H200-2c-24G-eval-600")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=2.0,
+    memory=24576,
+    volumes={"/results": vol},
+    timeout=660,
+    startup_timeout=45,
+    retries=0,
+    max_containers=4,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_h200_660(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    tasks: str = "math",
+    math_start: int = 0,
+    math_end: int = 250,
+    math_ranges: str = "",
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    work_s: int = 600,
+) -> Dict[str, object]:
+    extra_r = f" --math-ranges '{math_ranges}'" if math_ranges else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}' --n-math {math_end} --math-start {math_start} --math-end {math_end}{extra_r} "
+        f"--tasks '{tasks}' --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s, "H200-2c-24G-eval-660")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=2.0,
+    memory=24576,
+    volumes={"/results": vol},
+    timeout=720,
+    startup_timeout=45,
+    retries=0,
+    max_containers=2,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_h200_720(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    tasks: str = "mmlu_ext300",
+    math_start: int = 0,
+    math_end: int = 0,
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    work_s: int = 660,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}' --n-math {math_end} --math-start {math_start} --math-end {math_end} "
+        f"--tasks '{tasks}' --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s, "H200-2c-24G-eval-720")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
     cpu=4.0,
     memory=32768,
     volumes={"/results": vol},
@@ -534,6 +650,9 @@ def main(
     parallel: int = 64,
     unsloth_math: int = 0,
     work_s: int = 1000,
+    math_start: int = 0,
+    math_end: int = 0,
+    math_ranges: str = "",
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
@@ -584,6 +703,27 @@ def main(
             job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
             parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
             work_s=min(work_s, 900),
+        )
+    elif action == "eval_h200_600":
+        u_path = "" if unsloth_gguf == "none" else unsloth_gguf
+        res = sprint_eval_h200_600.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path, tasks=tasks, unsloth_tasks=unsloth_tasks,
+            math_start=math_start, math_end=math_end, math_ranges=math_ranges, parallel=parallel,
+            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens, work_s=min(work_s, 540),
+        )
+    elif action == "eval_h200_660":
+        res = sprint_eval_h200_660.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, tasks=tasks,
+            math_start=math_start, math_end=(math_end or n_math), math_ranges=math_ranges, parallel=parallel,
+            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            work_s=min(work_s, 600),
+        )
+    elif action == "eval_h200_720":
+        res = sprint_eval_h200_720.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, tasks=tasks,
+            math_start=math_start, math_end=math_end, parallel=parallel,
+            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            work_s=min(work_s, 660),
         )
     elif action == "probe_xxs":
         res = sprint_probe_xxs.remote(job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"), n_math=n_math)

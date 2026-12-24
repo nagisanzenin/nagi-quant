@@ -1,0 +1,49 @@
+{
+  "stage": "eval_xxs_paired",
+  "parallel": 64,
+  "nagi_xxs": {
+    "gguf": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    "bytes": 10740580128,
+    "gib": 10.0029,
+    "parallel": 64,
+    "ctx_size": 3072,
+    "math_max_tokens": 2048,
+    "mmlu_max_tokens": 1024,
+    "math_start": 250,
+    "math_end": 500,
+    "tasks": [
+      "math"
+    ],
+    "math64": {
+      "start": 250,
+      "end": 314,
+      "n": 64,
+      "ok": 49,
+      "pct": 76.56,
+      "max_tokens": 2048,
+      "mean_tokens": 388.98,
+      "p90_tokens": 775.7,
+      "p95_tokens": 1120.7,
+      "n_truncated_max": 0,
+      "n_truncated_1024": 5,
+      "n_no_boxed": 0,
+      "wall_s": 224.89
+    },
+    "math_progress": {
+      "start": 250,
+      "end": 378,
+      "n": 128,
+      "ok": 102,
+      "pct": 79.69,
+      "max_tokens": 2048,
+      "mean_tokens": 384.82,
+      "p90_tokens": 767.3,
+      "p95_tokens": 1074.0,
+      "n_truncated_max": 1,
+      "n_truncated_1024": 8,
+      "n_no_boxed": 1,
+      "wall_s": 379.24
+    }
+  },
+  "elapsed_s": 428.68
+}

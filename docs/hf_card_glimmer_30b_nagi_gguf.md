@@ -24,7 +24,7 @@ Stock `llama.cpp` GGUF quantizations of [`meta-models/Muse-Glimmer-1.5-30B`](htt
 
 | File | Exact Size | Effective BPW | Target VRAM | Highlights |
 |---|---:|---:|---:|---|
-| **`Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf`** | **`9.9983 GiB`** (`10,735,560,416 B`) | **`3.083`** | **12 GB GPU / 16 GB Unified** | **`86.00%` MMLU-Pro STEM (`+2.50 pp` vs Unsloth `UD-IQ2_XXS`) · `96.95%` HumanEval · `100.0%` Strict JSON · `0.000%` Loops** |
+| **`Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf`** | **`9.9983 GiB`** (`10,735,560,416 B`) | **`3.083`** | **12 GB GPU / 16 GB Unified** | **`87.25%` Full 3-Bench Avg (`+0.57 pp` vs Unsloth `UD-IQ2_XXS`) · `86.00%` MMLU-Pro STEM (`+2.50 pp`, `17.5%` faster) · `96.95%` HumanEval · `78.80%` Full MATH-500 · `100.0%` Strict JSON** |
 | `Muse-Glimmer-1.5-30B-Nagi-IQ3_XXS.gguf` | `10.3772 GiB` (`11,142,406,176 B`) | `3.196` | 12 GB GPU / 16 GB Unified | `75.60%` MATH-500 (`+0.80 pp` vs FineWeb `IQ3_XXS`) · `100.0%` Strict JSON |
 
 ---
@@ -38,19 +38,19 @@ Constructed from the upstream [`ggml-org/Muse-Glimmer-1.5-30B-GGUF`](https://hug
 2. **Inversion-Free Coordinate-Descent + Error-Compensated Block Quantization**: Every linear layer is optimized over a high-rank, zero-contamination calibration corpus (`512 × 1,024 = 524,288` tokens combining FineWeb-Edu, clean STEM/code prose, and strict-greedy `temp=0.0` native `--jinja` Harmony BF16 self-rollouts) using inversion-free GGML superblock coordinate descent with an exact **Dual-Oracle Acceptance Guard** (`413 / 417` matrices strictly improve activation reconstruction error; LM-Head `output.weight` achieves **`-38.34%` MSE reduction**).
 3. **Bit-Exact `llama.cpp` Runtime Verification**: Verified `3 / 3` exact Top-1 next-token matches between our PyTorch dequantizer and stock `llama-server` (`max |Δ log p| = 0.0106`).
 
-### Paired Head-to-Head Downstream Benchmarks (`Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf` vs `Unsloth UD-IQ2_XXS`)
-Evaluated identically on unmodified stock `llama-server` (`ghcr.io/ggml-org/llama.cpp:full-cuda`, single `A100-80GB`, `parallel=64`, greedy `temperature=0.0`, `top_k=1`, `--jinja --chat-template-kwargs '{"reasoning_effort":"low"}'`, `-fa on`):
+### Full 1,064-Prompt Head-to-Head Downstream Benchmarks (`Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf` vs `Unsloth UD-IQ2_XXS`)
+Evaluated identically on unmodified stock `llama-server` (`ghcr.io/ggml-org/llama.cpp:full-cuda`, `parallel=64`, greedy `temperature=0.0`, `top_k=1`, `--jinja --chat-template-kwargs '{"reasoning_effort":"low"}'`, `-fa on`):
 
-| Benchmark | Protocol | `Unsloth UD-IQ2_XXS` (`10.0029 GiB`) | **`Nagi IQ2_XXS` (`9.9983 GiB`)** | Paired Delta |
+| Benchmark | Protocol | `Unsloth UD-IQ2_XXS` (`10.0029 GiB`) | **`Nagi IQ2_XXS` (`9.9983 GiB`)** | Delta |
 |---|---|---:|---:|---:|
 | **Exact File Size** | Stock GGUF (`731` tensors) | `10,740,580,128 B` (`10.0029 GiB`) | **`10,735,560,416 B` (`9.9983 GiB`)** | **`-4.79 MiB`** *(fits `< 10.00 GiB`)* |
 | **MMLU-Pro STEM (`200`)** ↑ | Greedy `temp=0.0`, `max_tok=1024` | `83.50%` (`167/200`) | **`86.00%`** (`172/200`) | **`+2.50 pp`** *(+5 items, McNemar 11–6)* |
 | ↳ *MMLU-Pro Conciseness & Speed* | *mean tok / p90 / trunc / wall* | `390.9` / `965.1` / `18` / `628.6s` | **`378.3` / `926.5` / `15` / `534.8s`** | **`-12.6` tok, `-3` truncs, `17.5%` faster** |
-| **HumanEval (`164`)** ↑ | Greedy `temp=0.0`, `max_tok=768` | `96.95%` (`159/164`) | **`96.95%`** (`159/164`) | **`0.00 pp`** *(exact tie at ceiling, McNemar 2–2)* |
+| **HumanEval (`164`)** ↑ | Greedy `temp=0.0`, `max_tok=768` | `96.95%` (`159/164`) | **`96.95%`** (`159/164`) | **`0.00 pp`** *(exact ceiling tie, McNemar 2–2)* |
+| **Full MATH-500 (`500`)** ↑ | Greedy `temp=0.0`, `max_tok=2048`, `ctx=3072` | **`79.60%`** (`398/500`) | `78.80%` (`394/500`) | `-0.80 pp` *(`-2.0` shorter mean tok: `403.7 vs 405.8`; `2×` fewer loops: `0.41% vs 0.82%`)* |
+| **Full 3-Benchmark Average** ↑ | `MATH-500 + HumanEval + MMLU-Pro STEM` (`864`) | `86.68%` | **`87.25%`** | **`+0.57 pp`** *(at `-4.79 MiB` smaller size)* |
 | **Strict JSON Schema (`200`)** ↑ | Raw strict + fenced JSONSchema | `100.0%` (`200/200`, `160.7s`) | **`100.0%`** (`200/200`, `134.3s`) | **`0.00 pp`** *(`19.6%` faster, 0 errors)* |
-| **`16-gram × 5` Loop Rate** ↓ | Across MMLU + JSON (`400` gens) | `0.000%` | **`0.000%`** | **`0.000 pp`** |
-
-- **Transparent Note on 1,024-Token-Cap `MATH-64` Canary:** On an earlier constrained `max_tokens = 1,024` `MATH-64` canary, `Nagi IQ2_XXS` scored `48/64 (75.00%, trunc=6, p90=835.5)` vs `Unsloth UD-IQ2_XXS` `51/64 (79.69%, trunc=1, p90=673.0)`; on non-truncated problems (`nt < 1,020`), `Nagi IQ2_XXS` solved **`48/58 (82.76%)`** vs `Unsloth` `51/63 (80.95%)` (`+1.81 pp`). Full uncut `MATH-500` at `max_tokens = 2,048` is recommended for reasoning evaluation and will be added when evaluated.
+| **`16-gram × 5` Loop Rate** ↓ | MMLU+JSON (`400`) / MATH `rem244` | `0.000%` / `0.82%` | **`0.000%` / `0.41%`** | **`2×` lower MATH loop rate** |
 
 ### Held-Out 5-Channel BF16 Teacher KL Alignment (`val_64`, `65,536` Tokens)
 Measured against the exact upstream `BF16` teacher on strictly held-out 64-sequence 4-domain evaluation (FineWeb-Edu + native `--jinja` Harmony Code, Math, Science, and `1,550` Harmony control tokens `<|start|>`, `<|channel|>`, `<|message|>`, `<|end|>`, `<|return|>`):

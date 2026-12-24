@@ -251,7 +251,7 @@ def sprint_eval_xxs_gate(job: str, bundle_b64: str, gguf: str, prep_dir: str = "
     cpu=2.0,
     memory=16384,
     volumes={"/results": vol},
-    timeout=440,
+    timeout=900,
     startup_timeout=45,
     retries=0,
     max_containers=2,
@@ -269,14 +269,125 @@ def sprint_eval_a100(
     tasks: str = "math,json",
     unsloth_tasks: str = "",
     parallel: int = 32,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
 ) -> Dict[str, object]:
     extra_u = f" --unsloth-gguf '{unsloth_gguf}'" if unsloth_gguf else ""
     extra_ut = f" --unsloth-tasks '{unsloth_tasks}'" if unsloth_tasks else ""
     cmd = (
         f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
-        f"--nagi-gguf '{nagi_gguf}'{extra_u} --n-math {n_math} --tasks '{tasks}'{extra_ut} --parallel {parallel}"
+        f"--nagi-gguf '{nagi_gguf}'{extra_u} --n-math {n_math} --tasks '{tasks}'{extra_ut} --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 395, "A100-40GB-2c-16G-eval")
+    return _exec_bounded(job, bundle_b64, cmd, 820, "A100-40GB-2c-16G-eval")
+
+
+@app.function(
+    image=spin_image,
+    gpu="A100-80GB",
+    cpu=2.0,
+    memory=16384,
+    volumes={"/results": vol},
+    timeout=1080,
+    startup_timeout=45,
+    retries=0,
+    max_containers=2,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_a80(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    unsloth_gguf: str = "",
+    n_math: int = 250,
+    unsloth_math: int = 0,
+    tasks: str = "mmlu,json",
+    unsloth_tasks: str = "",
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    work_s: int = 1000,
+) -> Dict[str, object]:
+    extra_u = f" --unsloth-gguf '{unsloth_gguf}'" if unsloth_gguf else ""
+    extra_ut = f" --unsloth-tasks '{unsloth_tasks}'" if unsloth_tasks else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}'{extra_u} --n-math {n_math} --unsloth-math {unsloth_math} "
+        f"--tasks '{tasks}'{extra_ut} --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s, "A100-80GB-2c-16G-eval")
+
+
+@app.function(
+    image=spin_image,
+    gpu="A100-80GB",
+    cpu=2.0,
+    memory=16384,
+    volumes={"/results": vol},
+    timeout=950,
+    startup_timeout=45,
+    retries=0,
+    max_containers=2,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_a80_950(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    n_math: int = 0,
+    tasks: str = "mmlu,json",
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    work_s: int = 900,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}' --n-math {n_math} --tasks '{tasks}' --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s, "A100-80GB-2c-16G-eval-950")
+
+
+@app.function(
+    image=spin_image,
+    gpu="A100-80GB",
+    cpu=2.0,
+    memory=16384,
+    volumes={"/results": vol},
+    timeout=600,
+    startup_timeout=45,
+    retries=0,
+    max_containers=2,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_a80_fast(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    n_math: int = 0,
+    tasks: str = "he",
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    work_s: int = 540,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}' --n-math {n_math} --tasks '{tasks}' --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s, "A100-80GB-2c-16G-eval-fast")
 
 
 @app.function(
@@ -418,6 +529,11 @@ def main(
     shard: str = "math_a",
     tasks: str = "math,json",
     unsloth_tasks: str = "",
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    parallel: int = 64,
+    unsloth_math: int = 0,
+    work_s: int = 1000,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
@@ -447,6 +563,27 @@ def main(
         res = sprint_eval_a100.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
             n_math=n_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
+            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+        )
+    elif action == "eval_a80":
+        u_path = "" if unsloth_gguf == "none" else unsloth_gguf
+        res = sprint_eval_a80.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
+            n_math=n_math, unsloth_math=unsloth_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
+            parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            work_s=work_s,
+        )
+    elif action == "eval_a80_fast":
+        res = sprint_eval_a80_fast.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
+            parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            work_s=min(work_s, 540),
+        )
+    elif action == "eval_a80_950":
+        res = sprint_eval_a80_950.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
+            parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            work_s=min(work_s, 900),
         )
     elif action == "probe_xxs":
         res = sprint_probe_xxs.remote(job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"), n_math=n_math)

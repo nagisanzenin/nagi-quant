@@ -1,0 +1,24 @@
+{
+  "stage": "eval_xxs_paired",
+  "parallel": 32,
+  "nagi_xxs": {
+    "gguf": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
+    "bytes": 10735560416,
+    "gib": 9.9983,
+    "parallel": 32,
+    "tasks": [
+      "json",
+      "math"
+    ],
+    "math64": {
+      "n": 64,
+      "ok": 48,
+      "pct": 75.0,
+      "mean_tokens": 321.34,
+      "p90_tokens": 835.5,
+      "n_truncated_1024": 6,
+      "wall_s": 249.89
+    }
+  },
+  "elapsed_s": 308.74
+}

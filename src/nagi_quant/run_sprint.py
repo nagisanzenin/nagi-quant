@@ -237,6 +237,7 @@ def _eval_math_subset(
         "n_no_boxed": n_no_boxed,
         "flags": flags,
         "tokens_per_item": [int(x) for x in nts],
+        "texts": [f"{r}\n{c}" if r else c for c, r in zip(cs, rs)],
     }
 
 
@@ -489,7 +490,7 @@ def cmd_gate0(args: argparse.Namespace) -> None:
         print(f"[gate0:{label}] JINJA_KL: overall={res_j['kl']['overall']:.6f} ctrl={res_j['kl']['jinja_ctrl']:.6f} flip={res_j['flip_pct']['overall']:.3f}%", flush=True)
 
     # Strip per-item arrays from summary printout cleanly while storing everything in JSON
-    compact_math = {k: {mk: mv for mk, mv in v.items() if mk not in ("flags", "tokens_per_item")} for k, v in math_res.items()}
+    compact_math = {k: {mk: mv for mk, mv in v.items() if mk not in ("flags", "tokens_per_item", "texts")} for k, v in math_res.items()}
     forensics = {
         "s4_vs_unsloth": {"won": len(s4_won_vs_u), "lost": len(s4_lost_vs_u), "lost_truncated_1024": len(s4_lost_trunc)},
         "s3_vs_unsloth": {"won": len(s3_won_vs_u), "lost": len(s3_lost_vs_u), "lost_truncated_1024": len(s3_lost_trunc)},
@@ -1436,73 +1437,94 @@ def _run_model_live_suite(
     save_cb,
     tag: str,
     tasks: str = "math,he,mmlu,json",
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+    ctx_size: int = 0,
 ) -> Dict[str, Any]:
     """Run greedy live llama-server suite (selectable subset of math,he,mmlu,json + loop rate)."""
     t0 = time.time()
     task_set = {x.strip().lower() for x in tasks.split(",") if x.strip()}
+    eff_ctx = ctx_size if ctx_size > 0 else max(2048, (math_max_tokens + 1024) if ("math" in task_set and run_math > 0) else 2048, (mmlu_max_tokens + 1024) if "mmlu" in task_set else 2048)
     rec: Dict[str, Any] = {
         "gguf": gguf_path.name,
         "bytes": gguf_path.stat().st_size,
         "gib": round(gguf_path.stat().st_size / (1024**3), 4),
         "parallel": par,
+        "ctx_size": eff_ctx,
+        "math_max_tokens": math_max_tokens,
+        "mmlu_max_tokens": mmlu_max_tokens,
         "tasks": sorted(task_set),
     }
     all_texts: List[str] = []
     all_nt: List[int] = []
-    srv, log_path = _start_llama_server(gguf_path, port=port, ctx_size=2048, parallel=par, reasoning_effort="low")
+    srv, log_path = _start_llama_server(gguf_path, port=port, ctx_size=eff_ctx, parallel=par, reasoning_effort="low")
     try:
         if "math" in task_set and run_math > 0:
             ts_m = time.time()
             all_flags: List[bool] = []
             all_m_toks: List[int] = []
+            all_m_texts: List[str] = []
             n_no_boxed = 0
             chunk = 64
             for ci in range(0, run_math, chunk):
                 sub_rows = benches["math500"][ci : min(run_math, ci + chunk)]
-                m_part = _eval_math_subset(port, sub_rows, max_tokens=1024, concurrency=par)
+                m_part = _eval_math_subset(port, sub_rows, max_tokens=math_max_tokens, concurrency=par)
                 all_flags.extend(m_part["flags"])
                 all_m_toks.extend(m_part["tokens_per_item"])
+                all_texts.extend(m_part.get("texts") or [])
                 n_no_boxed += int(m_part.get("n_no_boxed", 0))
+                ok_cur = sum(1 for f in all_flags if f)
+                n_cur = len(all_flags)
+                snap = {
+                    "n": n_cur,
+                    "ok": ok_cur,
+                    "pct": round(100.0 * ok_cur / max(1, n_cur), 2),
+                    "max_tokens": math_max_tokens,
+                    "mean_tokens": round(float(np.mean(all_m_toks)), 2),
+                    "p90_tokens": round(float(np.percentile(all_m_toks, 90)), 1),
+                    "p95_tokens": round(float(np.percentile(all_m_toks, 95)), 1),
+                    "n_truncated_max": sum(1 for t in all_m_toks if t >= math_max_tokens - 4),
+                    "n_truncated_1024": sum(1 for t in all_m_toks if t >= 1020),
+                    "n_no_boxed": n_no_boxed,
+                    "wall_s": round(time.time() - ts_m, 2),
+                }
                 if ci == 0:
-                    ok_64 = sum(1 for f in all_flags[:64] if f)
-                    t_64 = all_m_toks[:64]
-                    rec["math64"] = {
-                        "n": len(t_64),
-                        "ok": ok_64,
-                        "pct": round(100.0 * ok_64 / max(1, len(t_64)), 2),
-                        "mean_tokens": round(float(np.mean(t_64)), 2),
-                        "p90_tokens": round(float(np.percentile(t_64, 90)), 1),
-                        "n_truncated_1024": sum(1 for t in t_64 if t >= 1020),
-                        "wall_s": round(time.time() - ts_m, 2),
-                    }
-                    save_cb(rec)
-                    print(
-                        f"[{tag}] MATH-64: {ok_64}/{len(t_64)} ({rec['math64']['pct']}%) "
-                        f"trunc={rec['math64']['n_truncated_1024']} mean_tok={rec['math64']['mean_tokens']} "
-                        f"in {rec['math64']['wall_s']}s",
-                        flush=True,
-                    )
+                    rec["math64"] = snap
+                rec["math_progress"] = snap
+                save_cb(rec)
+                print(
+                    f"[{tag}] MATH-{n_cur} (max_tok={math_max_tokens}): {ok_cur}/{n_cur} ({snap['pct']}%) "
+                    f"trunc_max={snap['n_truncated_max']} ge1024={snap['n_truncated_1024']} "
+                    f"mean_tok={snap['mean_tokens']} p90={snap['p90_tokens']} in {snap['wall_s']}s",
+                    flush=True,
+                )
             ok_tot = sum(1 for f in all_flags if f)
             tot_m_s = round(time.time() - ts_m, 2)
-            rec["math128"] = {
+            math_final = {
                 "n": len(all_flags),
                 "ok": ok_tot,
                 "pct": round(100.0 * ok_tot / max(1, len(all_flags)), 2),
+                "max_tokens": math_max_tokens,
                 "wall_s": tot_m_s,
                 "mean_tokens": round(float(np.mean(all_m_toks)), 2),
                 "p90_tokens": round(float(np.percentile(all_m_toks, 90)), 1),
+                "p95_tokens": round(float(np.percentile(all_m_toks, 95)), 1),
                 "tot_tokens": int(sum(all_m_toks)),
                 "tok_per_s": round(sum(all_m_toks) / max(1e-3, tot_m_s), 1),
+                "n_truncated_max": sum(1 for t in all_m_toks if t >= math_max_tokens - 4),
                 "n_truncated_1024": sum(1 for t in all_m_toks if t >= 1020),
                 "n_no_boxed": n_no_boxed,
             }
+            rec["math128"] = math_final
+            rec["math_full"] = math_final
             rec["math128_flags"] = all_flags
+            rec["math_tokens_per_item"] = all_m_toks
             all_nt.extend(all_m_toks)
             save_cb(rec)
             print(
-                f"[{tag}] MATH-{len(all_flags)}: {ok_tot}/{len(all_flags)} ({rec['math128']['pct']}%) "
-                f"trunc={rec['math128']['n_truncated_1024']} mean_tok={rec['math128']['mean_tokens']} "
-                f"tok/s={rec['math128']['tok_per_s']} in {tot_m_s}s",
+                f"[{tag}] MATH-{len(all_flags)} FINAL (max_tok={math_max_tokens}): {ok_tot}/{len(all_flags)} ({math_final['pct']}%) "
+                f"trunc_max={math_final['n_truncated_max']} mean_tok={math_final['mean_tokens']} "
+                f"p90={math_final['p90_tokens']} tok/s={math_final['tok_per_s']} in {tot_m_s}s",
                 flush=True,
             )
 
@@ -1514,17 +1536,20 @@ def _run_model_live_suite(
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 he_flags = list(ex.map(lambda a: _grade_humaneval_one(*a), [(r["prompt"], c, r["test"], r["entry_point"]) for r, c in zip(he_rows, hc)]))
             he_ok = sum(1 for f in he_flags if f)
+            he_trunc = sum(1 for nt in hnt if nt >= 764)
             all_texts.extend(hc)
             all_nt.extend(hnt)
             rec.update({
                 "humaneval_ok": he_ok,
                 "humaneval_total": len(he_rows),
                 "humaneval_pct": round(100.0 * he_ok / len(he_rows), 2),
+                "humaneval_truncated": he_trunc,
+                "humaneval_mean_tokens": round(float(np.mean(hnt)), 2),
                 "humaneval_s": round(time.time() - tsh, 2),
                 "humaneval_flags": he_flags,
             })
             save_cb(rec)
-            print(f"[{tag}] HumanEval: {he_ok}/{len(he_rows)} ({rec['humaneval_pct']}%, {rec['humaneval_s']}s)", flush=True)
+            print(f"[{tag}] HumanEval: {he_ok}/{len(he_rows)} ({rec['humaneval_pct']}%, trunc={he_trunc}, {rec['humaneval_s']}s)", flush=True)
 
         if "mmlu" in task_set:
             tsm = time.time()
@@ -1534,22 +1559,29 @@ def _run_model_live_suite(
             for r in mp_rows:
                 opts = "\n".join(f"{letters[i]}) {opt}" for i, opt in enumerate(r["options"][:10]))
                 mp_p.append(f"Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n{r['question']}\n\n{opts}")
-            spc, spr, spnt = _chat_batch(port, mp_p, max_tokens=768, concurrency=par, temperature=0.0)
+            spc, spr, spnt = _chat_batch(port, mp_p, max_tokens=mmlu_max_tokens, concurrency=par, temperature=0.0)
             mp_flags = [(_extract_mc_letter(c) or _extract_mc_letter(r)) == str(row["answer"]).strip().upper() for c, r, row in zip(spc, spr, mp_rows)]
             mp_ok = sum(1 for f in mp_flags if f)
-            mp_trunc = sum(1 for nt in spnt if nt >= 764)
+            mp_trunc = sum(1 for nt in spnt if nt >= mmlu_max_tokens - 4)
             all_texts.extend(spc)
             all_nt.extend(spnt)
             rec.update({
                 "mmlu_pro_stem_ok": mp_ok,
                 "mmlu_pro_stem_total": len(mp_rows),
                 "mmlu_pro_stem_pct": round(100.0 * mp_ok / len(mp_rows), 2),
+                "mmlu_max_tokens": mmlu_max_tokens,
+                "mmlu_mean_tokens": round(float(np.mean(spnt)), 2),
+                "mmlu_p90_tokens": round(float(np.percentile(spnt, 90)), 1),
                 "mmlu_truncated": mp_trunc,
                 "mmlu_s": round(time.time() - tsm, 2),
                 "mmlu_flags": mp_flags,
             })
             save_cb(rec)
-            print(f"[{tag}] MMLU-Pro STEM: {mp_ok}/{len(mp_rows)} ({rec['mmlu_pro_stem_pct']}%, trunc={mp_trunc}, {rec['mmlu_s']}s)", flush=True)
+            print(
+                f"[{tag}] MMLU-Pro STEM (max_tok={mmlu_max_tokens}): {mp_ok}/{len(mp_rows)} "
+                f"({rec['mmlu_pro_stem_pct']}%, trunc={mp_trunc}, mean_tok={rec['mmlu_mean_tokens']}, {rec['mmlu_s']}s)",
+                flush=True,
+            )
 
         if "json" in task_set:
             tsj = time.time()
@@ -1599,12 +1631,14 @@ def cmd_eval_xxs_paired(args: argparse.Namespace) -> None:
     _run_model_live_suite(
         Path(args.nagi_gguf), benches, port=18974, par=par,
         run_math=int(args.n_math), save_cb=_flush("nagi_xxs"), tag="NAGI-XXS", tasks=str(args.tasks),
+        math_max_tokens=int(args.math_max_tokens), mmlu_max_tokens=int(args.mmlu_max_tokens), ctx_size=int(args.ctx_size),
     )
     if args.unsloth_gguf:
         _run_model_live_suite(
             Path(args.unsloth_gguf), benches, port=18976, par=par,
             run_math=int(args.unsloth_math), save_cb=_flush("unsloth_xxs"), tag="UNSLOTH-XXS",
             tasks=str(args.unsloth_tasks or args.tasks),
+            math_max_tokens=int(args.math_max_tokens), mmlu_max_tokens=int(args.mmlu_max_tokens), ctx_size=int(args.ctx_size),
         )
     summary["wall_s"] = round(time.time() - t0, 2)
     (out_dir / "paired_summary.json").write_text(json.dumps(summary, indent=2))
@@ -1912,6 +1946,9 @@ def main() -> None:
     p6.add_argument("--tasks", default="math,he,mmlu,json")
     p6.add_argument("--unsloth-tasks", default="")
     p6.add_argument("--parallel", type=int, default=32)
+    p6.add_argument("--math-max-tokens", type=int, default=2048)
+    p6.add_argument("--mmlu-max-tokens", type=int, default=1024)
+    p6.add_argument("--ctx-size", type=int, default=0)
     p6.set_defaults(func=cmd_eval_xxs_paired)
 
     p7 = sub.add_parser("prep-cdq-1m")

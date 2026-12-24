@@ -227,8 +227,8 @@ def apex_qep_ldlq(
     cpu=4.0,
     memory=49152,
     volumes={"/results": vol},
-    timeout=1080,
-    startup_timeout=180,
+    timeout=940,
+    startup_timeout=60,
     retries=0,
     max_containers=1,
     min_containers=0,
@@ -248,9 +248,10 @@ def apex_post_rco(
     cmd = (
         f"python -m nagi_quant.run_apex post-rco --out $OUT --prep-dir /results/{prep_dir} "
         f"--src-gguf '{src_gguf}' --dst-name '{dst_name}' --steps {steps} --polish-steps {polish_steps} "
-        f"--grad-accum 4 --lr-scale 3e-4 --lr-norm 1e-4 --lambda-margin 0.20 --margin-cap 2.0 --sweep-seqs 16"
+        f"--grad-accum 4 --lr-scale 2.5e-4 --lr-norm 8e-5 --lambda-margin 0.20 --margin-cap 2.0 "
+        f"--sweep-seqs 16 --pareto-guard"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 960, "H200-4c-48G-apex-post-rco")
+    return _exec_bounded(job, bundle_b64, cmd, 860, "H200-4c-48G-apex-post-rco")
 
 
 @app.function(

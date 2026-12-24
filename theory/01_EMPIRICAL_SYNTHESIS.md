@@ -19,6 +19,20 @@ Evaluated on unmodified stock `llama-server` (`-ngl 999 -fa on --jinja`, `reason
 | `Unsloth UD-IQ2_XS` *(current 2-bit SOTA)* | `10.7179 GiB` | `Q3_K` embd (`0.55 GiB`); `144 Q4_K + 12 Q5_K + 177 IQ3 + 84 IQ2 + 0 IQ1` | `0.048345` | **`78.20%` (391)** | **`96.95%` (159)** | **`84.50%` (169)** | **`86.55%`** | `100.0%` | `0.00%` | **Target to Beat** |
 | `Unsloth + Post-RCO v1` *(super-scale KL only)* | `10.7179 GiB` | Super-scale + RMSNorm only (no T2/T4) | `0.042175` (`-12.76%`) | `76.80%` (`-1.40 pp`) | *(fail-fast stopped)* | — | — | — | — | **Inversion Finding** |
 | `Unsloth + Polyak T234 v2` *(226K tokens)* | `10.7179 GiB` | `q_int8` + Polyak T2b/c (`5,946` sub flips) + `M-OPKL` | `0.045758` (`-5.31%`; train `-30.0%`) | *(fail-fast stopped; flip `8.16%→7.94%`, Math+Sci `-0.036pp`)* | — | — | — | — | — | **SNR Wall Finding** |
+| **`Nagi-Apex v1` (Track A, `QEP+AWQ+LDLQ` + `Post-RCO`)** | **`10.6462 GiB`** (`-73.5 MB` vs Unsloth) | `Q3_K` embd + `IQ3_S` out; `417/417` LDLQ wins + `8,788` Polyak flips; EvoPress `blk.0..3` `IQ2_XXS` | `0.040078` (`val_64` overall; **`fineweb 0.05494`** vs Unsloth `0.04830`) | `76.80%` (384) | `96.34%` (158) | `82.50%` (165) | **`85.21%` (`+1.93 pp` vs v0.5.0)** | **`100.0%`** | **`0.00%`** | **MAJOR JUMP (`-1.34 pp` vs Unsloth -> Pareto Law)** |
+
+#### Empirical Pinsker Generalization Scaling Law (`Muse-Glimmer-1.5-30B`, `4` Full 1,064-Prompt Arms)
+
+Fitting downstream 3-bench greedy accuracy against out-of-distribution general-knowledge KL ($\text{KL}_{\text{gen}} \equiv \text{KL}_{\text{fineweb}}$) via Pinsker's TV scaling $\text{Acc}(\text{KL}_{\text{gen}}) = A - B \sqrt{\text{KL}_{\text{gen}}}$ across all four evaluated 30B checkpoints (`GSQ-RCO: 0.1590 → 81.96%`, `v0.5.0: 0.1144 → 83.28%`, `Nagi-Apex v1: 0.05494 → 85.21%`, `Unsloth UD-IQ2_XS: 0.04830 → 86.55%`) yields a remarkably tight empirical law:
+
+| Benchmark (`Muse-Glimmer-1.5-30B`) | Fitted Law $A - B\sqrt{\text{KL}_{\text{gen}}}$ | $R^2$ | RMSE | Implied BF16 Ceiling ($\text{KL}=0$) |
+|---|---:|---:|---:|---:|
+| **3-Bench Avg (`1,064` prompts)** | **`91.18% − 23.28 × √KL_gen`** | **`0.9593`** | **`0.36 pp`** | **`~91.2%`** |
+| `MATH-500` (500) | `82.35% − 21.00 × √KL_gen` | `0.9265` | `0.44 pp` | `~82.4%` |
+| `HumanEval` (164 exec) | `102.11% − 22.94 × √KL_gen` | `0.8010` | `0.85 pp` | `~99–100%` |
+| `MMLU-Pro STEM` (200) | `89.12% − 25.99 × √KL_gen` | `0.6997` | `1.26 pp` | `~89.1%` |
+
+> **Critical Insight:** `Unsloth UD-IQ2_XS` (`86.55%`) already recovers `~94.9%` of the implied BF16 ceiling (`~91.2%`), leaving `~4.6 pp` total theoretical room between 2.8-bit and full 16-bit precision. Surpassing `86.55%` reliably therefore requires **Pareto-strict reduction in $\text{KL}_{\text{gen}}$ (`fineweb`) alongside `code` and `math_science`** (Pillar VII).
 
 ### B. 8B Dense — `Qwen/Qwen3-8B` (Full `2,019` greedy prompts each: `1,319 GSM8K + 500 MATH-500 + 200 Strict JSON`)
 
@@ -41,7 +55,7 @@ Evaluated on unmodified stock `llama-server` (`-ngl 999 -fa on --jinja`, `reason
 
 ---
 
-## 2. Five Verified Negative Results & Boundary Laws (Never Repeat!)
+## 2. Seven Verified Negative Results & Boundary Laws (Never Repeat!)
 
 Every failed hypothesis below was diagnosed to mathematical root cause and formalized in Lean 4 so future sessions never waste compute repeating them:
 
@@ -54,4 +68,10 @@ Every failed hypothesis below was diagnosed to mathematical root cause and forma
 4. **30B KL-to-Reasoning Inversion Under Super-Scale-Only Forward KL (`Pillar4 :: theorem2a + theorem4b`):**
    - On already-sharp `Unsloth UD-IQ2_XS` (`KL = 0.0483`), pure super-scale Forward KL cut KL `-12.76%` (`0.0483 → 0.0422`) yet dropped `MATH-500` by `-1.40 pp` (`78.20% → 76.80%`) and slowed generation `511s → 589s`. Lowering tail-probability KL without angular code updates or Top-2 margin protection softens sharp greedy reasoning margins.
 5. **The `226K`-Token Calibration SNR Wall (`Pillar5 :: theorem5d`):**
-   - On `Unsloth UD-IQ2_XS` (`KL = 0.0483`, `91.84%` exact BF16 Top-1 parity across 202,240 vocab), `Polyak T2b/c + M-OPKL` cut *train* KL `-30.0%` and *train* margin `-73.0%`, while *held-out* KL plateaued at `-5.31%` (`0.04576`), `Math+Sci` Top-1 flip moved only `-0.036 pp`, and `6/6` lattice sweeps (`1117 → 148` best tuples out of `1.125B`) degraded held-out val and backtracked. **Lesson:** Post-hoc 226K-token patching cannot overturn a structural allocation gap or beat a `KL = 0.048` quant — beating SOTA at `<= 10.72 GiB` requires **structural quantization from `BF16` via Theorem 1 + Hessian/KL-guided mixed-precision allocation**!
+   - On `Unsloth UD-IQ2_XS` (`KL = 0.0483`, `91.84%` exact BF16 Top-1 parity across 202,240 vocab), `Polyak T2b/c + M-OPKL` cut *train* KL `-30.0%` and *train* margin `-73.0%`, while *held-out* KL plateaued at `-5.31%` (`0.04576`), `Math+Sci` Top-1 flip moved only `-0.036 pp`, and `6/6` lattice sweeps (`1117 → 148` best tuples out of `1.125B`) degraded held-out val and backtracked. **Lesson:** Post-hoc 226K-token patching cannot overturn a structural allocation gap or beat a `KL = 0.048` quant — beating SOTA at `<= 10.72 GiB` requires **structural quantization from `BF16` (`QEP+AWQ+LDLQ`) + high-SNR (`~1M` tok `<1` epoch) Pareto-gated Post-RCO**!
+6. **Silent `output.weight` Omission in Stock `llama-imatrix` (`416` vs `417` Entries — `Nagi-Apex v1` Stage 2 Forensics):**
+   - Upstream `llama.cpp/tools/imatrix/imatrix.cpp` skips `output.weight` (`1.345B` params) by default unless `--collect-output-weight` is explicitly passed (`Unsloth UD-IQ2_XS` has `417` imatrix entries; default `llama-imatrix` produces `416`).
+   - Omitting `output.weight` injected `~+0.018` spurious KL noise into Stage 2 EvoPress (`SEED B = 0.0592` vs `Unsloth = 0.0409`), causing EvoPress to assign ultra-aggressive 2-bit **`IQ2_XXS`/`IQ2_XS`** to early layers **`blk.0, blk.1, blk.3`** and late queries `blk.44..50.attn_q`. By `Pillar7 :: theorem7b`, early-layer errors compound exponentially across 52 layers. **Always verify `imatrix` covers `output.weight` (`417/417`) and protect `blk.0..5` & `blk.47..51`!**
+7. **The Non-Pareto FineWeb Generalization Law (`Pillar7 :: theorem7a + theorem7c + theorem7d`):**
+   - `Nagi-Apex v1` won **`417 / 417` (`100%`)** matrices in Stage 3 (`-10%` to `-62%` MSE; `-31.05%` LM head) and beat `Unsloth UD-IQ2_XS` on overall held-out `val_64` KL (`0.04008 vs 0.04095`), overall Top-1 Flip (`6.826% vs 7.188%`), `math_science` KL (`-15.47%`), and `code` KL (`-13.72%`), **yet trailed by `-1.34 pp` (`85.21% vs 86.55%`) on the 1,064-prompt eval** because `fineweb` KL remained `+13.7%` worse (`0.05494 vs 0.04830`).
+   - **Rule (`theorem7d`):** Never gate a flagship release on aggregate KL alone! Require **strict 3-domain Pareto dominance** (`fineweb`, `code`, `math_science` ALL strictly below SOTA) so superiority holds across **every** unknown convex benchmark mixture $w_1+w_2+w_3=1$.

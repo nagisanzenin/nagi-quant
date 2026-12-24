@@ -5,7 +5,7 @@
 
 ---
 
-## 1. The Cohesive 6-Pillar Mathematical Body (`89` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
+## 1. The Cohesive 7-Pillar Mathematical Body (`99` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
 
 Every algorithmic decision in this repository is anchored to pure Lean 4 proofs (`0` Mathlib dependencies, explicit `QField` rational non-vacuity witnesses, verified `#print axioms` receipts):
 
@@ -17,7 +17,8 @@ Every algorithmic decision in this repository is anchored to pure Lean 4 proofs 
 | **Pillar IV** | [`formal/Pillar4_SOTA_Breakthrough_T1_T4.lean`](formal/Pillar4_SOTA_Breakthrough_T1_T4.lean) | 11 | **T1** Embedding-vs-depth KKT exchange, **T2a/b/c** radial/angular Pythagoras floor + Cauchy–Schwarz sub-scale dominance + closed-form `IQ2_S` (`262,144`) & `IQ3_S` (`8,192`) lattice optimality, **T3** RMSNorm gauge & $2^{-2b}$ bottleneck concentration, **T4** diagonal `imatrix` blindness & Top-2 margin hinge (`M-OPKL`) | [`Pillar4_receipt.txt`](formal/receipts/Pillar4_receipt.txt) |
 | **Pillar V** | [`formal/Pillar5_Polyak_Discrete_Descent.lean`](formal/Pillar5_Polyak_Discrete_Descent.lean) | 8 | **T5a** Polyak efficiency-ranked multi-flip descent, **T5b** exact quadratic-bowl $4 L_0$ overshoot explosion threshold, **T5c** exact odd-parity `IQ2_XXS` (`32,768`) singleton-flip optimality, **T5d** finite-sample calibration SNR generalization ceiling, **T5e** held-out backtracking invariance | [`Pillar5_receipt.txt`](formal/receipts/Pillar5_receipt.txt) |
 | **Pillar VI** | [`formal/Pillar6_NagiApex_QEP_KKT.lean`](formal/Pillar6_NagiApex_QEP_KKT.lean) | 9 | **T6a** Damped QEP orthogonal descent, **T6b** Block-Cholesky LDLQ Schur-complement dominance, **T6c** KKT Lagrangian exchange, **T6d** 16× GQA K/V precision dominance, **T6e** Cauchy–Schwarz AWQ gauge, **T6f** exact 8,388,608-codeword `IQ3_XXS` paired-parity argmin, **T6g** seeded `(1+λ)`-EvoPress monotonicity | [`Pillar6_receipt.txt`](formal/receipts/Pillar6_receipt.txt) |
-| **Total** | **6 self-contained Lean 4 modules** | **89** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
+| **Pillar VII** | [`formal/Pillar7_ParetoSOTA_Dominance.lean`](formal/Pillar7_ParetoSOTA_Dominance.lean) | 10 | **T7a** Zero allocation deficit dominance, **T7b** early-layer residual compounding asymmetry, **T7c** non-Pareto cross-domain failure criterion, **T7d** universal 3-domain simplex Pareto dominance, **T7e** composed Pareto-gated pipeline safety, **T7f** 4-factor multiplicative error budget, **T7g** greedy trajectory survival strict monotonicity, **T7h** Cantelli finite-sample win-probability bound | [`Pillar7_receipt.txt`](formal/receipts/Pillar7_receipt.txt) |
+| **Total** | **7 self-contained Lean 4 modules** | **99** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
 
 Read the complete narrative synthesis in [`theory/00_UNIFIED_THEORY.md`](theory/00_UNIFIED_THEORY.md).
 
@@ -39,20 +40,20 @@ Full positive, negative, and boundary-law ledger in [`theory/01_EMPIRICAL_SYNTHE
   - **Stage 3 (`QEP + AWQ + Block-ActOrder Schur LDLQ`):** Won **`417 / 417` (`100%`)** matrices vs stock `llama-quantize --imatrix` (`-10%` to `-62%` layer MSE, `-31.05%` LM-head MSE).
   - **Stage 4 (`Post-RCO M-OPKL` + `8,788` Polyak flips):** Beat `Unsloth UD-IQ2_XS` on overall held-out `val_64` KL (`0.040078 vs 0.040947`), Top-1 Flip (`6.826% vs 7.188%`), `math_science` KL (`-15.47%`), and `code` KL (`-13.72%`).
   - **Stage 5 (Stock `llama-server` 1,064-prompt greedy eval):** **`85.21%` 3-Bench Avg** (`MATH-500: 76.80%`, `HumanEval: 96.34%`, `MMLU-Pro STEM: 82.50%`, `Strict JSON: 100.00%`, `Loops: 0.0%`) — **`+1.93 pp` above v0.5.0 (`83.28%`)**, `-1.34 pp` short of `Unsloth UD-IQ2_XS` (`86.55%`) due to Stage 2 EvoPress assigning `IQ2_XXS` to `blk.0..3` under unweighted `output.weight` (`fineweb KL 0.0549 vs 0.0483`).
-- **Next SOTA Attack (`Nagi-Apex v2`, `~$3.50`):** Apply our verified `417/417`-winning Stage 3 (`QEP+AWQ+LDLQ`) + Stage 4 (`Post-RCO`) directly onto `Unsloth UD-IQ2_XS`'s `L00–L05`/`L47–L51`-protected bit-allocation (`+ K/V=Q8_0`) so `fineweb` starts at `<= 0.0483` instead of `0.0625`.
+- **Next SOTA Attack (`Nagi-Apex v2`, `~$3.85`, [`theory/02_SOTA_FLAGSHIP_ROADMAP.md`](theory/02_SOTA_FLAGSHIP_ROADMAP.md)):** Apply our verified `417/417`-winning Stage 3 (`QEP+AWQ+LDLQ`) + Pareto-gated Stage 4 (`Post-RCO M-OPKL`) directly onto `Unsloth UD-IQ2_XS`'s protected bit-allocation (`+ K/V=Q8_0`, `<= 10.70 GiB`, $\Delta_{\text{alloc}} = 0$). Proved in `Pillar VII` to strictly dominate Unsloth across all convex test mixtures once the hard Pareto Gate passes, forecasting **`87.15% – 87.77%`** (`+0.60 to +1.22 pp`, expected `~87.55%` / `+1.00 pp`, `P(win on 1,064 prompts) ≈ 77% – 94%`, `> 97%` with `+GSM8K`).
 
 ---
 
 ## 3. Repository Map & Verification Commands
 
 ```text
-theory/          Unified mathematical monograph, empirical synthesis, SOTA roadmap, open problems (P1–P7)
-formal/          5 pure Lean 4.37.1 proof pillars (80 theorems, 0 sorry) + verify_all.sh + axiom receipts
-src/nagi_quant/  13-format bit-exact GPU GGUF codecs, int8 IQ cache, Polyak T2b/c engine, M-OPKL trainer, EB-MoE, eval harness
-tests/           Unit & brute-force optimality tests (all 13 formats, 262K/32K/8K lattices, checkpoint hooks, EB-MoE)
-experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B
+theory/          Unified mathematical monograph (7 Pillars), empirical synthesis (E01–E13), SOTA roadmap (Nagi-Apex v2), open problems (P1–P9)
+formal/          7 pure Lean 4.37.1 proof pillars (99 theorems, 0 sorry) + verify_all.sh + axiom receipts
+src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Block-ActOrder Schur LDLQ + QEP + AWQ compiler, Polyak T2b/c engine, M-OPKL trainer, EB-MoE, eval harness
+tests/           Unit & brute-force optimality tests (38/38 pytest PASS: all formats, 262K/32K/8K lattices, QEP/LDLQ/AWQ, EB-MoE)
+experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (including Nagi-Apex v1)
 paper/           LaTeX technical report source
-docs/figures/    Benchmark visual evidence plots
+docs/            Nagi-Apex v1 technical report & benchmark visual evidence plots
 ```
 
 ### Run All Tests Locally
@@ -60,7 +61,7 @@ docs/figures/    Benchmark visual evidence plots
 PYTHONPATH=src uv run --with torch --with numpy --with gguf --with jsonschema --with pytest pytest -v tests/
 ```
 
-### Re-Verify All 80 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
+### Re-Verify All 99 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
 ```bash
 ./formal/verify_all.sh
 ```

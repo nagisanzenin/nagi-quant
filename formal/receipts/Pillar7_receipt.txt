@@ -1,0 +1,24 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar7_ParetoSOTA_Dominance.lean
+=== COMPILE & AXIOM AUDIT ===
+'ParetoSOTADominance.theorem7a_zero_allocation_deficit_dominance' depends on axioms: [propext]
+'ParetoSOTADominance.theorem7b_early_layer_compounding_asymmetry' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'ParetoSOTADominance.theorem7c_mixture_tradeoff_failure_criterion' depends on axioms: [propext]
+'ParetoSOTADominance.theorem7d_pareto_universal_mixture' depends on axioms: [propext, Classical.choice, Quot.sound]
+'ParetoSOTADominance.theorem7e_pareto_pipeline_monotone_safety' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'ParetoSOTADominance.theorem7f_multiplicative_error_budget' depends on axioms: [propext]
+'ParetoSOTADominance.theorem7g_trajectory_survival_strict_monotonicity' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'ParetoSOTADominance.theorem7h_cantelli_finite_sample_win_bound' depends on axioms: [propext]
+'ParetoSOTADominance.QField.qfield_pareto_sota_nonvacuity_certified' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'ParetoSOTADominance.concrete_nagi_apex_v2_30b_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

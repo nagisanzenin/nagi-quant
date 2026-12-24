@@ -256,8 +256,8 @@ def apex_post_rco(
     cpu=4.0,
     memory=32768,
     volumes={"/results": vol},
-    timeout=1260,
-    startup_timeout=120,
+    timeout=1180,
+    startup_timeout=90,
     retries=0,
     max_containers=1,
     min_containers=0,
@@ -270,7 +270,7 @@ def apex_eval(job: str, bundle_b64: str, specs: str, reasoning_effort: str = "lo
         f"python -m nagi_quant.run_post_rco eval --out $OUT --cache /results/cache "
         f"--specs '{specs}' --reasoning-effort {reasoning_effort}"
     )
-    return _exec_bounded(job, bundle_b64, cmd, 1180, "H200-4c-32G-apex-eval")
+    return _exec_bounded(job, bundle_b64, cmd, 1120, "H200-4c-32G-apex-eval")
 
 
 @app.local_entrypoint()

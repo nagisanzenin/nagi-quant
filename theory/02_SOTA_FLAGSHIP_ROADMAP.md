@@ -1,6 +1,6 @@
 # Roadmap to Undisputed SOTA on Flagship 30B+ Models (`Muse-Glimmer-1.5-30B` & Beyond)
 
-**Primary Objective (ACHIEVED in E17):** Surpass the sub-10 GiB 2-bit 30B flagship benchmark (`Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `86.68%` Full 3-Bench Avg, `5-ch Harmony KL: 0.09409`) at **strictly smaller exact byte size (`9.9983 GiB < 10.00 GiB`, `-4.79 MiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **11 Pillars / 128 Lean 4.37.1 machine-checked theorems** (`0 sorry`, `0` custom axioms) and **`61/61 pytest PASS`**. Live at [`nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) and [`ggml-org/llama.cpp#35799`](https://github.com/ggml-org/llama.cpp/discussions/35799).
+**Primary Objective (ACHIEVED in E17 & Frontier-Verified in E18a/E18b):** Surpass the sub-10 GiB 2-bit 30B flagship benchmark (`Unsloth UD-IQ2_XXS`, `10.0029 GiB`, `86.68%` Full 3-Bench Avg, `5-ch Harmony KL: 0.09409`) at **strictly smaller exact byte size (`9.9983 GiB < 10.00 GiB`, `-4.79 MiB`)** on unmodified stock `llama.cpp` (`0` C++ edits, `0` format changes), backed by **12 Pillars / 136 Lean 4.37.1 machine-checked theorems** (`0 sorry`, `0` custom axioms) and **`64/64 pytest PASS`**. Live at [`nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) and [`ggml-org/llama.cpp#35799`](https://github.com/ggml-org/llama.cpp/discussions/35799).
 
 ---
 
@@ -99,9 +99,10 @@ All five root causes of `E16` were fixed, unit-tested (`61/61 pytest PASS`), Lea
 
 ---
 
-## 5. Beyond `Muse-Glimmer-1.5-30B`: Open Generalization Roadmap (Track C)
+## 5. Completed Frontier Stress-Test (`E18a/E18b`, `Boundary Law #13`) & Beyond `Muse-Glimmer-1.5-30B`
 
-With E17 (`Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS`) certified and published openly alongside all 11 Lean 4 proof pillars:
-1. **Variance-Debiased EIV `CDQuant` (`P12`):** Eliminate the `+10.60%` plain-text FineWeb attenuation while retaining `-39.65%` Math KL and `+2.50 pp` MMLU-Pro STEM, aiming for strict `15/15` all-channel Pareto dominance on both `IQ2_XXS` (`< 10 GiB`) and `IQ2_XS` (`< 10.72 GiB`).
-2. **Dense Flagship Transfer:** Apply the exact zero-FFN-donor `Nagi-CDQ` compiler (`plan_knee_kv_qtypes` + `512 × 1,024` diverse + greedy chat-template corpus + Dual-Oracle Guard) to upcoming day-0 27B–70B dense architectures (`Gemma`, `Qwen`, `Llama`) in `< 30 min` on a single H200.
-3. **Sparse MoE Breakthrough (`P3`):** Combine `EB-MoE` (`Pillar II`) + **Router-Logit-Distilled Post-RCO** (preserving Top-$k$ router margins through end-to-end KL) to break the local-`imatrix` plateau on 128-expert MoEs.
+1. **`E18a/E18b` Frontier & Saturation Verification (Completed — `E17` Confirmed at `<10 GiB` Frontier):**
+   - `E18a` (`$0.2130` L40S) proved `E17` already beat Unsloth `-10.7%` on FineWeb median `p50` (`0.0292 vs 0.0327`) with `+10.6%` mean loss driven by top-1% spikes (`p99 +24.4%`, `95.2%` from `blk.0..51`) + Bug #1 (`-α·λ·I` contraction).
+   - `E18b` (`$2.82` H100 + `~$2.01` H200, `64/64 pytest PASS`) fixed Bug #1, added `IQ4_XS` codeword CDQ + `CMPQ` `V_drift` (`λ_v=0.15`) + `55/45` trace-balanced Hessians, pushing overall KL to **`0.07637` (`-19.05%` vs `UD-IQ2_XXS`, beating `+737 MiB` larger `UD-IQ2_XS` on 4/4 Harmony channels!)**, yet confirmed **`Pillar XII :: T12f` saturation** (`MATH-500` frozen at `78.80%`, `HumanEval 96.95%`) while overly tight guard rejections (`60/417` matrices) dropped `MMLU-Pro STEM` `86.0% → 82.0%` (`trunc 15→20`, `3-Bench Avg 85.92%`). Cleanly withheld from HF; `E17` (`87.25%`) remains live SOTA.
+2. **Dense Flagship Transfer:** Apply the zero-FFN-donor `Nagi-CDQ` compiler (`plan_knee_kv_qtypes` + `512 × 1,024` diverse + greedy chat-template corpus + Dual-Oracle Guard, with fixed Bug #1 & non-fragmenting tolerance) to upcoming day-0 27B–70B dense architectures (`Gemma`, `Qwen`, `Llama`) in `< 30 min` on a single H100/H200.
+3. **Sparse MoE Breakthrough (`P3`) & Substrate-Level Push:** Pushing past `~87.25%` at `<10 GiB` on `Muse-Glimmer-1.5-30B` requires inference-substrate advances (online rotation/Hadamard kernels, higher bit-width, or autoregressive RL) rather than additional 1-step PTQ Hessian tuning; for 128-expert MoEs, combine `EB-MoE` (`Pillar II`) + router-margin-preserving distillation.

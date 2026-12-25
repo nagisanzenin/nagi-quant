@@ -622,6 +622,104 @@ def sprint_compile_cdq_xxs(
     return _exec_bounded(job, bundle_b64, cmd, 2280, "H200-8c-64G-compile-cdq-xxs")
 
 
+@app.function(
+    image=spin_image,
+    gpu="L40S",
+    cpu=2.0,
+    memory=24576,
+    volumes={"/results": vol},
+    timeout=240,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_probe_e18a(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str = "prep_cdq_1m_v2",
+    nagi_gguf: str = "/results/compile_cdq_xxs_v5/Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
+) -> Dict[str, object]:
+    cmd = (
+        f"python3 -m nagi_quant.run_sprint probe-e18a --out \"$OUT\" "
+        f"--prep-dir /results/{prep_dir} --nagi-gguf {nagi_gguf} --skip-bf16"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=180, hw_label="L40S-2c-24G-probe-e18a")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H100",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=2900,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_compile_cdq_v2_h100(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str = "prep_cdq_1m_v2",
+    stage2_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-v2.gguf",
+    n_cal: int = 512,
+    cdq_passes: int = 1,
+    cdq_alpha: float = 0.25,
+    alpha_qep: float = 0.15,
+    lambda_v: float = 0.15,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_apex qep-ldlq --out $OUT --prep-dir /results/{prep_dir} "
+        f"--stage2-gguf '{stage2_gguf}' --dst-name '{dst_name}' --n-cal {n_cal} --fw-frac 0.55 "
+        f"--alpha-qep {alpha_qep} --knee-kv-only --cdq-passes {cdq_passes} --cdq-alpha {cdq_alpha} "
+        f"--v2-balanced --lambda-v {lambda_v} --pareto-fw-tol 1.000 "
+        f"--full-tuple-ldlq --dual-oracle-guard --verify-logits --template-bf16 --skip-smoke --eval-math 0 --cache /results/cache"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=2700, hw_label="H100-4c-48G-compile-cdq-v2")
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=2.0,
+    memory=24576,
+    volumes={"/results": vol},
+    timeout=1920,
+    startup_timeout=45,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_eval_v2_single_h200(
+    job: str,
+    bundle_b64: str,
+    nagi_gguf: str,
+    tasks: str = "he,mmlu,json,math",
+    parallel: int = 64,
+    math_max_tokens: int = 2048,
+    mmlu_max_tokens: int = 1024,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint eval-xxs-paired --out $OUT --cache /results/cache "
+        f"--nagi-gguf '{nagi_gguf}' --n-math 500 --math-start 0 --math-end 500 "
+        f"--tasks '{tasks}' --parallel {parallel} "
+        f"--math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=1800, hw_label="H200-2c-24G-eval-v2-full")
+
+
 @app.local_entrypoint()
 def main(
     action: str,
@@ -739,6 +837,29 @@ def main(
             job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v1"),
             stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
             dst_name=dst_name, n_cal=cal_seqs,
+        )
+    elif action == "probe_e18a":
+        res = sprint_probe_e18a.remote(
+            job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v2"),
+            nagi_gguf=(gguf or "/results/compile_cdq_xxs_v5/Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf"),
+        )
+    elif action == "compile_cdq_v2_h100":
+        eff_dst = dst_name if (dst_name and "Apex-IQ2_XS" not in dst_name) else "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-v2.gguf"
+        eff_cal = cal_seqs if cal_seqs != 384 else 512
+        res = sprint_compile_cdq_v2_h100.remote(
+            job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v2"),
+            stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
+            dst_name=eff_dst,
+            n_cal=eff_cal,
+        )
+    elif action == "eval_v2_single_h200":
+        eff_tasks = tasks if (tasks and tasks != "math,json") else "he,mmlu,json,math"
+        res = sprint_eval_v2_single_h200.remote(
+            job=job, bundle_b64=b64, nagi_gguf=gguf,
+            tasks=eff_tasks,
+            parallel=(parallel or 64),
+            math_max_tokens=(math_max_tokens or 2048),
+            mmlu_max_tokens=(mmlu_max_tokens or 1024),
         )
     else:
         raise ValueError(f"Unknown action: {action}")

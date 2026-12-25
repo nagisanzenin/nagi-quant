@@ -1,0 +1,22 @@
+{
+  "command": "new-exp",
+  "id": "E18b",
+  "status": "PLANNED",
+  "hypothesis": "Fixing Bug #1 (-alpha*lam*I weight contraction), exact FineWeb/Harmony split + 55/45 trace-balanced Hessian + CMPQ V_drift damping (lambda_v=0.15), IQ4_XS codeword CDQ, tail-aware top-3 FineWeb Dual-Oracle Guard, selective 2-pass CDQ on blk.0..7/47..51, and 5-channel val_24 KL+Margin+p99 output.weight+T12d polish eliminate E17's 1% FineWeb tail spikes (p99 1.12-> <0.90) to achieve 15/15 strict Pareto KL dominance and push 3-bench avg above 87.25% at <10.00 GiB.",
+  "channels": [
+    "fineweb_kl",
+    "fineweb_p99",
+    "jinja_math_kl",
+    "jinja_code_kl",
+    "jinja_sci_kl",
+    "jinja_ctrl_kl",
+    "humaneval_164",
+    "mmlu_pro_stem_400",
+    "math_500"
+  ],
+  "kill_gate": "Halt before Step 2b H200 eval (.85) if Step 2a H100 compile fails 15/15 Pareto KL (FineWeb KL >= 0.082247 or Overall KL > 0.0790 or any Harmony channel regresses over Unsloth).",
+  "budget_usd_cap": 6.5,
+  "created_utc": "2026-12-25T06:54:43.356401+00:00",
+  "results": null,
+  "boundary_law_promoted": false
+}

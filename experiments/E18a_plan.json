@@ -1,0 +1,18 @@
+{
+  "command": "new-exp",
+  "id": "E18a",
+  "status": "PLANNED",
+  "hypothesis": "4-way cross-swap (body vs output.weight), logit contraction slope beta_FW/beta_top10, Fisher Var_P(dz), layer-wise drift, and T12d output_norm gamma sweep isolate the root cause of E17 FineWeb +10.60% KL regression and select the cost-optimal Stage 2 branch.",
+  "channels": [
+    "fineweb_kl",
+    "jinja_math_kl",
+    "jinja_code_kl",
+    "jinja_sci_kl",
+    "jinja_ctrl_kl"
+  ],
+  "kill_gate": "Halt if L40S wall_s > 360s or reserve > .00; stop before Stage 2 until owner approves exact branch cost cap.",
+  "budget_usd_cap": 1.0,
+  "created_utc": "2026-12-25T06:25:30.732231+00:00",
+  "results": null,
+  "boundary_law_promoted": false
+}

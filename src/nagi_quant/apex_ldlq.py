@@ -1153,19 +1153,25 @@ def cdquant_refine_ggml(
     top_k_quad: int = 16,
     row_chunk: int = 32_768,
     W_bf_cross: Optional[torch.Tensor] = None,
+    V_drift: Optional[torch.Tensor] = None,
+    lambda_v: float = 0.0,
 ) -> Tuple[np.ndarray, torch.Tensor]:
     """Inversion-Free Exact Full-Hessian Asymmetric CDQuant Refinement (Lean 4 Pillar XI).
 
     Minimizes the exact asymmetric quadratic reconstruction objective WITHOUT inverting H_q:
         L_asym(Q) = tr(Q H_obj Q^T - 2 Q P^T) + const
-        P = W_bf @ ((1 - alpha_asym) * H_obj + alpha_asym * C_cross)
+        H_obj = H_sym + lam * I + lambda_v * V_drift
+        P = W_bf @ (H_obj + alpha_asym * (C_cross - H_sym))
+    Note: Tikhonov damping lam * I and CMPQ residual-variance damping lambda_v * V_drift are anchored
+    strictly at W_bf (zero spurious contraction toward 0!).
     Maintains exact global residual R = P - Q @ H_obj across ALL columns and performs strictly
     monotone coordinate descent (accept move iff exact Delta L < 0):
       - IQ2/IQ3: (A) Global-H sub-scale ls[0..n_sub-1] sweep
                  (B) Exact full H_tt (8x8 / 4x4) Top-K tuple codeword re-ranking (bit-exact gidx/sidx)
                  (C) Global-H FP16 super-scale d polish
       - IQ4_XS:  (A) Global-H signed sub-scale ls[0..7] in [-32..31] sweep
-                 (B) Global-H FP16 super-scale d polish
+                 (B) Exact vectorized 16-level KVALUES_IQ4NL codeword qidx[0..255] coordinate descent
+                 (C) Re-polish ls[0..7] & FP16 super-scale d
     Returns bit-exact `(packed_bytes, Q_refined)` with `0.0` dequantization discrepancy!
     """
     if qtype_id not in CDQUANT_SUPPORTED_QTYPES or n_passes <= 0:
@@ -1183,8 +1189,12 @@ def cdquant_refine_ggml(
     H_sym = 0.5 * (H_q.float() + H_q.float().T)
     mean_d = float(H_sym.diagonal().clamp_min(1e-8).mean().item())
     H_obj = H_sym + (damp_frac * mean_d) * torch.eye(K, device=dev, dtype=torch.float32)
+    if V_drift is not None and lambda_v > 0.0:
+        V_sym = 0.5 * (V_drift.float() + V_drift.float().T)
+        H_obj = H_obj + float(lambda_v) * V_sym
     if C_cross is not None and alpha_asym > 0.0:
-        H_rhs = (1.0 - alpha_asym) * H_obj + alpha_asym * C_cross.float()
+        # Anchor Tikhonov + CMPQ V_drift strictly at W_bf (zero spurious contraction toward 0!)
+        H_rhs = H_obj + alpha_asym * (C_cross.float() - H_sym)
     else:
         H_rhs = H_obj
     h_diag = H_obj.diagonal()
@@ -1233,7 +1243,9 @@ def cdquant_refine_ggml(
         d = torch.from_numpy(unpack_super_d(blks_np, qtype_id).copy()).to(dev).reshape(M, n_blk)
         Q = Q_init[r0:r1].float().clone()
         if W_bf_cross is not None and C_cross is not None and alpha_asym > 0.0:
-            P = (1.0 - alpha_asym) * (W_bf[r0:r1].float() @ H_obj) + alpha_asym * (W_bf_cross[r0:r1].float() @ C_cross.float())
+            P = (W_bf[r0:r1].float() @ H_obj) + alpha_asym * (
+                (W_bf_cross[r0:r1].float() @ C_cross.float()) - (W_bf[r0:r1].float() @ H_sym)
+            )
         else:
             P = W_bf[r0:r1].float() @ H_rhs
         R = P - Q @ H_obj
@@ -1256,11 +1268,13 @@ def cdquant_refine_ggml(
                 for b in blk_order:
                     c0, c1 = b * 256, (b + 1) * 256
                     H_bb = H_obj[c0:c1, c0:c1]
+                    h_bb_diag = H_bb.diagonal()
                     Q_b_start = Q[:, c0:c1].clone()
                     R_b = R[:, c0:c1].clone()  # L2-cache resident (M, 256) lazy block residual!
                     for s in range(8):
                         ls0, ls1 = s * 32, (s + 1) * 32
                         H_ss = H_bb[ls0:ls1, ls0:ls1]
+                        # (A) Sub-scale ls[s] sweep
                         qs = Q_u[:, b, ls0:ls1]
                         a_old = d[:, b] * ls[:, b, s]
                         qH = qs @ H_ss
@@ -1279,6 +1293,49 @@ def cdquant_refine_ggml(
                         dq = da_eff[:, None] * qs
                         Q[:, c0 + ls0 : c0 + ls1].add_(dq)
                         R_b.addmm_(dq, H_bb[ls0:ls1, :], alpha=-1.0)
+
+                        # (B) Exact vectorized 16-level KVALUES_IQ4NL codeword qidx[ls0..ls1-1] coordinate descent
+                        a_s = d[:, b] * ls[:, b, s]
+                        valid_a = a_s.abs() > 1e-12
+                        inv_a = torch.where(valid_a, 1.0 / torch.where(valid_a, a_s, torch.ones_like(a_s)), torch.zeros_like(a_s))
+                        for j in range(ls0, ls1):
+                            h_jj = float(h_bb_diag[j].item())
+                            if h_jj <= 1e-14:
+                                continue
+                            g_j = R_b[:, j]
+                            u_old = Q_u[:, b, j]
+                            q_old = a_s * u_old
+                            u_opt = (q_old + g_j / h_jj) * inv_a
+                            idx_new = torch.argmin((u_opt.unsqueeze(-1) - kvals.unsqueeze(0)).abs(), dim=-1)
+                            u_new = kvals[idx_new]
+                            dq_j = a_s * (u_new - u_old)
+                            dL_j = dq_j.square() * h_jj - 2.0 * dq_j * g_j
+                            acc_j = valid_a & (dL_j < -1e-12)
+                            if bool(acc_j.any().item()):
+                                dq_eff = torch.where(acc_j, dq_j, torch.zeros_like(dq_j))
+                                qidx[:, b, j] = torch.where(acc_j, idx_new, qidx[:, b, j])
+                                Q_u[:, b, j] = torch.where(acc_j, u_new, u_old)
+                                Q[:, c0 + j].add_(dq_eff)
+                                R_b.add_(dq_eff[:, None] * H_bb[j : j + 1, :], alpha=-1.0)
+
+                        # (C1) Quick re-polish ls[s] after codeword updates
+                        qs2 = Q_u[:, b, ls0:ls1]
+                        a_old2 = d[:, b] * ls[:, b, s]
+                        qH2 = qs2 @ H_ss
+                        denom2 = (qH2 * qs2).sum(dim=-1)
+                        r_no_s2 = R_b[:, ls0:ls1] + a_old2[:, None] * qH2
+                        num2 = (r_no_s2 * qs2).sum(dim=-1)
+                        a_opt2 = torch.where(denom2 > 1e-14, num2 / denom2.clamp_min(1e-14), a_old2)
+                        ls_new2 = torch.where(valid_d, torch.round(a_opt2 / torch.where(valid_d, d[:, b], torch.ones_like(d[:, b]))).clamp(-32.0, 31.0), ls[:, b, s])
+                        a_new2 = d[:, b] * ls_new2
+                        da2 = a_new2 - a_old2
+                        dL2 = da2.square() * denom2 - 2.0 * da2 * (R_b[:, ls0:ls1] * qs2).sum(dim=-1)
+                        acc2 = dL2 < -1e-12
+                        da_eff2 = torch.where(acc2, da2, torch.zeros_like(da2))
+                        ls[:, b, s] = torch.where(acc2, ls_new2, ls[:, b, s])
+                        dq2 = da_eff2[:, None] * qs2
+                        Q[:, c0 + ls0 : c0 + ls1].add_(dq2)
+                        R_b.addmm_(dq2, H_bb[ls0:ls1, :], alpha=-1.0)
                     U_b = ls[:, b, :].repeat_interleave(32, dim=-1) * Q_u[:, b, :]
                     UH = U_b @ H_bb
                     denom_d = (UH * U_b).sum(dim=-1)

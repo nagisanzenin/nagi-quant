@@ -33,9 +33,24 @@ def _asym_row_objectives(Q: torch.Tensor, W: torch.Tensor, H_q: torch.Tensor, C_
     H_sym = 0.5 * (H_q.float() + H_q.float().T)
     mean_d = float(H_sym.diagonal().clamp_min(1e-8).mean().item())
     H_obj = H_sym + (damp_frac * mean_d) * torch.eye(K, dtype=torch.float32)
-    H_rhs = (1.0 - alpha_asym) * H_obj + alpha_asym * C_cr.float() if alpha_asym > 0.0 else H_obj
+    H_rhs = (H_obj + alpha_asym * (C_cr.float() - H_sym)) if alpha_asym > 0.0 else H_obj
     P = W.float() @ H_rhs
     return ((Q.float() @ H_obj) * Q.float()).sum(dim=-1) - 2.0 * (Q.float() * P).sum(dim=-1)
+
+
+def test_cdquant_zero_contraction_when_zero_drift() -> None:
+    """When X_q == X_bf (C_cross == H_sym), alpha_asym > 0 must match alpha_asym == 0 bit-for-bit (0 spurious -alpha*lam*I shrinkage)."""
+    g = torch.Generator().manual_seed(999)
+    M, K = 16, 512
+    W = torch.randn((M, K), generator=g) * 0.08
+    # Strongly rank-deficient / OOD low-eigenvalue Hessian where old bug shrank weights by -35%!
+    X = torch.randn((32, K), generator=g)
+    H = (X.T @ X) / X.shape[0]
+    raw0, q0 = quantize_tensor_ldlq_ggml(W, H, TYPE_IQ3_S, damp_frac=0.05, use_block_order=True, subblock_ldlq=False)
+    rb_sym, q_sym = cdquant_refine_ggml(W, q0, raw0, H, H, TYPE_IQ3_S, n_passes=1, alpha_asym=0.0, damp_frac=0.05)
+    rb_asym, q_asym = cdquant_refine_ggml(W, q0, raw0, H, H, TYPE_IQ3_S, n_passes=1, alpha_asym=0.35, damp_frac=0.05)
+    assert (rb_sym == rb_asym).all(), "Spurious -alpha*lam*I contraction detected when C_cross == H_sym!"
+    assert torch.allclose(q_sym, q_asym, atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize("qtype_id", list(CDQUANT_SUPPORTED_QTYPES))
@@ -216,5 +231,66 @@ def test_cdquant_awq_gauge_exact_invariance_and_asymmetric_descent() -> None:
     assert mse2 < mse0 * 0.92, f"AWQ asymmetric CDQ failed to cut true output MSE: {mse0:.6f} -> {mse2:.6f}"
     q2_deq = dequantize_blocks_torch(raw2, TYPE_IQ2_S, device=torch.device("cpu"), out_dtype=torch.float32).reshape(M, K)
     assert float((q2_deq - q2).abs().max().item()) <= 1e-6
+
+
+def test_iq4_xs_codeword_cdquant_bit_exact_and_strict_descent() -> None:
+    """Verify IQ4_XS exact 16-level KVALUES_IQ4NL codeword CDQ lowers objective strictly and roundtrips bit-exact."""
+    torch.manual_seed(99)
+    M, K = 16, 256
+    W_bf = torch.randn(M, K) * 0.08
+    # Strongly correlated Hessian so coordinate-descent qidx updates beat greedy initial rounding!
+    F = torch.randn(K, 32)
+    H = (F @ F.T) / 32.0 + 0.05 * torch.eye(K)
+    raw0, q0 = quantize_tensor_ldlq_ggml(W_bf, H, TYPE_IQ4_XS, damp_frac=0.01, use_block_order=True)
+    raw1, q1 = cdquant_refine_ggml(W_bf, q0, raw0, H, None, TYPE_IQ4_XS, n_passes=2, alpha_asym=0.0, damp_frac=0.005)
+    H_sym = 0.5 * (H + H.T)
+    H_obj = H_sym + (0.005 * float(H_sym.diagonal().mean().item())) * torch.eye(K)
+    l0 = float((((q0 - W_bf) @ H_obj) * (q0 - W_bf)).sum().item())
+    l1 = float((((q1 - W_bf) @ H_obj) * (q1 - W_bf)).sum().item())
+    assert l1 < l0 * 0.98, f"IQ4_XS codeword CDQ failed to meaningfully descend: {l0:.6f} -> {l1:.6f}"
+    q1_deq = dequantize_blocks_torch(raw1, TYPE_IQ4_XS, device=torch.device("cpu"), out_dtype=torch.float32).reshape(M, K)
+    assert float((q1_deq - q1).abs().max().item()) <= 1e-6, "IQ4_XS bit-exact pack/unpack mismatch!"
+
+
+def test_cdquant_cmpq_vdrift_zero_contraction_and_awq_invariance() -> None:
+    """Verify CMPQ residual-variance damping V_drift is anchored at W_bf (zero contraction) and AWQ gauge invariant."""
+    torch.manual_seed(123)
+    M, K, N = 16, 256, 256
+    W_bf = torch.randn(M, K) * 0.05
+    X_bf = torch.randn(N, K)
+    dX = torch.randn(N, K) * 0.15
+    X_q = X_bf + dX
+    H_q = (X_q.T @ X_q) / N
+    C_cr = (X_bf.T @ X_q) / N
+    V_d = (dX.T @ dX) / N
+
+    # 1. Zero-drift V_drift=0, C_cross=H_q must have zero shrinkage toward 0
+    raw0, q0 = quantize_tensor_ldlq_ggml(W_bf, H_q, TYPE_IQ2_XXS, damp_frac=0.01, use_block_order=True)
+    _, q_sym = cdquant_refine_ggml(W_bf, q0, raw0, H_q, None, TYPE_IQ2_XXS, n_passes=1, alpha_asym=0.0, V_drift=V_d, lambda_v=0.2)
+    _, q_zero = cdquant_refine_ggml(W_bf, q0, raw0, H_q, H_q, TYPE_IQ2_XXS, n_passes=1, alpha_asym=0.35, V_drift=V_d, lambda_v=0.2)
+    assert float((q_sym - q_zero).abs().max().item()) <= 1e-6, "CMPQ V_drift leaked shrinkage into zero-drift branch!"
+
+    # 2. AWQ gauge invariance with CMPQ V_drift > 0
+    s = torch.exp(torch.randn(K) * 0.35).clamp(0.4, 2.5)
+    inv_s = 1.0 / s
+    H_sc = H_q * (inv_s[:, None] * inv_s[None, :])
+    C_sc = C_cr * inv_s[None, :]
+    V_sc = V_d * (inv_s[:, None] * inv_s[None, :])
+    raw_a, q_a = quantize_tensor_ldlq_ggml(W_bf * s[None, :], H_sc, TYPE_IQ2_S, damp_frac=0.01, use_block_order=True)
+    raw_b, q_b = cdquant_refine_ggml(
+        W_bf * s[None, :], q_a, raw_a, H_sc, C_sc, TYPE_IQ2_S,
+        n_passes=1, alpha_asym=0.25, W_bf_cross=W_bf, V_drift=V_sc, lambda_v=0.15,
+    )
+    q_b_deq = dequantize_blocks_torch(raw_b, TYPE_IQ2_S, device=torch.device("cpu"), out_dtype=torch.float32).reshape(M, K)
+    assert float((q_b_deq - q_b).abs().max().item()) <= 1e-6
+    # Verify strictly monotone descent on the exact CMPQ asymmetric objective
+    H_sym = 0.5 * (H_sc + H_sc.T)
+    V_sym = 0.5 * (V_sc + V_sc.T)
+    H_obj = H_sym + (0.005 * float(H_sym.diagonal().mean().item())) * torch.eye(K) + 0.15 * V_sym
+    P_ex = (W_bf * s[None, :]) @ H_obj + 0.25 * ((W_bf @ C_sc) - ((W_bf * s[None, :]) @ H_sym))
+    la = float(((q_a @ H_obj) * q_a - 2.0 * q_a * P_ex).sum().item())
+    lb = float(((q_b @ H_obj) * q_b - 2.0 * q_b * P_ex).sum().item())
+    assert lb < la, f"CMPQ AWQ CDQ failed strict descent: {la:.6f} -> {lb:.6f}"
+
 
 

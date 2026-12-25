@@ -2020,6 +2020,437 @@ def cmd_prep_cdq_1m(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_probe_e18a(args: argparse.Namespace) -> None:
+    """E18a Read-Only Forensic X-Ray on L40S (layer-by-layer streaming, peak VRAM ~14 GB, ~3 min, ~$0.15):
+      1. Streams BF16, Unsloth UD-IQ2_XXS, and Nagi E17 through all 52 layers on val_64 (65,536 tokens).
+      2. Logs per-layer (il=0..51) FineWeb vs Harmony hidden-state relative L2 error & ffn_down norm ratios.
+      3. Runs exact 4-Way Cross-Swap on val_64: (U_body,U_head), (N_body,N_head), (N_body,U_head), (U_body,N_head).
+      4. Measures exact empirical logit slope beta_all, beta_top10, var_ratio, margin ratio, Fisher Var_P(dz),
+         and FineWeb [0..12] vs [12..20] oracle-overfit split.
+      5. Sweeps T12d zero-byte output_norm.weight scalar gamma in [0.96..1.12] across all 5 channels.
+    """
+    from nagi_quant.post_rco_codecs import dequantize_blocks_torch, read_tensor_raw
+    from nagi_quant.run_apex import _apply_rope_norm, _rms_norm
+
+    t0 = time.time()
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+
+    out_dir = Path(args.out)
+    prep_dir = Path(args.prep_dir)
+    bf16_path = Path(args.bf16_gguf)
+    unsloth_path = Path(args.unsloth_gguf)
+    nagi_path = Path(args.nagi_gguf)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    vb = torch.load(prep_dir / "teacher_val_jinja_64.pt", map_location="cpu", weights_only=True)
+    val_t, val_slices, ctrl_ids = vb["val"], vb["slices"], list(vb["ctrl_ids"])
+    ids = val_t["input_ids"]  # (64, 1024)
+    n_val, seq_len = ids.shape
+    fw_a, fw_b = int(val_slices["fineweb"][0]), int(val_slices["fineweb"][1])
+
+    kv, bf16_tidx = read_gguf_index(bf16_path)
+    _, u_tidx = read_gguf_index(unsloth_path)
+    _, n_tidx = read_gguf_index(nagi_path)
+
+    arch = str(kv.get("general.architecture", "muse-glimmer"))
+    n_layer = int(kv.get(f"{arch}.block_count", 52))
+    n_head = int(kv.get(f"{arch}.attention.head_count", 32))
+    n_head_kv = int(kv.get(f"{arch}.attention.head_count_kv", 2))
+    head_dim = int(kv.get(f"{arch}.attention.key_length", 128))
+    rms_eps = float(kv.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5))
+    post_norm_eps = 1e-8
+    logit_scale = float(kv.get(f"{arch}.logit_scale", 0.19611613513818404))
+    softcap = float(kv.get(f"{arch}.final_logit_softcapping", 20.0))
+    rope_theta = float(kv.get(f"{arch}.rope.freq_base_swa", kv.get(f"{arch}.rope.freq_base", 500000.0)))
+    kq_scale = 1.0 / math.sqrt(float(head_dim))
+
+    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
+    pos = torch.arange(seq_len, dtype=torch.float32, device=device)
+    freqs = torch.outer(pos, inv_freq)
+    cos_rope = freqs.cos()[None, None, :, :]
+    sin_rope = freqs.sin()[None, None, :, :]
+
+    f_bf = open(bf16_path, "rb")
+    f_u = open(unsloth_path, "rb")
+    f_n = open(nagi_path, "rb")
+
+    def _load_bf(nm: str) -> torch.Tensor:
+        info = bf16_tidx[nm]
+        raw = read_tensor_raw(f_bf, info)
+        out_f, in_f = int(info.dims_gguf[1]), int(info.dims_gguf[0])
+        return torch.from_numpy(raw.view(np.uint16).copy()).view(torch.bfloat16).reshape(out_f, in_f).to(device)
+
+    def _load_q(fh: Any, tidx: Any, nm: str) -> torch.Tensor:
+        info = tidx[nm]
+        raw = read_tensor_raw(fh, info)
+        out_f, in_f = int(info.dims_gguf[1]), int(info.dims_gguf[0])
+        return dequantize_blocks_torch(raw, info.qtype_id, device=device, out_dtype=torch.bfloat16).reshape(out_f, in_f)
+
+    def _load_f32(fh: Any, tidx: Any, nm: str) -> torch.Tensor:
+        info = tidx[nm]
+        raw = read_tensor_raw(fh, info)
+        return torch.from_numpy(raw.view(np.float32).copy()).to(device)
+
+    def _rel_err(xq: torch.Tensor, xb: torch.Tensor, s0: int, s1: int) -> float:
+        diff2 = (xq[s0:s1].float() - xb[s0:s1].float()).square().sum().item()
+        base2 = xb[s0:s1].float().square().sum().item()
+        return round(math.sqrt(diff2 / max(base2, 1e-12)), 6)
+
+    def _run_layer(
+        x: torch.Tensor,
+        fh: Any,
+        tidx: Any,
+        is_bf: bool,
+        il: int,
+        is_swa: bool,
+        bs: int = 8,
+    ) -> Tuple[torch.Tensor, float, float]:
+        p = f"blk.{il}"
+        ld = (lambda nm: _load_bf(nm)) if is_bf else (lambda nm: _load_q(fh, tidx, nm))
+        anorm = _load_f32(fh, tidx, f"{p}.attn_norm.weight")
+        qnorm = _load_f32(fh, tidx, f"{p}.attn_q_norm.weight")
+        knorm = _load_f32(fh, tidx, f"{p}.attn_k_norm.weight")
+        panorm = _load_f32(fh, tidx, f"{p}.post_attention_norm.weight")
+        wq, wk, wv, wg, wo = (ld(f"{p}.{s}.weight") for s in ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output"))
+        for s in range(0, n_val, bs):
+            s1 = min(n_val, s + bs)
+            ai = _rms_norm(x[s:s1], anorm, rms_eps)
+            b_c, t_c, _ = ai.shape
+            q = _rms_norm(F.linear(ai, wq).view(b_c, t_c, n_head, head_dim), qnorm, rms_eps).transpose(1, 2)
+            k = _rms_norm(F.linear(ai, wk).view(b_c, t_c, n_head_kv, head_dim), knorm, rms_eps).transpose(1, 2)
+            v = F.linear(ai, wv).view(b_c, t_c, n_head_kv, head_dim).transpose(1, 2)
+            if is_swa:
+                q = _apply_rope_norm(q, cos_rope, sin_rope)
+                k = _apply_rope_norm(k, cos_rope, sin_rope)
+            ao = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=kq_scale, enable_gqa=True)
+            ao = ao.transpose(1, 2).contiguous().view(b_c, t_c, n_head * head_dim)
+            gate = torch.sigmoid(F.linear(ai, wg).float()).to(ao.dtype)
+            x[s:s1].add_(_rms_norm(F.linear(ao * gate, wo), panorm, post_norm_eps))
+        del wq, wk, wv, wg, wo, anorm, qnorm, knorm, panorm
+
+        fnorm = _load_f32(fh, tidx, f"{p}.ffn_norm.weight")
+        pfnorm = _load_f32(fh, tidx, f"{p}.post_ffw_norm.weight")
+        fg, fu, fd = (ld(f"{p}.{s}.weight") for s in ("ffn_gate", "ffn_up", "ffn_down"))
+        fw_fd_sq, hm_fd_sq = 0.0, 0.0
+        for s in range(0, n_val, bs):
+            s1 = min(n_val, s + bs)
+            hi = _rms_norm(x[s:s1], fnorm, rms_eps)
+            mid = F.silu(F.linear(hi, fg)) * F.linear(hi, fu)
+            raw_fd = F.linear(mid, fd)
+            if s < fw_b:
+                k_fw = min(s1, fw_b) - s
+                fw_fd_sq += float(raw_fd[:k_fw].float().square().mean().item()) * k_fw
+                if k_fw < (s1 - s):
+                    hm_fd_sq += float(raw_fd[k_fw:].float().square().mean().item()) * (s1 - s - k_fw)
+            else:
+                hm_fd_sq += float(raw_fd.float().square().mean().item()) * (s1 - s)
+            x[s:s1].add_(_rms_norm(raw_fd, pfnorm, post_norm_eps))
+        del fg, fu, fd, fnorm, pfnorm
+        return x, math.sqrt(fw_fd_sq / max(1, fw_b - fw_a)), math.sqrt(hm_fd_sq / max(1, n_val - fw_b))
+
+    with torch.no_grad():
+        skip_bf16 = bool(getattr(args, "skip_bf16", False))
+        ids_gpu = ids.to(device)
+        if not skip_bf16:
+            eb = _load_bf("token_embd.weight")
+            X_bf = _rms_norm(F.embedding(ids_gpu, eb), None, rms_eps)
+            del eb
+        else:
+            X_bf = None
+        eu = _load_q(f_u, u_tidx, "token_embd.weight")
+        X_u = _rms_norm(F.embedding(ids_gpu, eu), None, rms_eps)
+        del eu
+        en = _load_q(f_n, n_tidx, "token_embd.weight")
+        X_n = _rms_norm(F.embedding(ids_gpu, en), None, rms_eps)
+        del en
+        torch.cuda.empty_cache()
+
+        layer_trace: List[Dict[str, Any]] = []
+        for il in range(n_layer):
+            is_swa = (il % 4 != 3)
+            if not skip_bf16:
+                X_bf, bf_fd_fw, bf_fd_hm = _run_layer(X_bf, f_bf, bf16_tidx, True, il, is_swa)
+            X_u, u_fd_fw, u_fd_hm = _run_layer(X_u, f_u, u_tidx, False, il, is_swa)
+            X_n, n_fd_fw, n_fd_hm = _run_layer(X_n, f_n, n_tidx, False, il, is_swa)
+            if not skip_bf16:
+                rec = {
+                    "il": il,
+                    "u_fw_rel": _rel_err(X_u, X_bf, fw_a, fw_b),
+                    "n_fw_rel": _rel_err(X_n, X_bf, fw_a, fw_b),
+                    "u_hm_rel": _rel_err(X_u, X_bf, fw_b, n_val),
+                    "n_hm_rel": _rel_err(X_n, X_bf, fw_b, n_val),
+                    "n_fd_norm_ratio_fw": round(n_fd_fw / max(bf_fd_fw, 1e-12), 4),
+                    "u_fd_norm_ratio_fw": round(u_fd_fw / max(bf_fd_fw, 1e-12), 4),
+                    "n_fd_norm_ratio_hm": round(n_fd_hm / max(bf_fd_hm, 1e-12), 4),
+                }
+                layer_trace.append(rec)
+                if il % 8 == 0 or il in (18, 19, n_layer - 1):
+                    print(
+                        f"[e18a] L{il:02d}: FW_err N={rec['n_fw_rel']:.4f} vs U={rec['u_fw_rel']:.4f} | "
+                        f"HM_err N={rec['n_hm_rel']:.4f} vs U={rec['u_hm_rel']:.4f} | fd_norm_fw N={rec['n_fd_norm_ratio_fw']:.3f}",
+                        flush=True,
+                    )
+            elif il % 16 == 0 or il == n_layer - 1:
+                print(f"[e18a-fast] streamed L{il:02d} ({time.time()-t0:.1f}s)", flush=True)
+
+        # Final output_norm states
+        norm_u = _load_f32(f_u, u_tidx, "output_norm.weight")
+        norm_n = _load_f32(f_n, n_tidx, "output_norm.weight")
+        H_u = _rms_norm(X_u, norm_u, rms_eps)
+        H_n = _rms_norm(X_n, norm_n, rms_eps)
+        if not skip_bf16:
+            norm_bf = _load_f32(f_bf, bf16_tidx, "output_norm.weight")
+            H_bf = _rms_norm(X_bf, norm_bf, rms_eps)
+            del X_bf
+        else:
+            H_bf = None
+        norm_n_vs_u = float(norm_n.norm().item() / max(1e-12, norm_u.norm().item()))
+        del X_u, X_n
+        torch.cuda.empty_cache()
+
+        ctrl_t = torch.tensor(ctrl_ids, dtype=torch.long, device=device)
+
+        def _eval_head_pair(H_in: torch.Tensor, W_head: torch.Tensor, scale: float = 1.0) -> Tuple[Dict[str, Any], List[float]]:
+            kl_list: List[float] = []
+            m_list: List[float] = []
+            fl_list: List[float] = []
+            ctrl_kl_sum, ctrl_tok_cnt = 0.0, 0.0
+            for pos_i in range(0, n_val, 4):
+                e_i = min(n_val, pos_i + 4)
+                logits = F.linear(H_in[pos_i:e_i], W_head)[:, :-1, :].float() * (logit_scale * scale)
+                if softcap > 0.0:
+                    logits = softcap * torch.tanh(logits / softcap)
+                t_idx = val_t["top_idx"][pos_i:e_i].to(device, dtype=torch.long)
+                t_prob = val_t["top_prob"][pos_i:e_i].to(device)
+                t_tail = val_t["tail_prob"][pos_i:e_i].to(device)
+                next_tok = ids_gpu[pos_i:e_i, 1:]
+                cm_b = torch.isin(next_tok, ctrl_t)
+                for bi in range(e_i - pos_i):
+                    cm_i = cm_b[bi : bi + 1]
+                    _, kl_v, m_v, fl_v, ckl_v = _weighted_mopkl_loss_and_metrics(
+                        logits[bi : bi + 1], t_idx[bi : bi + 1], t_prob[bi : bi + 1], t_tail[bi : bi + 1],
+                        ctrl_mask=cm_i, ctrl_weight=1.0, lambda_margin=0.20, margin_cap=2.0,
+                    )
+                    kl_list.append(float(kl_v.item()))
+                    m_list.append(float(m_v.item()))
+                    fl_list.append(100.0 * float(fl_v.item()))
+                    c_cnt = float(cm_i.sum().item())
+                    if c_cnt > 0:
+                        ctrl_kl_sum += float(ckl_v.item()) * c_cnt
+                        ctrl_tok_cnt += c_cnt
+
+            def _agg(vals: List[float], digits: int) -> Dict[str, float]:
+                d = {"overall": round(float(np.mean(vals)), digits)}
+                for k, (a, b) in val_slices.items():
+                    d[k] = round(float(np.mean(vals[a:b])), digits)
+                return d
+
+            kl_d = _agg(kl_list, 6)
+            kl_d["jinja_ctrl"] = round(ctrl_kl_sum / max(ctrl_tok_cnt, 1.0), 6)
+            m_d = _agg(m_list, 6)
+            fl_d = _agg(fl_list, 3)
+            return {
+                "kl": kl_d,
+                "margin": m_d,
+                "flip_pct": fl_d,
+                "fw_0_12_kl": round(float(np.mean(kl_list[fw_a : fw_a + 12])), 6),
+                "fw_12_20_kl": round(float(np.mean(kl_list[fw_a + 12 : fw_b])), 6),
+                "fw_per_seq_kl": [round(float(v), 6) for v in kl_list[fw_a:fw_b]],
+            }, kl_list
+
+        # 4-Way Cross-Swap
+        W_u = _load_q(f_u, u_tidx, "output.weight")
+        uu_res, _ = _eval_head_pair(H_u, W_u)
+        nu_res, _ = _eval_head_pair(H_n, W_u)
+        del W_u
+        torch.cuda.empty_cache()
+
+        W_n = _load_q(f_n, n_tidx, "output.weight")
+        nn_res, _ = _eval_head_pair(H_n, W_n)
+        un_res, _ = _eval_head_pair(H_u, W_n)
+
+        # T12d output_norm scalar sweep on (N_body, N_head)
+        t12d_sweep: List[Dict[str, Any]] = []
+        for g_val in (0.94, 0.96, 0.98, 0.99, 1.00, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.08, 1.10, 1.12):
+            r_g, _ = _eval_head_pair(H_n, W_n, scale=g_val)
+            t12d_sweep.append({
+                "gamma": g_val,
+                "overall_kl": r_g["kl"]["overall"],
+                "fineweb_kl": r_g["kl"]["fineweb"],
+                "jinja_math_kl": r_g["kl"]["jinja_math"],
+                "jinja_code_kl": r_g["kl"]["jinja_code"],
+                "jinja_sci_kl": r_g["kl"]["jinja_sci"],
+                "jinja_ctrl_kl": r_g["kl"]["jinja_ctrl"],
+                "fineweb_margin": r_g["margin"]["fineweb"],
+                "overall_margin": r_g["margin"]["overall"],
+            })
+            print(
+                f"[e18a T12d] gamma={g_val:.2f}: overall={r_g['kl']['overall']:.6f} FW={r_g['kl']['fineweb']:.6f} "
+                f"Math={r_g['kl']['jinja_math']:.6f} Ctrl={r_g['kl']['jinja_ctrl']:.6f} FW_marg={r_g['margin']['fineweb']:.6f}",
+                flush=True,
+            )
+
+        # Exact Logit Contraction & Fisher-KL Audit (using saved BF16 top-K teacher probs when skip_bf16=True!)
+        fw_list = list(range(fw_a, fw_b))
+        hm_list = list(range(fw_b, min(n_val, fw_b + 20)))
+        W_u = _load_q(f_u, u_tidx, "output.weight")
+        if not skip_bf16:
+            W_bf = _load_bf("output.weight")
+            def _logit_forensics(H_q: torch.Tensor, W_q: torch.Tensor, idxs: Sequence[int]) -> Dict[str, float]:
+                cov_all = var_b_all = var_q_all = mse_num = mse_den = 0.0
+                cov_t10 = var_b_t10 = fisher_kl_sum = 0.0
+                mp_sum = mq_sum = tok_cnt = 0.0
+                for s_i in range(0, len(idxs), 2):
+                    sl = list(idxs[s_i : s_i + 2])
+                    zb = F.linear(H_bf[sl], W_bf)[:, :-1, :].float() * logit_scale
+                    zq = F.linear(H_q[sl], W_q)[:, :-1, :].float() * logit_scale
+                    if softcap > 0.0:
+                        zb = softcap * torch.tanh(zb / softcap)
+                        zq = softcap * torch.tanh(zq / softcap)
+                    mse_num += float((zq - zb).square().sum().item())
+                    mse_den += float(zb.square().sum().item())
+                    zb_c = zb - zb.mean(dim=-1, keepdim=True)
+                    zq_c = zq - zq.mean(dim=-1, keepdim=True)
+                    cov_all += float((zq_c * zb_c).sum().item())
+                    var_b_all += float(zb_c.square().sum().item())
+                    var_q_all += float(zq_c.square().sum().item())
+                    topv, topi = torch.topk(zb, k=10, dim=-1)
+                    zqt = torch.gather(zq, dim=-1, index=topi)
+                    topv_c = topv - topv.mean(dim=-1, keepdim=True)
+                    zqt_c = zqt - zqt.mean(dim=-1, keepdim=True)
+                    cov_t10 += float((zqt_c * topv_c).sum().item())
+                    var_b_t10 += float(topv_c.square().sum().item())
+                    p_full = F.softmax(zb, dim=-1)
+                    dz = zq - zb
+                    mean_dz = (p_full * dz).sum(dim=-1, keepdim=True)
+                    var_p_dz = (p_full * (dz - mean_dz).square()).sum(dim=-1)
+                    fisher_kl_sum += float((0.5 * var_p_dz).sum().item())
+                    mp = topv[..., 0] - topv[..., 1]
+                    mq = zqt[..., 0] - zqt[..., 1]
+                    mp_sum += float(mp.sum().item())
+                    mq_sum += float(mq.sum().item())
+                    tok_cnt += float(mp.numel())
+                return {
+                    "rel_l2_mse": round(mse_num / max(mse_den, 1e-12), 6),
+                    "beta_all": round(cov_all / max(var_b_all, 1e-12), 6),
+                    "var_ratio_all": round(var_q_all / max(var_b_all, 1e-12), 6),
+                    "beta_top10": round(cov_t10 / max(var_b_t10, 1e-12), 6),
+                    "margin_ratio_q_over_p": round(mq_sum / max(mp_sum, 1e-12), 6),
+                    "fisher_half_var_p_dz": round(fisher_kl_sum / max(tok_cnt, 1.0), 6),
+                }
+            w_bf_n = float(W_bf.float().norm().item())
+            w_n_ratio = float(W_n.float().norm().item()) / max(w_bf_n, 1e-12)
+            w_u_ratio = float(W_u.float().norm().item()) / max(w_bf_n, 1e-12)
+            h_bf_fw = float(H_bf[fw_a:fw_b].float().norm().item())
+            h_bf_hm = float(H_bf[fw_b:n_val].float().norm().item())
+            forensics = {
+                "nagi_fw": _logit_forensics(H_n, W_n, fw_list),
+                "unsloth_fw": _logit_forensics(H_u, W_u, fw_list),
+                "nagi_hm": _logit_forensics(H_n, W_n, hm_list),
+                "unsloth_hm": _logit_forensics(H_u, W_u, hm_list),
+                "output_norm_l2_ratio_nagi_vs_unsloth": round(norm_n_vs_u, 6),
+                "output_weight_l2_ratio_nagi_vs_bf16": round(w_n_ratio, 6),
+                "output_weight_l2_ratio_unsloth_vs_bf16": round(w_u_ratio, 6),
+                "final_H_l2_ratio_fw_nagi_vs_bf16": round(float(H_n[fw_a:fw_b].float().norm().item()) / max(h_bf_fw, 1e-12), 6),
+                "final_H_l2_ratio_fw_unsloth_vs_bf16": round(float(H_u[fw_a:fw_b].float().norm().item()) / max(h_bf_fw, 1e-12), 6),
+                "final_H_l2_ratio_hm_nagi_vs_bf16": round(float(H_n[fw_b:n_val].float().norm().item()) / max(h_bf_hm, 1e-12), 6),
+                "final_H_l2_ratio_hm_unsloth_vs_bf16": round(float(H_u[fw_b:n_val].float().norm().item()) / max(h_bf_hm, 1e-12), 6),
+            }
+            del W_bf
+        else:
+            def _topk_forensics(H_q: torch.Tensor, W_q: torch.Tensor, idxs: Sequence[int]) -> Dict[str, float]:
+                cov_t10 = var_b_t10 = var_q_t10 = fisher_kl_sum = 0.0
+                mp_sum = mq_sum = tok_cnt = 0.0
+                kl_toks_all: List[np.ndarray] = []
+                for s_i in range(0, len(idxs), 4):
+                    sl = list(idxs[s_i : s_i + 4])
+                    zq = F.linear(H_q[sl], W_q)[:, :-1, :].float() * logit_scale
+                    if softcap > 0.0:
+                        zq = softcap * torch.tanh(zq / softcap)
+                    lsm = F.log_softmax(zq, dim=-1)
+                    t_idx = val_t["top_idx"][sl].to(device, dtype=torch.long)
+                    tp = val_t["top_prob"][sl].to(device).float().clamp_min(1e-7)
+                    tl = val_t["tail_prob"][sl].to(device).float().clamp_min(1e-7)
+                    lp_q = torch.gather(lsm, dim=-1, index=t_idx)
+                    lp_b = torch.log(tp)
+                    # Top-10 slope (log-prob difference = exact logit difference!)
+                    b10 = lp_b[..., :10] - lp_b[..., :10].mean(dim=-1, keepdim=True)
+                    q10 = lp_q[..., :10] - lp_q[..., :10].mean(dim=-1, keepdim=True)
+                    cov_t10 += float((q10 * b10).sum().item())
+                    var_b_t10 += float(b10.square().sum().item())
+                    var_q_t10 += float(q10.square().sum().item())
+                    # Exact Fisher 0.5 * Var_P(dz) over Top-K
+                    dz = lp_q - lp_b
+                    w_p = tp / tp.sum(dim=-1, keepdim=True).clamp_min(1e-7)
+                    mdz = (w_p * dz).sum(dim=-1, keepdim=True)
+                    fisher_kl_sum += float((0.5 * (w_p * (dz - mdz).square()).sum(dim=-1)).sum().item())
+                    mp = lp_b[..., 0] - lp_b[..., 1]
+                    mq = lp_q[..., 0] - lp_q[..., 1]
+                    mp_sum += float(mp.sum().item())
+                    mq_sum += float(mq.sum().item())
+                    tok_cnt += float(mp.numel())
+                    s_top = torch.exp(lp_q).sum(dim=-1).clamp(0.0, 1.0 - 1e-7)
+                    fkl = (tp * (lp_b - lp_q)).sum(dim=-1) + tl * (torch.log(tl) - torch.log((1.0 - s_top).clamp_min(1e-7)))
+                    kl_toks_all.append(fkl.reshape(-1).cpu().numpy())
+                arr = np.concatenate(kl_toks_all)
+                return {
+                    "beta_top10": round(cov_t10 / max(var_b_t10, 1e-12), 6),
+                    "var_ratio_top10": round(var_q_t10 / max(var_b_t10, 1e-12), 6),
+                    "margin_ratio_q_over_p": round(mq_sum / max(mp_sum, 1e-12), 6),
+                    "fisher_half_var_p_dz": round(fisher_kl_sum / max(tok_cnt, 1.0), 6),
+                    "tok_kl_p50": round(float(np.percentile(arr, 50)), 6),
+                    "tok_kl_p90": round(float(np.percentile(arr, 90)), 6),
+                    "tok_kl_p99": round(float(np.percentile(arr, 99)), 6),
+                    "tok_kl_max": round(float(np.max(arr)), 4),
+                    "frac_tok_kl_gt_1": round(float((arr > 1.0).mean()), 5),
+                }
+            forensics = {
+                "nagi_fw": _topk_forensics(H_n, W_n, fw_list),
+                "unsloth_fw": _topk_forensics(H_u, W_u, fw_list),
+                "nagi_body_unsloth_head_fw": _topk_forensics(H_n, W_u, fw_list),
+                "unsloth_body_nagi_head_fw": _topk_forensics(H_u, W_n, fw_list),
+                "nagi_hm": _topk_forensics(H_n, W_n, hm_list),
+                "unsloth_hm": _topk_forensics(H_u, W_u, hm_list),
+                "output_norm_l2_ratio_nagi_vs_unsloth": round(norm_n_vs_u, 6),
+            }
+        del W_u, W_n
+
+    f_bf.close()
+    f_u.close()
+    f_n.close()
+
+    # Attribution math for FineWeb KL delta (nn - uu):
+    #   head_only = un - uu, body_only = nu - uu
+    d_total_fw = nn_res["kl"]["fineweb"] - uu_res["kl"]["fineweb"]
+    d_body_fw = nu_res["kl"]["fineweb"] - uu_res["kl"]["fineweb"]
+    d_head_fw = un_res["kl"]["fineweb"] - uu_res["kl"]["fineweb"]
+    summary = {
+        "stage": "probe_e18a",
+        "wall_s": round(time.time() - t0, 2),
+        "cross_swap": {
+            "U_body_U_head": uu_res,
+            "N_body_N_head": nn_res,
+            "N_body_U_head": nu_res,
+            "U_body_N_head": un_res,
+        },
+        "fineweb_attribution": {
+            "delta_total_nn_minus_uu": round(d_total_fw, 6),
+            "delta_body_only_nu_minus_uu": round(d_body_fw, 6),
+            "delta_head_only_un_minus_uu": round(d_head_fw, 6),
+            "delta_interaction": round(d_total_fw - d_body_fw - d_head_fw, 6),
+        },
+        "logit_forensics": forensics,
+        "t12d_sweep": t12d_sweep,
+        "layer_trace": layer_trace,
+    }
+    (out_dir / "e18a_diagnostic.json").write_text(json.dumps(summary, indent=2))
+    print(f"[e18a] COMPLETE in {summary['wall_s']}s | FW_attr={summary['fineweb_attribution']}", flush=True)
+    print(f"[e18a] FORENSICS: {json.dumps(forensics, indent=2)}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nagi-Apex Wall-Clock Sprint Engine (Pillar 8)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2110,6 +2541,15 @@ def main() -> None:
     p7.add_argument("--cal-seqs", type=int, default=768)
     p7.add_argument("--seq-len", type=int, default=1024)
     p7.set_defaults(func=cmd_prep_cdq_1m)
+
+    p8 = sub.add_parser("probe-e18a")
+    p8.add_argument("--out", required=True)
+    p8.add_argument("--prep-dir", default="/results/prep_cdq_1m_v2")
+    p8.add_argument("--bf16-gguf", default="/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-BF16.gguf")
+    p8.add_argument("--unsloth-gguf", default="/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf")
+    p8.add_argument("--nagi-gguf", default="/results/compile_cdq_xxs_v5/Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf")
+    p8.add_argument("--skip-bf16", action="store_true")
+    p8.set_defaults(func=cmd_probe_e18a)
 
     args = ap.parse_args()
     args.func(args)

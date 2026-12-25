@@ -38,6 +38,7 @@ from nagi_quant.eval_harness import (
     analyze_generation_health,
     evaluate_json_schema_compliance,
     extract_math_boxed,
+    math_answers_equiv_v2,
 )
 from nagi_quant.post_rco_codecs import (
     apply_subscale_polyak_candidates,
@@ -2500,16 +2501,20 @@ def _chat_one_full(
     temperature: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 1,
+    seed: Optional[int] = None,
 ) -> Tuple[str, str, int, int]:
     """Run /v1/chat/completions and return (content, reasoning_content, prompt_tokens, completion_tokens)."""
-    payload = json.dumps({
+    payload_dict: Dict[str, Any] = {
         "messages": [{"role": "user", "content": user_msg}],
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
         "top_k": top_k,
         "cache_prompt": False,
-    }).encode("utf-8")
+    }
+    if seed is not None:
+        payload_dict["seed"] = int(seed)
+    payload = json.dumps(payload_dict).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions",
         data=payload,
@@ -2547,36 +2552,57 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
     ctx_size = int(args.ctx_size)
     reasoning_effort = str(args.reasoning_effort)
     port = int(args.port)
+    n_samples = max(1, int(getattr(args, "n_samples", 1)))
+    temperature = float(getattr(args, "temperature", 0.0))
+    top_p = float(getattr(args, "top_p", 1.0))
+    top_k = int(getattr(args, "top_k", 1 if temperature == 0.0 else 40))
+    seed_base = int(getattr(args, "seed_base", 42))
+    selected_tasks = [t.strip().lower() for t in str(getattr(args, "tasks", "math,mmlu,he,json")).split(",") if t.strip()]
 
-    # Build ALL 1,064 prompts ordered longest-first: MATH-500 -> MMLU-200 -> HE-164 -> JSON-200
+    # Build selected prompts ordered longest-first: MATH-500 -> MMLU-200 -> HE-164 -> JSON-200
     letters = "ABCDEFGHIJ"
-    task_max_tokens = {"math": 2048, "mmlu": 1024, "he": 768, "json": 512}
-    jobs: List[Tuple[str, int, str, int]] = []
-    for idx, r in enumerate(benches["math500"]):
-        jobs.append((
-            "math", idx,
-            f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{r['problem']}",
-            task_max_tokens["math"],
-        ))
-    for idx, r in enumerate(benches["mmlu_pro_stem"]):
-        opts = "\n".join(f"{letters[i]}) {opt}" for i, opt in enumerate(r["options"][:10]))
-        jobs.append((
-            "mmlu", idx,
-            f"Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n{r['question']}\n\n{opts}",
-            task_max_tokens["mmlu"],
-        ))
-    for idx, r in enumerate(benches["humaneval"]):
-        jobs.append((
-            "he", idx,
-            f"Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n```python\n{r['prompt']}\n```",
-            task_max_tokens["he"],
-        ))
-    for idx, r in enumerate(benches["json200"]):
-        jobs.append(("json", idx, str(r["prompt"]), task_max_tokens["json"]))
+    task_max_tokens = {
+        "math": int(getattr(args, "math_max_tokens", 4096)),
+        "mmlu": int(getattr(args, "mmlu_max_tokens", 3072)),
+        "he": int(getattr(args, "he_max_tokens", 2048)),
+        "json": int(getattr(args, "json_max_tokens", 1024)),
+    }
+    base_jobs: List[Tuple[str, int, str, int]] = []
+    if "math" in selected_tasks:
+        for idx, r in enumerate(benches["math500"]):
+            base_jobs.append((
+                "math", idx,
+                f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{r['problem']}",
+                task_max_tokens["math"],
+            ))
+    if "mmlu" in selected_tasks:
+        for idx, r in enumerate(benches["mmlu_pro_stem"]):
+            opts = "\n".join(f"{letters[i]}) {opt}" for i, opt in enumerate(r["options"][:10]))
+            base_jobs.append((
+                "mmlu", idx,
+                f"Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n{r['question']}\n\n{opts}",
+                task_max_tokens["mmlu"],
+            ))
+    if "he" in selected_tasks:
+        for idx, r in enumerate(benches["humaneval"]):
+            base_jobs.append((
+                "he", idx,
+                f"Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n```python\n{r['prompt']}\n```",
+                task_max_tokens["he"],
+            ))
+    if "json" in selected_tasks:
+        for idx, r in enumerate(benches["json200"]):
+            base_jobs.append(("json", idx, str(r["prompt"]), task_max_tokens["json"]))
+
+    jobs: List[Tuple[str, int, int, str, int]] = []
+    for task, idx, prompt, max_tok in base_jobs:
+        k_task = 1 if task == "json" else n_samples
+        for sid in range(k_task):
+            jobs.append((task, idx, sid, prompt, max_tok))
 
     n_total = len(jobs)
     ckpt_path = out_dir / "pooled_ckpt.jsonl"
-    completed: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    completed: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
     if ckpt_path.exists():
         with open(ckpt_path, "r", encoding="utf-8") as cf:
             for line in cf:
@@ -2585,15 +2611,16 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
                     continue
                 try:
                     rec = json.loads(line)
-                    completed[(str(rec["task"]), int(rec["idx"]))] = rec
+                    completed[(str(rec["task"]), int(rec["idx"]), int(rec.get("sample_id", 0)))] = rec
                 except Exception:
                     continue
         print(f"[pooled-eval-v2] Resumed {len(completed)}/{n_total} items from {ckpt_path.name}", flush=True)
 
-    pending = [j for j in jobs if (j[0], j[1]) not in completed]
+    pending = [j for j in jobs if (j[0], j[1], j[2]) not in completed]
     print(
         f"[pooled-eval-v2] Launching llama-server ({gguf_path.name}, par={par}, threads_http={threads_http}, "
-        f"ctx_per_slot={ctx_size}, pending={len(pending)}/{n_total})...",
+        f"ctx_per_slot={ctx_size}, max_tok={task_max_tokens}, n_samples={n_samples}, temp={temperature}, "
+        f"pending={len(pending)}/{n_total})...",
         flush=True,
     )
 
@@ -2616,12 +2643,17 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
             pending_buf.clear()
 
         if pending:
-            def _run_one(item: Tuple[str, int, str, int]) -> Dict[str, Any]:
-                task, idx, prompt, max_tok = item
-                c, r, pt, ct = _chat_one_full(port, prompt, max_tokens=max_tok, temperature=0.0, top_p=1.0, top_k=1)
+            def _run_one(item: Tuple[str, int, int, str, int]) -> Dict[str, Any]:
+                task, idx, sid, prompt, max_tok = item
+                req_seed = (seed_base + sid * 10007 + idx) if (n_samples > 1 or temperature > 0.0) else None
+                c, r, pt, ct = _chat_one_full(
+                    port, prompt, max_tokens=max_tok,
+                    temperature=temperature, top_p=top_p, top_k=top_k, seed=req_seed,
+                )
                 return {
                     "task": task,
                     "idx": idx,
+                    "sample_id": sid,
                     "prompt_tokens": pt,
                     "completion_tokens": ct,
                     "reasoning_content": r,
@@ -2633,7 +2665,7 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
                 futs = [ex.submit(_run_one, j) for j in pending]
                 for fut in concurrent.futures.as_completed(futs):
                     rec = fut.result()
-                    completed[(rec["task"], rec["idx"])] = rec
+                    completed[(rec["task"], rec["idx"], rec["sample_id"])] = rec
                     pending_buf.append(rec)
                     done_cnt += 1
                     if len(pending_buf) >= 32 or done_cnt == n_total:
@@ -2648,9 +2680,9 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         gen_wall_s = round(time.time() - t_gen0, 2)
 
         # Canonical order matching jobs list
-        ordered_recs = [completed[(t, i)] for t, i, _, _ in jobs]
+        ordered_recs = [completed[(t, i, s)] for t, i, s, _, _ in jobs]
 
-        # Parallel /tokenize loop detection across ALL 1,064 items (both legacy content-only & full reasoning+content)
+        # Parallel /tokenize loop detection across ALL items (both legacy content-only & full reasoning+content)
         t_tok0 = time.time()
         legacy_texts = [r["content"] for r in ordered_recs]
         full_texts = [
@@ -2682,76 +2714,134 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
             gf.write(json.dumps({
                 "task": rec["task"],
                 "idx": rec["idx"],
+                "sample_id": rec.get("sample_id", 0),
                 "prompt_tokens": rec["prompt_tokens"],
                 "completion_tokens": rec["completion_tokens"],
                 "reasoning_content": rec["reasoning_content"],
                 "content": rec["content"],
             }, ensure_ascii=False) + "\n")
 
-    # Dual grading on the EXACT same 1,064 outputs
-    math_recs = [completed[("math", i)] for i in range(len(benches["math500"]))]
-    mmlu_recs = [completed[("mmlu", i)] for i in range(len(benches["mmlu_pro_stem"]))]
-    he_recs = [completed[("he", i)] for i in range(len(benches["humaneval"]))]
-    json_recs = [completed[("json", i)] for i in range(len(benches["json200"]))]
+    from collections import Counter
+    from nagi_quant.eval_harness import canonicalize_math_latex
 
-    # 1. MATH-500
+    # Dual grading on the EXACT same outputs (sample_id=0 for legacy_comparable; avg@K & maj@K when n_samples > 1)
+    math_ok = math_v2_ok = 0
+    math_pct = math_v2_pct = math_avg_k_pct = math_maj_k_pct = 0.0
     math_flags: List[bool] = []
-    for rec, row in zip(math_recs, benches["math500"]):
-        pred = extract_math_boxed(rec["content"]) or extract_math_boxed(rec["reasoning_content"])
-        gold = extract_math_boxed(f"\\boxed{{{row['answer']}}}")
-        math_flags.append(bool(pred == gold))
-    math_ok = sum(1 for f in math_flags if f)
-    math_pct = round(100.0 * math_ok / max(1, len(math_flags)), 2)
+    math_v2_flags: List[bool] = []
+    math_maj_flags: List[bool] = []
+    if "math" in selected_tasks:
+        n_m = len(benches["math500"])
+        per_sample_ok = [0] * n_samples
+        for idx, row in enumerate(benches["math500"]):
+            gold_raw = str(row["answer"])
+            gold_box = extract_math_boxed(f"\\boxed{{{gold_raw}}}")
+            preds_k: List[str] = []
+            for sid in range(n_samples):
+                rec = completed[("math", idx, sid)]
+                pred = extract_math_boxed(rec["content"]) or extract_math_boxed(rec["reasoning_content"])
+                ok_l = bool(pred == gold_box)
+                ok_v2 = ok_l or math_answers_equiv_v2(pred, gold_raw)
+                if sid == 0:
+                    math_flags.append(ok_l)
+                    math_v2_flags.append(ok_v2)
+                if ok_v2:
+                    per_sample_ok[sid] += 1
+                if pred:
+                    preds_k.append(pred)
+            if preds_k:
+                canon_cnt = Counter(canonicalize_math_latex(p) for p in preds_k)
+                top_c = canon_cnt.most_common(1)[0][0]
+                rep = next(p for p in preds_k if canonicalize_math_latex(p) == top_c)
+                math_maj_flags.append(math_answers_equiv_v2(rep, gold_raw))
+            else:
+                math_maj_flags.append(False)
+        math_ok = sum(1 for f in math_flags if f)
+        math_v2_ok = sum(1 for f in math_v2_flags if f)
+        math_pct = round(100.0 * math_ok / max(1, n_m), 2)
+        math_v2_pct = round(100.0 * math_v2_ok / max(1, n_m), 2)
+        math_avg_k_pct = round(100.0 * (sum(per_sample_ok) / n_samples) / max(1, n_m), 2)
+        math_maj_k_pct = round(100.0 * sum(1 for f in math_maj_flags if f) / max(1, n_m), 2)
 
-    # 2. MMLU-Pro STEM 200 (legacy AND strict v2)
+    mmlu_leg_ok = mmlu_v2_ok = 0
+    mmlu_leg_pct = mmlu_v2_pct = mmlu_avg_k_pct = mmlu_maj_k_pct = 0.0
     mmlu_leg_flags: List[bool] = []
     mmlu_v2_flags: List[bool] = []
+    mmlu_maj_flags: List[bool] = []
     mmlu_flips: List[Dict[str, Any]] = []
-    for idx, (rec, row) in enumerate(zip(mmlu_recs, benches["mmlu_pro_stem"])):
-        gold = str(row["answer"]).strip().upper()
-        c, r = rec["content"], rec["reasoning_content"]
-        p_leg = _extract_mc_letter(c) or _extract_mc_letter(r)
-        p_v2 = _extract_mc_letter_v2(c) or _extract_mc_letter_v2(r)
-        ok_leg = bool(p_leg == gold)
-        ok_v2 = bool(p_v2 == gold)
-        mmlu_leg_flags.append(ok_leg)
-        mmlu_v2_flags.append(ok_v2)
-        if p_leg != p_v2 or ok_leg != ok_v2:
-            mmlu_flips.append({
-                "idx": idx,
-                "gold": gold,
-                "legacy_pred": p_leg,
-                "v2_pred": p_v2,
-                "legacy_ok": ok_leg,
-                "v2_ok": ok_v2,
-                "content_tail": c[-160:],
-            })
-    mmlu_leg_ok = sum(1 for f in mmlu_leg_flags if f)
-    mmlu_v2_ok = sum(1 for f in mmlu_v2_flags if f)
-    mmlu_leg_pct = round(100.0 * mmlu_leg_ok / max(1, len(mmlu_leg_flags)), 2)
-    mmlu_v2_pct = round(100.0 * mmlu_v2_ok / max(1, len(mmlu_v2_flags)), 2)
+    if "mmlu" in selected_tasks:
+        n_mm = len(benches["mmlu_pro_stem"])
+        per_sample_mm = [0] * n_samples
+        for idx, row in enumerate(benches["mmlu_pro_stem"]):
+            gold = str(row["answer"]).strip().upper()
+            preds_k_mm: List[str] = []
+            for sid in range(n_samples):
+                rec = completed[("mmlu", idx, sid)]
+                c, r = rec["content"], rec["reasoning_content"]
+                p_leg = _extract_mc_letter(c) or _extract_mc_letter(r)
+                p_v2 = _extract_mc_letter_v2(c) or _extract_mc_letter_v2(r)
+                ok_leg = bool(p_leg == gold)
+                ok_v2 = bool(p_v2 == gold)
+                if sid == 0:
+                    mmlu_leg_flags.append(ok_leg)
+                    mmlu_v2_flags.append(ok_v2)
+                    if p_leg != p_v2 or ok_leg != ok_v2:
+                        mmlu_flips.append({
+                            "idx": idx,
+                            "gold": gold,
+                            "legacy_pred": p_leg,
+                            "v2_pred": p_v2,
+                            "legacy_ok": ok_leg,
+                            "v2_ok": ok_v2,
+                            "content_tail": c[-160:],
+                        })
+                if ok_v2:
+                    per_sample_mm[sid] += 1
+                if p_v2:
+                    preds_k_mm.append(p_v2)
+            if preds_k_mm:
+                maj_letter = Counter(preds_k_mm).most_common(1)[0][0]
+                mmlu_maj_flags.append(maj_letter == gold)
+            else:
+                mmlu_maj_flags.append(False)
+        mmlu_leg_ok = sum(1 for f in mmlu_leg_flags if f)
+        mmlu_v2_ok = sum(1 for f in mmlu_v2_flags if f)
+        mmlu_leg_pct = round(100.0 * mmlu_leg_ok / max(1, n_mm), 2)
+        mmlu_v2_pct = round(100.0 * mmlu_v2_ok / max(1, n_mm), 2)
+        mmlu_avg_k_pct = round(100.0 * (sum(per_sample_mm) / n_samples) / max(1, n_mm), 2)
+        mmlu_maj_k_pct = round(100.0 * sum(1 for f in mmlu_maj_flags if f) / max(1, n_mm), 2)
 
-    # 3. HumanEval 164
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        he_flags = list(ex.map(
-            lambda a: _grade_humaneval_one(*a),
-            [(row["prompt"], rec["content"], row["test"], row["entry_point"]) for row, rec in zip(benches["humaneval"], he_recs)],
-        ))
-    he_ok = sum(1 for f in he_flags if f)
-    he_pct = round(100.0 * he_ok / max(1, len(he_flags)), 2)
+    he_ok = 0
+    he_pct = he_avg_k_pct = 0.0
+    he_flags: List[bool] = []
+    if "he" in selected_tasks:
+        he_all_jobs = [
+            (row["prompt"], completed[("he", idx, sid)]["content"], row["test"], row["entry_point"])
+            for idx, row in enumerate(benches["humaneval"])
+            for sid in range(n_samples)
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            he_all_flags = list(ex.map(lambda a: _grade_humaneval_one(*a), he_all_jobs))
+        he_flags = [he_all_flags[i * n_samples] for i in range(len(benches["humaneval"]))]
+        he_ok = sum(1 for f in he_flags if f)
+        he_pct = round(100.0 * he_ok / max(1, len(he_flags)), 2)
+        he_avg_k_pct = round(100.0 * sum(1 for f in he_all_flags if f) / max(1, len(he_all_flags)), 2)
 
-    # 4. JSON-200
-    jres = evaluate_json_schema_compliance(
-        [rec["content"] for rec in json_recs],
-        [row["schema"] for row in benches["json200"]],
-    )
-    strict_json_pct = round(100.0 * float(jres["strict_pass_rate"]), 2)
-    fenced_json_pct = round(100.0 * float(jres["fenced_pass_rate"]), 2)
+    strict_json_pct = fenced_json_pct = 0.0
+    if "json" in selected_tasks:
+        json_recs_0 = [completed[("json", i, 0)] for i in range(len(benches["json200"]))]
+        jres = evaluate_json_schema_compliance(
+            [rec["content"] for rec in json_recs_0],
+            [row["schema"] for row in benches["json200"]],
+        )
+        strict_json_pct = round(100.0 * float(jres["strict_pass_rate"]), 2)
+        fenced_json_pct = round(100.0 * float(jres["fenced_pass_rate"]), 2)
 
     # Per-task token & truncation telemetry
     per_task_stats: Dict[str, Any] = {}
     total_crossed_2048 = 0
-    for tk, recs_t in (("math", math_recs), ("mmlu", mmlu_recs), ("he", he_recs), ("json", json_recs)):
+    for tk in selected_tasks:
+        recs_t = [r for r in ordered_recs if r["task"] == tk]
         cts = [int(r["completion_tokens"]) for r in recs_t]
         pts = [int(r["prompt_tokens"]) for r in recs_t]
         mx = task_max_tokens[tk]
@@ -2771,8 +2861,10 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         }
 
     tot_comp_toks = sum(int(r["completion_tokens"]) for r in ordered_recs)
-    macro_legacy = round((mmlu_leg_pct + math_pct + he_pct) / 3.0, 2)
-    macro_v2 = round((mmlu_v2_pct + math_pct + he_pct) / 3.0, 2)
+    active_3 = [x for tk, x in (("mmlu", mmlu_leg_pct), ("math", math_pct), ("he", he_pct)) if tk in selected_tasks]
+    active_3_v2 = [x for tk, x in (("mmlu", mmlu_v2_pct), ("math", math_v2_pct), ("he", he_pct)) if tk in selected_tasks]
+    macro_legacy = round(sum(active_3) / max(1, len(active_3)), 2)
+    macro_v2 = round(sum(active_3_v2) / max(1, len(active_3_v2)), 2)
 
     summary = {
         "stage": "pooled_eval_v2",
@@ -2782,6 +2874,11 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         "parallel": par,
         "threads_http": threads_http,
         "ctx_size": ctx_size,
+        "task_max_tokens": task_max_tokens,
+        "tasks": selected_tasks,
+        "n_samples": n_samples,
+        "temperature": temperature,
+        "top_p": top_p,
         "reasoning_effort": reasoning_effort,
         "n_total": n_total,
         "tot_completion_tokens": tot_comp_toks,
@@ -2801,14 +2898,20 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
             "macro_3bench_pct": macro_legacy,
         },
         "strict_audit_v2": {
-            "math500_ok": math_ok,
-            "math500_pct": math_pct,
+            "math500_v2_ok": math_v2_ok,
+            "math500_v2_pct": math_v2_pct,
+            "math500_legacy_vs_v2_delta_ok": math_v2_ok - math_ok,
+            "math500_avg_k_pct": math_avg_k_pct,
+            "math500_maj_k_pct": math_maj_k_pct,
             "mmlu_pro_stem_v2_ok": mmlu_v2_ok,
             "mmlu_pro_stem_v2_pct": mmlu_v2_pct,
+            "mmlu_pro_stem_avg_k_pct": mmlu_avg_k_pct,
+            "mmlu_pro_stem_maj_k_pct": mmlu_maj_k_pct,
             "mmlu_legacy_vs_v2_delta_ok": mmlu_v2_ok - mmlu_leg_ok,
             "mmlu_legacy_vs_v2_flips": mmlu_flips,
             "humaneval_ok": he_ok,
             "humaneval_pct": he_pct,
+            "humaneval_avg_k_pct": he_avg_k_pct,
             "strict_json_pct": strict_json_pct,
             "fenced_json_pct": fenced_json_pct,
             "loop_rate_full_pct": loop_rate_full_pct,
@@ -2818,8 +2921,11 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         },
         "flags": {
             "math_flags": math_flags,
+            "math_v2_flags": math_v2_flags,
+            "math_maj_flags": math_maj_flags,
             "mmlu_legacy_flags": mmlu_leg_flags,
             "mmlu_v2_flags": mmlu_v2_flags,
+            "mmlu_maj_flags": mmlu_maj_flags,
             "humaneval_flags": he_flags,
         },
         "wall_s": round(time.time() - t0, 2),
@@ -2828,7 +2934,8 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
     print(
         f"[pooled-eval-v2] COMPLETE in {summary['wall_s']}s (gen={gen_wall_s}s, {summary['tok_per_s']} tok/s) | "
         f"LEGACY macro={macro_legacy}% (MATH={math_pct}%, MMLU={mmlu_leg_pct}%, HE={he_pct}%, JSON={strict_json_pct}%, loop={loop_rate_legacy_pct}%) | "
-        f"V2 macro={macro_v2}% (MMLU_v2={mmlu_v2_pct}%, flips={len(mmlu_flips)}, full_loop={loop_rate_full_pct}%, >2048={total_crossed_2048})",
+        f"V2 macro={macro_v2}% (MATH_v2={math_v2_pct}% [avg@{n_samples}={math_avg_k_pct}% maj@{n_samples}={math_maj_k_pct}%], "
+        f"MMLU_v2={mmlu_v2_pct}% [avg@{n_samples}={mmlu_avg_k_pct}% maj@{n_samples}={mmlu_maj_k_pct}%], HE={he_pct}%, full_loop={loop_rate_full_pct}%)",
         flush=True,
     )
 
@@ -2937,9 +3044,19 @@ def main() -> None:
     p9.add_argument("--out", required=True)
     p9.add_argument("--cache", default="/results/cache")
     p9.add_argument("--gguf", required=True)
-    p9.add_argument("--parallel", type=int, default=96)
+    p9.add_argument("--parallel", type=int, default=64)
     p9.add_argument("--threads-http", type=int, default=16)
-    p9.add_argument("--ctx-size", type=int, default=3072)
+    p9.add_argument("--ctx-size", type=int, default=6144)
+    p9.add_argument("--math-max-tokens", type=int, default=4096)
+    p9.add_argument("--mmlu-max-tokens", type=int, default=3072)
+    p9.add_argument("--he-max-tokens", type=int, default=2048)
+    p9.add_argument("--json-max-tokens", type=int, default=1024)
+    p9.add_argument("--tasks", default="math,mmlu,he,json")
+    p9.add_argument("--n-samples", type=int, default=1)
+    p9.add_argument("--temperature", type=float, default=0.0)
+    p9.add_argument("--top-p", type=float, default=1.0)
+    p9.add_argument("--top-k", type=int, default=1)
+    p9.add_argument("--seed-base", type=int, default=42)
     p9.add_argument("--reasoning-effort", default="low")
     p9.add_argument("--port", type=int, default=18980)
     p9.set_defaults(func=cmd_pooled_eval_v2)

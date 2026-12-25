@@ -11,7 +11,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nagi_quant.eval_harness import exact_full_vocab_forward_kl
+from nagi_quant.eval_harness import (
+    canonicalize_math_latex,
+    exact_full_vocab_forward_kl,
+    math_answers_equiv_v2,
+)
 from nagi_quant.post_rco_codecs import (
     BLOCK_SPECS_ALL,
     TYPE_IQ2_S,
@@ -250,12 +254,82 @@ def test_extract_mc_letter_v2_vs_legacy_adversarial_cases() -> None:
         ("Step 1: let variable A\nStep 2: consider matrix B", "", "B"),
         ("Step 1: simplify.\n\nG", "G", "G"),
         ("Final Answer: **J)**", "J", ""),
+        ("Anyway G matches all.\n\nAnswer G", "G", "G"),
+        ("So statement true.\n\nThus both true: J", "J", "J"),
+        ("Difference = 382\n\nAnswer D", "D", "D"),
+        ("Result 5680 matches B.\n\nThus answer B.", "B", ""),
+        ("Option C is 4.5 ×10^16 N.\nWait compute if q after", "", ""),
+        ("520.6 close to 520.9 option G!\n\nThen loss = cp*(T2s - T2?)", "", ""),
     ]
     for text, exp_v2, exp_leg in cases:
         got_v2 = _extract_mc_letter_v2(text)
         got_leg = _extract_mc_letter(text)
         assert got_v2 == exp_v2, f"v2 mismatch on {text!r}: got={got_v2!r}, expected={exp_v2!r}"
         assert got_leg == exp_leg, f"legacy behavior changed on {text!r}: got={got_leg!r}, expected={exp_leg!r}"
+
+
+def test_math_answers_equiv_v2_true_positives_and_strict_rejections() -> None:
+    # True mathematical equivalences falsely penalized by legacy raw-string match
+    equiv_pairs = [
+        (r"\frac14", r"\frac{1}{4}"),
+        (r"\frac{4}{3}", r"\frac43"),
+        (r"\frac{9}{19}", r"\frac9{19}"),
+        (r"\dfrac{17}{50}", r"\frac{17}{50}"),
+        (r"p-q", r"p - q"),
+        (r"90", r"90^\circ"),
+        (r"10\%", r"10"),
+        (r"864", r"864 \mbox{ inches}^2"),
+        (r"15", r"15\mbox{ cm}^2"),
+        (r"5.4", r"5.4 \text{ cents}"),
+        (r"18.9", r"\$18.90"),
+        (r"10080", r"10,\!080"),
+        (r"58500", r"58,500"),
+        (r"5", r"x=5"),
+        (r"[-2,7]", r"x \in [-2,7]"),
+        (r"y=-2x+0", r"y = -2x"),
+        (r"52", r"52_8"),
+        (r"4210", r"4210_{5}"),
+        (r"1-\sqrt{19},1+\sqrt{19}", r"1 \pm \sqrt{19}"),
+        (r"0.35625", r".35625"),
+        (r"0.25", r"\frac{1}{4}"),
+        (r"2\sqrt{3}+1", r"1+2\sqrt{3}"),
+        (r"11(\sqrt{5}+1)", r"11 \sqrt{5} + 11"),
+        (r"2^{10}", r"1024"),
+        (r"(3/5,8/3]", r"\left(\frac{3}{5},\frac{8}{3}\right]"),
+        (r"(-7,16,5)", r"\begin{pmatrix} -7 \\ 16 \\ 5 \end{pmatrix}"),
+        (
+            r"\begin{pmatrix} -\frac{1}{3} \\ \frac{2}{3} \\ \frac{5}{3} \end{pmatrix}",
+            r"\begin{pmatrix} -1/3 \\ 2/3 \\ 5/3 \end{pmatrix}",
+        ),
+        (
+            r"\begin{pmatrix} \frac15 \\ -\frac{18}{5} \end{pmatrix}",
+            r"\begin{pmatrix} 1/5 \\ -18/5 \end{pmatrix}",
+        ),
+        (r"C", r"\text{(C)}"),
+        (r"Evelyn", r"\text{Evelyn}"),
+    ]
+    for pred, gold in equiv_pairs:
+        assert math_answers_equiv_v2(pred, gold), f"Expected equiv: {pred!r} == {gold!r}"
+
+    # Strict false-positive rejections (MUST return False!)
+    non_equiv_pairs = [
+        ("7", "4"),
+        ("1,2", "12"),
+        ("1,2", "1,-2"),
+        (r"\frac{29}{504}", r"\frac{3}{56}"),
+        ("154", "116"),
+        ("13536", "13535"),
+        (r"125^\circ", r"55^\circ"),
+        ("2^{10}", "1023"),
+        (r"(3/5,8/3)", r"\left(\frac{3}{5},\frac{8}{3}\right]"),
+        (r"(-7,16,4)", r"\begin{pmatrix} -7 \\ 16 \\ 5 \end{pmatrix}"),
+        (r"y=-2x+1", r"y = -2x"),
+        ("", "5"),
+        (None, "5"),
+    ]
+    for pred, gold in non_equiv_pairs:
+        assert not math_answers_equiv_v2(pred, gold), f"False positive: {pred!r} != {gold!r}"
+    assert canonicalize_math_latex(r"\begin{pmatrix} 1 \\ 2 \end{pmatrix}") == r"\begin{pmatrix}1\\2\end{pmatrix}"
 
 
 def test_qep_ldlq_argparse_defaults_not_shadowed() -> None:

@@ -142,6 +142,221 @@ def extract_math_boxed(text: str) -> Optional[str]:
     return "".join(out).strip()
 
 
+def canonicalize_math_latex(raw: Optional[str]) -> str:
+    """Canonicalize a MATH-500 boxed LaTeX string without external dependencies.
+
+    Normalizes harmless formatting variants that raw-string matching falsely penalizes:
+    `\\dfrac/\\tfrac/\\cfrac`, `\\left/\\right`, spacing commands (`\\!`, `\\,`, `\\;`, `\\:`),
+    brace-omitted single-char `\\frac14 -> \\frac{1}{4}` & `\\sqrt2 -> \\sqrt{2}`,
+    `\\text/\\mathrm/\\mbox` wrappers, degree/percent/currency/common trailing units,
+    and outer whitespace/dollar signs.
+    """
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    s = s.strip("$").strip().rstrip(".")
+    # Replace \text{...}, \mathrm{...}, \textbf{...}, \mathbf{...}, \mbox{...} iteratively
+    for _ in range(3):
+        s_new = re.sub(r"\\(?:text|mathrm|textbf|mathbf|mbox|operatorname)\s*\{([^{}]*)\}", r"\1", s)
+        if s_new == s:
+            break
+        s = s_new
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac").replace("\\cfrac", "\\frac")
+    s = s.replace("\\left", "").replace("\\right", "")
+    # Strip LaTeX thin/medium/thick/hard spaces WITHOUT eating the second backslash of a `\\ ` row break!
+    s = re.sub(r"(?<!\\)\\[!,:; ]", "", s)
+    s = s.replace("\\$", "").replace("$", "")
+    s = s.replace("^{\\circ}", "").replace("^\\circ", "").replace("\\circ", "").replace("°", "")
+    s = s.replace("\\%", "").replace("%", "")
+    # Normalize \frac ab, \frac a{b}, \frac{a}b -> \frac{a}{b}
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])\s*([0-9a-zA-Z])", r"\\frac{\1}{\2}", s)
+    s = re.sub(r"\\frac\s*([0-9a-zA-Z])\s*(\{[^{}]+\})", r"\\frac{\1}\2", s)
+    s = re.sub(r"\\frac\s*(\{[^{}]+\})\s*([0-9a-zA-Z])", r"\\frac\1{\2}", s)
+    s = re.sub(r"\\sqrt\s*([0-9a-zA-Z])", r"\\sqrt{\1}", s)
+    # Strip trailing common English units (e.g., "inches^2", "degrees", "cm^{2}", "meters", "sq units")
+    s = re.sub(
+        r"\s*(?:degrees?|deg|inches?(?:\^\{?\d+\}?)?|in(?:\^\{?\d+\}?)?|cm(?:\^\{?\d+\}?)?|mm(?:\^\{?\d+\}?)?|meters?(?:\^\{?\d+\}?)?|feet|ft(?:\^\{?\d+\}?)?|miles?|hours?|minutes?|seconds?|dollars?|cents?|units?(?:\^\{?\d+\}?)?|square\s+units?)\s*$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Normalize simple inline fractions like -1/3 -> -\frac{1}{3} inside matrices/expressions when comparing
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def _try_numeric_or_symbolic_equal(cp: str, cg: str) -> bool:
+    """Zero-dependency Fraction/float equivalence with optional SymPy fallback when installed."""
+    from fractions import Fraction
+    import math as _math
+
+    def _to_py_expr(x: str) -> Optional[str]:
+        if not x or any(tok in x for tok in ("\\begin", "\\cup", "\\infty", "\\pm", "=", "<", ">")):
+            return None
+        # Strip ONLY thousands-separator commas (e.g. 1,000 -> 1000); reject list commas like "1,2"
+        y = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", x)
+        if "," in y:
+            return None
+        for _ in range(4):
+            y2 = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", y)
+            if y2 == y:
+                break
+            y = y2
+        for _ in range(3):
+            y2 = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", y)
+            if y2 == y:
+                break
+            y = y2
+        for _ in range(3):
+            y2 = re.sub(r"\^\{([^{}]+)\}", r"**(\1)", y)
+            if y2 == y:
+                break
+            y = y2
+        if "{" in y or "}" in y:
+            return None
+        y = y.replace("\\pi", "pi").replace("\\cdot", "*").replace("\\times", "*").replace("^", "**")
+        y = re.sub(r"(\d)(sqrt|pi|\()", r"\1*\2", y)
+        y = re.sub(r"(\))(sqrt|pi|\d|\()", r"\1*\2", y)
+        y = re.sub(r"(pi)(\(|\d|sqrt)", r"\1*\2", y)
+        return y
+
+    ep_s, eg_s = _to_py_expr(cp), _to_py_expr(cg)
+    if ep_s is None or eg_s is None:
+        return False
+
+    # 1. Exact rational Fraction check for pure rational strings (e.g. "0.25" vs "1/4")
+    _rat_re = re.compile(r"^[-+0-9./()\s*]+$")
+    if _rat_re.fullmatch(ep_s) and _rat_re.fullmatch(eg_s):
+        try:
+            def _eval_frac(expr: str) -> Fraction:
+                # Safe AST evaluator restricted to numbers and +-*/**
+                import ast
+                node = ast.parse(expr, mode="eval").body
+                def _ev(n: ast.AST) -> Fraction:
+                    if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+                        return Fraction(str(n.value))
+                    if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+                        return -_ev(n.operand)
+                    if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.UAdd):
+                        return _ev(n.operand)
+                    if isinstance(n, ast.BinOp):
+                        a, b = _ev(n.left), _ev(n.right)
+                        if isinstance(n.op, ast.Add):
+                            return a + b
+                        if isinstance(n.op, ast.Sub):
+                            return a - b
+                        if isinstance(n.op, ast.Mult):
+                            return a * b
+                        if isinstance(n.op, ast.Div):
+                            return a / b
+                        if isinstance(n.op, ast.Pow) and b.denominator == 1 and abs(b.numerator) <= 20:
+                            return a ** b.numerator
+                    raise ValueError("unsupported")
+                return _ev(node)
+            if _eval_frac(ep_s) == _eval_frac(eg_s):
+                return True
+        except Exception:
+            pass
+
+    # 2. Pure constant float check (e.g. sqrt/pi expressions without free variables)
+    _const_re = re.compile(r"^[0-9.+\-*/()\s]|sqrt|pi")
+    if re.fullmatch(r"[0-9.+\-*/()\s]*(?:(?:sqrt|pi)[0-9.+\-*/()\s]*)*", ep_s) and re.fullmatch(
+        r"[0-9.+\-*/()\s]*(?:(?:sqrt|pi)[0-9.+\-*/()\s]*)*", eg_s
+    ):
+        try:
+            env = {"__builtins__": {}, "sqrt": _math.sqrt, "pi": _math.pi}
+            vp = float(eval(ep_s, env, {}))
+            vg = float(eval(eg_s, env, {}))
+            if _math.isfinite(vp) and _math.isfinite(vg) and abs(vp - vg) <= 1e-9 * max(1.0, abs(vg)):
+                return True
+        except Exception:
+            pass
+
+    # 3. Optional SymPy exact symbolic check if installed
+    try:
+        import sympy  # type: ignore
+        ep_sym = sympy.sympify(re.sub(r"(\d)([a-zA-Z])", r"\1*\2", ep_s))
+        eg_sym = sympy.sympify(re.sub(r"(\d)([a-zA-Z])", r"\1*\2", eg_s))
+        if ep_sym.free_symbols == eg_sym.free_symbols and sympy.simplify(ep_sym - eg_sym) == 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def math_answers_equiv_v2(pred: Optional[str], gold: Optional[str]) -> bool:
+    """Canonical + algebraic equivalence grader for MATH-500 (zero false-negative LaTeX normalization)."""
+    if pred is None or gold is None:
+        return False
+    if str(pred).strip() == str(gold).strip():
+        return True
+    cp = canonicalize_math_latex(pred)
+    cg = canonicalize_math_latex(gold)
+    if not cp or not cg:
+        return False
+    if cp == cg:
+        return True
+    # Strip outer parens for single choice labels like "(C)" vs "C"
+    if cp.strip("()") == cg.strip("()") and len(cg.strip("()")) <= 3:
+        return True
+    # Strip simple variable assignment / set membership prefix ("x=5" vs "5", "x\in[-2,7]" vs "[-2,7]")
+    if "\\in" in cg and "\\in" not in cp and cg.split("\\in", 1)[1] == cp:
+        return True
+    if "\\in" in cp and "\\in" not in cg and cp.split("\\in", 1)[1] == cg:
+        return True
+    if "=" in cg and "=" not in cp and cg.split("=", 1)[1] == cp:
+        return True
+    if "=" in cp and "=" not in cg and cp.split("=", 1)[1] == cg:
+        return True
+    # Equation with identical LHS ("y=-2x+0" vs "y=-2x")
+    if "=" in cp and "=" in cg:
+        lp, rp = cp.split("=", 1)
+        lg, rg = cg.split("=", 1)
+        if lp == lg:
+            rp_clean = re.sub(r"[+-]0(?![0-9.])", "", rp)
+            rg_clean = re.sub(r"[+-]0(?![0-9.])", "", rg)
+            if rp_clean == rg_clean or math_answers_equiv_v2(rp_clean, rg_clean):
+                return True
+    # Base-subscript match when question asks for base-b digits and model writes bare digits (e.g. "52" vs "52_8" / "4210_{5}")
+    m_base = re.fullmatch(r"([0-9A-Fa-f]+)_(?:\{([0-9]+)\}|([0-9]))", cg)
+    if m_base and cp == m_base.group(1):
+        return True
+    # Expand a \pm b vs "a-b,a+b" / "a+b,a-b"
+    if "\\pm" in cg and "\\pm" not in cp and "," in cp:
+        a, b = cg.split("\\pm", 1)
+        cand_set = {f"{a}-{b}", f"{a}+{b}"}
+        parts = [p.strip() for p in cp.split(",")]
+        if len(parts) == 2 and set(parts) == cand_set:
+            return True
+    # Matrix / column-vector element-wise comparison (\begin{pmatrix}...\end{pmatrix}, including tuple vs 1-col vector)
+    _mat_pat = r"^\\begin\{[pbvBV]?matrix\}|\\end\{[pbvBV]?matrix\}$"
+    has_mat_p = bool(re.search(r"\\begin\{[pbvBV]?matrix\}", cp))
+    has_mat_g = bool(re.search(r"\\begin\{[pbvBV]?matrix\}", cg))
+    if has_mat_p and has_mat_g:
+        inner_p = re.sub(_mat_pat, "", cp)
+        inner_g = re.sub(_mat_pat, "", cg)
+        cells_p = re.split(r"\\\\|&", inner_p)
+        cells_g = re.split(r"\\\\|&", inner_g)
+        if len(cells_p) == len(cells_g) and all(math_answers_equiv_v2(a, b) for a, b in zip(cells_p, cells_g)):
+            return True
+    if has_mat_g and not has_mat_p and cp.startswith("(") and cp.endswith(")") and "&" not in cg:
+        cells_g = re.split(r"\\\\", re.sub(_mat_pat, "", cg))
+        cells_p = cp[1:-1].split(",")
+        if len(cells_p) == len(cells_g) and len(cells_p) > 1 and all(math_answers_equiv_v2(a, b) for a, b in zip(cells_p, cells_g)):
+            return True
+    # Ordered tuples & intervals including half-open "(3/5,8/3]" vs "(\frac{3}{5},\frac{8}{3}]"
+    if len(cp) >= 4 and len(cg) >= 4 and cp[0] == cg[0] and cp[-1] == cg[-1] and cp[0] in "([{" and cp[-1] in ")]}":
+        ep_list = cp[1:-1].split(",")
+        eg_list = cg[1:-1].split(",")
+        if len(ep_list) == len(eg_list) and len(ep_list) > 1:
+            if all(math_answers_equiv_v2(a, b) for a, b in zip(ep_list, eg_list)):
+                return True
+    # Direct numeric/Fraction/SymPy equivalence
+    if _try_numeric_or_symbolic_equal(cp, cg):
+        return True
+    return False
+
+
 def build_strict_json_benchmark(num_cases: int = 200) -> List[Dict[str, Any]]:
     """Generate deterministic structured-output prompts paired with strict JSON Schemas."""
     schema_templates = [

@@ -1586,7 +1586,7 @@ def _extract_mc_letter(text: str) -> str:
 
 
 def _extract_mc_letter_v2(text: str) -> str:
-    """Strict case-sensitive MMLU-Pro choice extractor (zero false matches on math vars or English words)."""
+    """Strict case-sensitive MMLU-Pro choice extractor (zero false matches on math vars, English words, or mid-reasoning option discussion)."""
     if not text:
         return ""
     cleaned = re.sub(r"[\*`]+", "", text).strip()
@@ -1599,26 +1599,30 @@ def _extract_mc_letter_v2(text: str) -> str:
     ))
     if m:
         return m[-1].group(1) or m[-1].group(2)
-    # 2. Explicit "Final Answer / The Answer / Answer is/:" with case-sensitive [A-J] + non-letter lookahead
+    # 2. Explicit "Final Answer / The Answer / Answer [is | : | space] [option/choice] X" (catches "Answer G" and "Answer: B.", blocks "answer is approximately")
     m = list(re.finditer(
-        r"(?i:\bfinal\s+answer|\bthe\s+answer|\banswer)\s*(?i:is|:)\s*(?:(?i:option|choice)\s+)?[\(\[\$\s]*([A-J])(?![a-zA-Z])",
+        r"(?i:\bfinal\s+answer|\bthe\s+answer|\banswer)\s*(?:(?i:is)\s+|:\s*|\s+)(?:(?i:option|choice)\s+)?[\(\[\$\s]*([A-J])(?![a-zA-Z])",
         cleaned,
     ))
     if m:
         return m[-1].group(1)
-    # 3. Explicit "option (C)" / "choice (C)" with case-sensitive [A-J] + non-letter lookahead
+    # 3. Explicit concluding choice declaration (NEVER matches mid-reasoning "Option C is 4.5e16 N"!)
     m = list(re.finditer(
-        r"(?i:\boption|\bchoice)\s*(?i:is|:)?\s*[\(\[\$\s]*([A-J])(?![a-zA-Z])",
+        r"(?i:\bcorrect\s+(?:option|choice|letter)|\bselect\s+(?:option|choice)|\bchoose\s+(?:option|choice))\s*(?:(?i:is)\s+|:\s*|\s+)[\(\[\$\s]*([A-J])(?![a-zA-Z])",
         cleaned,
     ))
     if m:
         return m[-1].group(1)
-    # 4. Final standalone [A-J] line (e.g. "B", "(B)", "B.", "B)")
+    # 4. Final line standalone [A-J] or explicit terminal conclusion ("Thus both true: J", "=> D", "option (C)")
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     if lines:
-        m_last = re.fullmatch(r"[\(\[\$]?([A-J])[\)\]\$]?\.?", lines[-1])
+        last_ln = lines[-1]
+        m_last = re.fullmatch(r"[\(\[\$]?([A-J])[\)\]\$]?\.?", last_ln)
         if m_last:
             return m_last.group(1)
+        m_end = re.search(r"(?::|=>|→|(?i:\boption|\bchoice))\s*[\(\[\$]?([A-J])[\)\]\$]?\.?\s*$", last_ln)
+        if m_end:
+            return m_end.group(1)
     return ""
 
 

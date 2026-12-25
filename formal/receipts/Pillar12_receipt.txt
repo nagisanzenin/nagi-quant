@@ -1,0 +1,14 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar12_MasterKL_Saturation_EIV.lean
+=== COMPILE & AXIOM AUDIT ===
+'MasterKLSaturationEIV.theorem12a_eiv_exact_slope_attenuation' depends on axioms: [propext]
+'MasterKLSaturationEIV.theorem12b_eiv_debiased_spd_and_slope' depends on axioms: [propext]
+'MasterKLSaturationEIV.theorem12c_eiv_bias_variance_optimal_alpha' depends on axioms: [propext]
+'MasterKLSaturationEIV.theorem12d_logit_variance_restoration' depends on axioms: [propext]
+'MasterKLSaturationEIV.theorem12e_master_constrained_kl_pareto' depends on axioms: [propext]
+'MasterKLSaturationEIV.theorem12f_kl_to_benchmark_saturation_floor' depends on axioms: [propext]
+'MasterKLSaturationEIV.QField.theorem12g_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'MasterKLSaturationEIV.theorem12h_concrete_e17_master_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

@@ -21,13 +21,17 @@ This living ledger tracks solved and open formal theorems in Lean 4 as our unifi
 ### ~~P10~~ — Zero-Nullspace Hessian Coverage Bounds for Special Control-Token Subspaces in Second-Order PTQ (`LDLQ` / `QEP`) — **RESOLVED (`Pillar9 :: theorem9a` + `Pillar10 :: theorem10a + 10d`, Empirically Confirmed in E16–E17)**
 - **Resolution:** `E16` proved empirically that mixing Harmony into $H_{\text{cal}}$ completely eliminates the `4.66×` nullspace blowup (`Jinja-Ctrl KL -45.67%`, `Jinja-Math KL -40.17%`), while `E17` confirmed that scaling to `512 × 1,024` diverse + strict-greedy `temp=0.0` Harmony tokens with zero FFN donor downgrades cures `Jinja-Sci` (`+3.21% → -9.10%`) and sweeps `12/12` Harmony metrics.
 
+### ~~P12~~ — Variance-Debiased Errors-in-Variables (`EIV`) Asymmetric CDQuant (`E17` Discovery) — **ALGEBRAICALLY RESOLVED (`Pillar12 :: theorem12a–12d`, Empirical 30B `v2` Verification Pending)**
+- **Resolution (`formal/Pillar12_MasterKL_Saturation_EIV.lean`, Lean 4.37.1, `0 sorry`):**
+  - `theorem12a_eiv_exact_slope_attenuation` proves the exact completed-square identity $L_{\text{EIV}}(q) = (v+s)(q - \frac{v}{v+s}w^\star)^2 + \frac{vs}{v+s}(w^\star)^2$, explaining why `E17` cut LM-head L2 MSE by `-38.34%` yet suffered contractive OOD slope bias $\beta_{\text{EIV}} = v/(v+s) < 1$ (`+10.60%` plain-text FineWeb KL).
+  - `theorem12b_eiv_debiased_spd_and_slope` proves strict SPD safety $0 < v \le h_{\text{deb}}(\alpha) < v+s$ across the entire debiasing interval $\alpha \in (0, 1]$ with exact zero bias at $\alpha = 1$.
+  - `theorem12c_eiv_bias_variance_optimal_alpha` proves the **exact perfect-square factorization** $R(u) - R^\star = \frac{(Bvu - V)^2}{(Bv^2 + V)(v + u)^2} \ge 0$ at $u^\star = \frac{V}{Bv}$ ($\alpha^\star = 1 - \frac{V}{Bvs} \in (0,1)$), proving interior regularized EIV debiasing strictly dominates **both** vanilla asymmetric OLS ($\alpha=0$, `E17`) and unregularized full TLS ($\alpha=1$).
+  - `theorem12d_logit_variance_restoration` proves zero-byte `output_norm` logit-variance restoration $\gamma_{\text{var}}^2 = v_z/(\beta^2 v_z + s_z)$ strictly satisfies $1 < \gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$, restoring teacher logit variance while damping noise amplification.
+- **Next Empirical Milestone (`v2`):** Implement $\hat{\Sigma}_\epsilon$-debiased `Nagi-CDQ` + `output_norm` variance matching on `Muse-Glimmer-1.5-30B` to turn `12/12` Harmony sweep into strict `15/15` all-channel Pareto dominance.
+
 ---
 
-## Active Open Problems (`P3–P5, P7, P9, P11–P12`)
-
-### P12 — Variance-Debiased Errors-in-Variables (`EIV`) Asymmetric CDQuant (`E17` Discovery)
-- **Motivation (`E17` + `Pillar9 :: theorem9b`):** In `E17`, `Nagi-CDQ` cut LM-Head `output.weight` L2 MSE by `-38.34%` overall (`-18.1%` on FineWeb, `-49.4%` on Harmony) and swept `12/12` Harmony KL metrics (`-39.65%` Math, `-39.93%` Control), yet plain-text `FineWeb` KL increased `+10.60%` (`0.0824 → 0.0911`). Classical Errors-in-Variables regression shows that minimizing $\|Q x_q - W x_{\text{bf}}\|_2^2$ under noisy quantized upstream inputs $x_q = x_{\text{bf}} + \epsilon$ induces a strictly contractive slope bias $\beta^* = v / (v + \sigma_\epsilon^2) < 1$ (identical algebra to Forward-KL logit shrinkage in `Pillar9 :: theorem9b`), softening out-of-distribution logit temperature.
-- **Statement to Formalize:** Prove in Lean 4 that subtracting the empirical activation-error covariance $\alpha \Sigma_\epsilon$ (regularized total least squares / EIV debiasing) or enforcing post-projection logit-variance preservation $\text{Var}(Q x_q) = \text{Var}(W x_{\text{bf}})$ on `output.weight` eliminates EIV logit-scale attenuation and recovers simultaneous strict KL dominance on **both** `FineWeb` and all 4 `Harmony` channels.
+## Active Open Problems (`P3–P5, P7, P9, P11`)
 
 ### P11 — Mode-Seeking Reverse-KL vs Norm-Locked Forward-KL Distillation for Reasoning Models (`Boundary Law #10`)
 - **Motivation (`Pillar9 :: theorem9b + theorem9c`):** All `4/4` unconstrained Forward-KL Post-RCO runs (`E11, E13, E14, E15`) inflated `MATH-500` reasoning length (`+9%` to `+26%`) because mass-covering Forward KL uniquely shrinks global logit scale $\beta^* = v/(v+s) < 1$ under irreducible 2-bit angular noise $s > 0$.

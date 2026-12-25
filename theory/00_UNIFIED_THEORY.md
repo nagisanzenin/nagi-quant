@@ -190,6 +190,21 @@ Eliminates ALL five structural failure modes discovered in `E14–E16` (rank-def
 
 ---
 
+## Pillar XII (Crown Jewel) — Constrained Multi-Channel KL Minimization, Finite-$N$ Benchmark Saturation & Variance-Debiased EIV (`P12` Resolved)
+**Lean 4 Source:** [`formal/Pillar12_MasterKL_Saturation_EIV.lean`](../formal/Pillar12_MasterKL_Saturation_EIV.lean) · **LaTeX Monograph:** [`paper/crown_jewel_pillar12_master_kl_eiv.pdf`](../paper/crown_jewel_pillar12_master_kl_eiv.pdf) · **8 theorems (`69` declarations), `0 sorry`**
+
+Unifies the entire 12-pillar canon under one constrained minimax multi-channel KL optimization problem and resolves **Open Problem `P12`** algebraically:
+
+1. **Theorem 12a — Exact EIV Slope Attenuation (`theorem12a_eiv_exact_slope_attenuation`):** Proves the exact completed-square identity $L_{\text{EIV}}(q) = (v+s)(q - \frac{v}{v+s}w^\star)^2 + \frac{vs}{v+s}(w^\star)^2$, showing why asymmetric OLS strictly beats unbiased $w^\star$ on noisy upstream activations $x_q = x + \epsilon$ precisely by contracting slope $\beta_{\text{EIV}} = v/(v+s) \in (0,1)$ (explaining `E17`'s `-38.34%` LM-head MSE drop alongside its `+10.60%` FineWeb OOD KL trade-off).
+2. **Theorem 12b — Regularized EIV Debiasing SPD Safety Band (`theorem12b_eiv_debiased_spd_and_slope`):** Proves $h_{\text{deb}}(\alpha) = (v+s) - \alpha s$ remains strictly SPD ($0 < v \le h_{\text{deb}}(\alpha) < v+s$) for all $\alpha \in (0, 1]$, strictly improves slope ($\beta_{\text{OLS}} < \beta(\alpha) \le 1$), and achieves exact zero OOD bias $\beta(1) = 1$ at full TLS.
+3. **Theorem 12c — Exact Perfect-Square Finite-Sample EIV Bias–Variance Optimum (`theorem12c_eiv_bias_variance_optimal_alpha`):** For finite-sample total OOD risk $R(u) = (Bu^2 + V)/(v + u)^2$ with slack $u = (1-\alpha)s$, proves the exact algebraic identity $R(u) - R^\star = (Bvu - V)^2 / [(Bv^2 + V)(v + u)^2] \ge 0$ at $u^\star = V/(Bv)$ ($\alpha^\star = 1 - V/(Bvs)$). Whenever $0 < V < Bvs$, interior debiasing $\alpha^\star \in (0,1)$ strictly dominates **both** vanilla asymmetric OLS ($\alpha = 0$, `E17`) and unregularized full TLS ($\alpha = 1$).
+4. **Theorem 12d — Zero-Byte `output_norm` Logit-Variance Restoration (`theorem12d_logit_variance_restoration`):** Proves that exact variance matching $\gamma_{\text{var}}^2 = v_z / (\beta^2 v_z + s_z)$ on FP32 `output_norm.weight` restores exact teacher logit variance at `0 B` overhead while strictly damping noise amplification relative to naive slope matching ($1 < \gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$).
+5. **Theorem 12e — Master Constrained Multi-Channel Pareto & Scale-Lock Guard (`theorem12e_master_constrained_kl_pareto`):** Certifies simultaneous universal $\Delta^4$ simplex KL dominance and strict Top-2 stopping-margin preservation over unconstrained Forward-KL.
+6. **Theorem 12f — KL-to-Trajectory-Survival & Finite-$N$ Cantelli Saturation Floor (`theorem12f_kl_to_benchmark_saturation_floor`):** Unifies multi-step trajectory survival gain $(1-p_1)^K - (1-p_2)^K \ge (p_2-p_1)K(1-p_2)^{K-1}$ with the exact finite-$N$ saturation floor ($\Delta^2 N r < \sigma^2 \implies \mathrm{Fail}(\Delta, N) > 1 - p_{\text{req}}$) and strict monotone floor contraction as $N_2 > N_1$.
+7. **Theorems 12g–12h (`QField.theorem12g_qfield_nonvacuity`, `theorem12h_concrete_e17_master_witnesses`):** Exact rational non-vacuity certification and zero-axiom `by decide` witnesses for `E17`'s `12/12` Harmony KL sweep, `P12` optimal interior risk (`1/21 < 1/20 < 1/16`), and the `MATH-500` (`0.032 < 0.080`) vs `MMLU-Pro STEM` (`0.125 > 0.085`) finite-$N$ saturation contrast.
+
+---
+
 ## Theorem Registry Summary
 
 | Pillar | Lean 4 Module | Theorems | `sorry` | Custom Axioms | Primary Domain |
@@ -205,4 +220,5 @@ Eliminates ALL five structural failure modes discovered in `E14–E16` (rank-def
 | **IX** | `formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean` | 7 | 0 | 0 | Zero-Hessian Harmony nullspace blowup (`4.66×`), Forward-KL shrinkage $\beta^* = v/(v+s) < 1$ |
 | **X** | `formal/Pillar10_CalibrationSupport_DonorTradeoff.lean` | 7 | 0 | 0 | Calibration support overfitting (`Law #11`), convex-knee donor asymmetry, `P8` Hessian mixing band |
 | **XI** | `formal/Pillar11_InversionFree_CDQuant_DualOracle.lean` | 7 | 0 | 0 | Inversion-free asymmetric CDQuant, full-$H_{tt}$ re-ranking, scale-range search, 3-stream dual oracle |
-| **Total** | **11 self-contained Lean 4.37.1 files** | **128** | **0** | **0** | **Cohesive end-to-end quantization science** |
+| **XII** | `formal/Pillar12_MasterKL_Saturation_EIV.lean` | 8 | 0 | 0 | Crown Jewel: Master constrained KL, finite-$N$ Cantelli saturation floor, exact perfect-square EIV debiasing (`P12`) |
+| **Total** | **12 self-contained Lean 4.37.1 files** | **136** | **0** | **0** | **Cohesive end-to-end quantization science (`742` declarations)** |

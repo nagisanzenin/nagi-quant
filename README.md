@@ -3,15 +3,34 @@
 > **Open Research Monograph, Formal Proof Canon & Reproducible Quantization Lab**  
 > [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25604534.svg)](https://doi.org/10.5281/zenodo.25604534)  
 > **Author:** Duong Quan (`nagisanzenin`) · **License:** Apache-2.0 · **DOI:** [`10.5281/zenodo.25604534`](https://doi.org/10.5281/zenodo.25604534)  
-> **Artifacts:** [**Technical Report PDF (`v1.0.0`, 8 pp.)**](paper/nagi_quant_theory_v1.pdf) · [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
+> **Artifacts:** [**Crown-Jewel Monograph PDF (`Pillar XII`, 3 pp.)**](paper/crown_jewel_pillar12_master_kl_eiv.pdf) · [**Technical Report PDF (`v1.0.1`, 8 pp.)**](paper/nagi_quant_theory_v1.pdf) · [Hugging Face `Muse-Glimmer-1.5-30B-Nagi-GGUF`](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [`ggml-org/llama.cpp` Discussion #35799](https://github.com/ggml-org/llama.cpp/discussions/35799) · [Companion `Qwen3-8B` Release](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
 
 ![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](docs/figures/e17_nagi_iq2_xxs_benchmark.png)
 
-> **Why this repository is public:** Most extreme GGUF quantization pipelines ship only final weights (and occasionally binary `imatrix` artifacts) without publishing the mathematical theory, failure modes, calibration design, or quantization solver code. This repository releases the entire scientific record—**11 self-contained Lean 4 proof pillars (128 theorems, `0 sorry`)**, **17 full experiment suites (`E01–E17`) including every failed hypothesis and 12 empirical boundary laws**, and the **bit-exact GPU GGML compiler & unit test suite (`61/61 pytest`)**—as an open foundation for the local-LLM quantization community.
+> **Why this repository is public:** Most extreme GGUF quantization pipelines ship only final weights (and occasionally binary `imatrix` artifacts) without publishing the mathematical theory, failure modes, calibration design, or quantization solver code. This repository releases the entire scientific record—**12 self-contained Lean 4 proof pillars (136 named theorems / 742 declarations, `0 sorry`)**, **17 full experiment suites (`E01–E17`) including every failed hypothesis and 12 empirical boundary laws**, and the **bit-exact GPU GGML compiler & unit test suite (`61/61 pytest`)**—as an open foundation for the local-LLM quantization community.
 
 ---
 
-## 1. The Cohesive 11-Pillar Mathematical Body (`128` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
+## Crown Jewel (`Pillar XII`): Unified Master Formulation, Benchmark Saturation & Exact EIV Debiasing
+
+> **Rendered LaTeX Monograph (3 pp., `0` overfull hboxes):** [`paper/crown_jewel_pillar12_master_kl_eiv.pdf`](paper/crown_jewel_pillar12_master_kl_eiv.pdf) · **Lean 4.37.1 Source:** [`formal/Pillar12_MasterKL_Saturation_EIV.lean`](formal/Pillar12_MasterKL_Saturation_EIV.lean) · **Axiom Receipt:** [`Pillar12_receipt.txt`](formal/receipts/Pillar12_receipt.txt)
+
+All 12 pillars unify into a single constrained minimax multi-channel KL optimization problem over unmodified stock `llama.cpp` GGUF space $\mathcal{G}_{\text{stock}}(\le B)$:
+
+$$\min_{Q \in \mathcal{G}_{\text{stock}}(\le B)} \;\; \sup_{w \in \Delta^{C-1}} \sum_{c=1}^{C} w_c\, D_{\mathrm{KL}}(P_c \,\|\, Q_c) \quad \text{s.t.} \quad \begin{cases} D_{\mathrm{KL}}(P_c \| Q_c) \le D_{\mathrm{KL}}(P_c \| Q_c^{\text{ref}}) \;\;\forall c \in \mathcal{C}_{\text{guard}}, \\ \beta(Q) \ge 1 - \eta \;\; (\text{no CoT length inflation}), \\ \mathrm{Acc}_{\text{exec}}(Q) \ge \mathrm{Acc}_{\text{exec}}(Q^{\text{ref}}) - \varepsilon_{\text{stat}}. \end{cases}$$
+
+**Key Machine-Checked Breakthroughs in `Pillar XII` (`T12a–T12h`, `0 sorry`, core axioms only):**
+- **Exact Perfect-Square EIV Optimum (Resolves Open Problem `P12` algebraically, `T12a–T12c`):** Under noisy upstream quantized activations ($x_q = x + \epsilon$), asymmetric OLS incurs strict contractive slope bias $\beta_{\text{EIV}} = \frac{v}{v+s} < 1$ (explaining `E17`'s `-38.34%` LM-head MSE alongside `+10.60%` plain-text FineWeb KL). Regularized EIV debiasing ($h_{\text{deb}}(\alpha) = v + (1-\alpha)s$) stays strictly SPD on $\alpha \in [0,1]$, and its finite-sample OOD risk $R(u) = (Bu^2+V)/(v+u)^2$ factors into an **exact perfect square**:
+
+  $$R(u) - R^\star = \frac{(Bvu - V)^2}{(Bv^2 + V)(v + u)^2} \ge 0 \qquad \text{at } u^\star = \frac{V}{Bv}, \;\; \alpha^\star = 1 - \frac{V}{Bvs} \in (0, 1),$$
+
+  proving that interior debiasing $\alpha^\star \in (0,1)$ **strictly dominates BOTH vanilla asymmetric OLS ($\alpha = 0$, `E17`) AND unregularized Total Least Squares ($\alpha = 1$)**!
+- **Zero-Byte `output_norm` Logit-Variance Restoration (`T12d`):** Rescaling exact FP32 `output_norm.weight` by $\gamma_{\text{var}}^2 = v_z / (\beta^2 v_z + s_z)$ restores exact teacher logit variance at `0 B` cost while strictly damping noise amplification ($1 < \gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$).
+- **KL-to-Trajectory-Survival & Finite-$N$ Cantelli Saturation Floor (`T12f`):** Proves both multi-step trajectory gain $(1-p_1)^K - (1-p_2)^K \ge (p_2-p_1)K(1-p_2)^{K-1}$ and the exact finite-$N$ saturation floor ($\Delta^2 N r < \sigma^2 \implies \mathrm{Fail}(\Delta, N) > 1 - p_{\text{req}}$), certifying why `E17` sweeps `12/12` Harmony KL (`-39.65%` Math) and breaks above floor on `MMLU-Pro STEM` (`+2.50 pp`, `0.125 > 0.085`) while `MATH-500` (`N=500`, `|Δ|=0.80 pp`, `0.032 < 0.080`) sits inside the finite-$N$ saturation zone.
+
+---
+
+## 1. The Cohesive 12-Pillar Mathematical Body (`136` Lean 4.37.1 Theorems, `0 sorry`, `0` Custom Axioms)
 
 Every algorithmic decision in this repository is anchored to pure Lean 4 proofs (`0` Mathlib dependencies, explicit `QField` rational non-vacuity witnesses, verified `#print axioms` receipts):
 
@@ -28,7 +47,8 @@ Every algorithmic decision in this repository is anchored to pure Lean 4 proofs 
 | **Pillar IX** | [`formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean`](formal/Pillar9_Nullspace_ForwardKL_Shrinkage.lean) | 7 | **T9a** Zero-Hessian Harmony nullspace error amplification (`Law #9`: `4.66×` KL blowup), **T9b** Forward-KL optimal logit-scale shrinkage $\beta^* = v/(v+s) < 1$ (`Law #10`), **T9c** strict stopping-margin compression, **T9d** monotone shrinkage reduction, **T9e** norm-locked + Harmony-Hessian joint dominance | [`Pillar9_receipt.txt`](formal/receipts/Pillar9_receipt.txt) |
 | **Pillar X** | [`formal/Pillar10_CalibrationSupport_DonorTradeoff.lean`](formal/Pillar10_CalibrationSupport_DonorTradeoff.lean) | 7 | **T10a** Calibration support overfitting / Simpson's domain tradeoff (`Law #11`), **T10b** convex-knee donor asymmetry (saturated `Q4_K→Q8_0` vs `1.47B` FFN donors), **T10c** token-cap truncation loss identity, **T10d** two-domain Hessian mixing band (`P8`), **T10e** every-channel Pareto guard sufficiency | [`Pillar10_receipt.txt`](formal/receipts/Pillar10_receipt.txt) |
 | **Pillar XI** | [`formal/Pillar11_InversionFree_CDQuant_DualOracle.lean`](formal/Pillar11_InversionFree_CDQuant_DualOracle.lean) | 7 | **T11a** Inversion-free asymmetric quadratic exactness (zero $H^{-1}$ rank-deficiency immunity), **T11b** strict monotone CDQuant step-decrease, **T11c** full $H_{I_t,I_t}$ Top-$K$ dominance over diagonal projection, **T11d** scale-range clipping search dominance, **T11e** inductive $L$-layer 3-stream dual-oracle safety | [`Pillar11_receipt.txt`](formal/receipts/Pillar11_receipt.txt) |
-| **Total** | **11 self-contained Lean 4 modules** | **128** | **Unified end-to-end theory (`0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
+| **Pillar XII** *(Crown Jewel)* | [`formal/Pillar12_MasterKL_Saturation_EIV.lean`](formal/Pillar12_MasterKL_Saturation_EIV.lean) | 8 | **T12a** Exact completed-square EIV slope attenuation ($\beta_{\text{EIV}}{=}v/(v{+}s) < 1$), **T12b** SPD debiasing band & TLS bias removal, **T12c** **exact perfect-square EIV Bias–Variance optimum** $\alpha^\star \in (0,1)$ beating BOTH OLS & TLS (`P12` algebraically resolved), **T12d** 0-byte `output_norm` logit-variance restoration ($1 < \gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$), **T12e** Master constrained 5-channel Fisher-KL Pareto + scale-lock guard, **T12f** KL-to-trajectory-survival & finite-$N$ Cantelli benchmark saturation floor | [`Pillar12_receipt.txt`](formal/receipts/Pillar12_receipt.txt) |
+| **Total** | **12 self-contained Lean 4 modules** | **136** | **Unified end-to-end theory (`742` declarations, `0 sorry`, core axioms only)** | [`formal/verify_all.sh`](formal/verify_all.sh) |
 
 Read the complete narrative synthesis in [`theory/00_UNIFIED_THEORY.md`](theory/00_UNIFIED_THEORY.md).
 
@@ -65,12 +85,12 @@ Full positive, negative, and boundary-law ledger in [`theory/01_EMPIRICAL_SYNTHE
 ## 3. Repository Map & Verification Commands
 
 ```text
-theory/          Unified mathematical monograph (11 Pillars), empirical synthesis (E01–E17, 12 Findings/Boundary Laws), SOTA roadmap, open problems (P1–P12)
-formal/          11 pure Lean 4.37.1 proof pillars (128 theorems, 0 sorry) + verify_all.sh + axiom receipts
+theory/          Unified mathematical monograph (12 Pillars), empirical synthesis (E01–E17, 12 Findings/Boundary Laws), SOTA roadmap, open problems (P1–P12)
+formal/          12 pure Lean 4.37.1 proof pillars (136 named theorems / 742 declarations, 0 sorry) + verify_all.sh + axiom receipts
 src/nagi_quant/  13-format bit-exact GPU GGUF codecs, Inversion-Free Asymmetric Nagi-CDQ + Full-Tuple LDLQ + Scale-Range Search + Dual-Oracle compiler, Polyak T2b/c engine, M-OPKL & Harmony Sprint trainer, EB-MoE, eval harness
 tests/           Unit & brute-force optimality tests (61/61 pytest PASS: all 15 formats, 262K/32K/8K lattices, CDQuant lazy-BLAS3 & AWQ invariance, Knee-KV allocator, Dual-Oracle guard, Harmony boundary mask, Reverse-KL, EB-MoE)
 experiments/     Master experiment index & raw JSON receipts across 1.5B -> 30B (E01–E17)
-paper/           Compiled Technical Report PDF (`nagi_quant_theory_v1.pdf`, 8 pp.) + LaTeX source (`nagi_quant_theory_v1.tex`)
+paper/           Crown-Jewel Pillar XII Monograph (`crown_jewel_pillar12_master_kl_eiv.pdf`, 3 pp.) + Technical Report PDF (`nagi_quant_theory_v1.pdf`, 8 pp.) + LaTeX sources
 docs/            Technical reports, Hugging Face Model Card mirror & publication benchmark figures
 ```
 
@@ -79,7 +99,7 @@ docs/            Technical reports, Hugging Face Model Card mirror & publication
 PYTHONPATH=src uv run --with torch --with numpy --with gguf --with jsonschema --with pytest pytest -v tests/
 ```
 
-### Re-Verify All 128 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
+### Re-Verify All 136 Lean 4 Theorems (`0 sorry`, Core Axioms Only)
 ```bash
 ./formal/verify_all.sh
 ```

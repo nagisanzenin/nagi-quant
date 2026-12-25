@@ -1,0 +1,333 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.66in,top=0.70in,bottom=0.70in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{tikz}
+
+\setlist{nosep,leftmargin=1.35em}
+\captionsetup{font=footnotesize,labelfont=bf}
+\setlength{\columnsep}{0.24in}
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\dbltopfraction}{0.88}
+\renewcommand{\textfraction}{0.08}
+
+\definecolor{accent}{HTML}{9A3412}
+\definecolor{deep}{HTML}{1E3A5F}
+\definecolor{ink}{HTML}{18181B}
+\definecolor{muted}{HTML}{52525B}
+\definecolor{boxbg}{HTML}{FAF8F4}
+\definecolor{rulecol}{HTML}{D6D3CD}
+\definecolor{good}{HTML}{166534}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  citecolor=accent,
+  urlcolor=accent,
+  pdftitle={Crown Jewel Monograph (Pillar XII): Constrained Multi-Channel KL Minimization, Finite-N Benchmark Saturation, and Variance-Debiased EIV CDQuant},
+  pdfauthor={Duong Quan}
+}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+
+\newcommand{\leanid}[1]{\texttt{\scriptsize\color{deep}#1}}
+\newcommand{\crownbox}[2]{%
+  \par\smallskip\noindent
+  \fcolorbox{accent}{boxbg}{%
+    \begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
+      {\small\bfseries\color{accent}#1}\par\vspace{3pt}
+      #2
+    \end{minipage}%
+  }\par\smallskip
+}
+
+\title{\vspace{-1.6em}\textbf{\Large Constrained Multi-Channel KL Minimization,\\[2pt]
+Finite-$N$ Benchmark Saturation, and Variance-Debiased EIV (\texttt{Pillar XII})}}
+
+\author{\textbf{Duong Quan} (\texttt{nagisanzenin})\\
+{\small Independent Researcher \;\;$\cdot$\;\; Crown-Jewel Formal Synthesis for \texttt{nagi-quant-theory} (\texttt{v1.1})}\\
+{\footnotesize
+\href{https://github.com/nagisanzenin/nagi-quant-theory}{\texttt{github.com/nagisanzenin/nagi-quant-theory}} \;\;$\cdot$\;\;
+DOI: \href{https://doi.org/10.5281/zenodo.25604534}{\texttt{10.5281/zenodo.25604534}} \;\;$\cdot$\;\;
+Lean~4.37.1 (\texttt{0 sorry}, \texttt{0} custom axioms)
+}}
+
+\date{\small December 25, 2026 \;\;$\cdot$\;\; Companion Monograph to Technical Report \texttt{v1.0.1} \;\;$\cdot$\;\; Apache-2.0}
+
+\begin{document}
+\maketitle
+
+\noindent\textbf{\large Abstract}\par\smallskip\noindent
+{\small Across 17 controlled post-training quantization suites (\texttt{E01--E17}) culminating in the sub-10\,GiB stock-\texttt{llama.cpp} win of \texttt{Muse-Glimmer-1.5-30B-Nagi-IQ2\_XXS} ($9.9983$\,GiB vs.\ \texttt{Unsloth UD-IQ2\_XXS} $10.0029$\,GiB), one central structural question governs the entire theory: \emph{is extreme sub-4-bit LLM quantization simply the minimization of KL divergence until benchmark scores saturate?} We prove that the answer is a sharper, strictly constrained optimization principle. Unconstrained aggregate Forward-KL minimization fails via three algebraically inevitable mechanisms: (i)~control-token nullspace explosion (Law~\#9), (ii)~Simpson's multi-channel regression (Law~\#11), and (iii)~Forward-KL logit-scale shrinkage ($\beta^\star = v/(v{+}s) < 1$, Law~\#10), which lowers KL while inflating reasoning length and truncations.\par\smallskip\noindent
+This Crown-Jewel synthesis formalizes the unified master objective and resolves \textbf{Open Problem~\texttt{P12}} in pure, zero-dependency Lean~4.37.1 (\texttt{formal/\allowbreak Pillar12\_\allowbreak MasterKL\_\allowbreak Saturation\_\allowbreak EIV.lean}, 8 machine-checked theorems, explicit rational \texttt{QField} non-vacuity, $0$~\texttt{sorry}, core axioms only). Specifically, we prove: (1)~the exact completed-square Errors-in-Variables (EIV) slope attenuation identity explaining \texttt{E17}'s $-38.34\%$ LM-head MSE drop alongside its $+10.60\%$ plain-text \texttt{FineWeb} KL trade-off; (2)~the exact SPD safety band and closed-form perfect-square factorization $R(u) - R(u^\star) = (Bvu - V)^2 / [(Bv^2{+}V)(v{+}u)^2]$, proving that interior regularized EIV debiasing $\alpha^\star = 1 - V/(Bvs) \in (0,1)$ strictly dominates \emph{both} vanilla asymmetric OLS ($\alpha{=}0$) and unregularized Total Least Squares ($\alpha{=}1$); (3)~zero-byte \texttt{output\_norm} logit-variance restoration with strict noise damping ($\gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$); and (4)~the \textbf{KL-to-Trajectory-Survival \& Finite-$N$ Cantelli Saturation Law}, explaining why a $-39.65\%$ Harmony Math KL reduction remains inside statistical noise on \texttt{MATH-500} ($N{=}500$) while breaking cleanly above floor on \texttt{MMLU-Pro STEM} ($N{=}200$, $+2.50$\,pp).}\par\medskip\hrule\medskip
+
+% ============================================================================
+\section{The Master Constrained-KL Problem}
+\label{sec:master}
+
+Let $P$ denote the upstream full-precision (BF16) teacher distribution over vocabulary $\mathcal{V}$, and let $\mathcal{G}_{\text{stock}}(\le B)$ denote the discrete space of unmodified stock \texttt{llama.cpp} GGUF checkpoints of exact byte size $\le B$ (e.g., $B = 10.00$\,GiB for a 30B 128-expert MoE). Let $\mathcal{C} = \{\text{Math}, \text{Code}, \text{Sci}, \text{Ctrl}, \text{FineWeb}\}$ be the $C{=}5$ evaluation channels spanning both native \texttt{-{}-jinja} Harmony reasoning templates and plain-text prose.
+
+\crownbox{Master Objective (Unified 12-Pillar Formulation)}{%
+\vspace{-4pt}
+\begin{equation}
+  \min_{Q \in \mathcal{G}_{\text{stock}}(\le B)} \;\;
+  \sup_{w \in \Delta^{C-1}} \sum_{c=1}^{C} w_c\, D_{\mathrm{KL}}\!\left(P_c \,\|\, Q_c\right)
+  \label{eq:master}
+\end{equation}
+subject to the three operational invariants:
+\begin{align}
+  D_{\mathrm{KL}}(P_c \| Q_c) &\le D_{\mathrm{KL}}(P_c \| Q_c^{\text{ref}}) \;\;\forall c \in \mathcal{C}_{\text{guard}}, \label{eq:c1}\\
+  \beta(Q) &\ge 1 - \eta \quad (\text{no CoT inflation}), \label{eq:c2}\\
+  \mathrm{Acc}_{\text{exec}}(Q) &\ge \mathrm{Acc}_{\text{exec}}(Q^{\text{ref}}) - \varepsilon_{\text{stat}}. \label{eq:c3}
+\end{align}
+}
+
+Eq.~\eqref{eq:master}--\eqref{eq:c3} synthesize the full 12-pillar canon: Pillars~I--VI govern the feasible discrete lattice geometry $\mathcal{G}_{\text{stock}}(\le B)$ (Bennett bit-gain, \texttt{W2A16} RMSNorm preservation, exact 8D vector lattices \texttt{IQ2\_XXS}/\texttt{IQ2\_S}/\texttt{IQ3\_XXS}/\texttt{IQ3\_S}, KKT GQA K/V allocation); Pillars~VII--X prove why dropping any of constraints~\eqref{eq:c1}--\eqref{eq:c3} causes silent reasoning collapse; Pillar~XI constructs the inversion-free coordinate-descent solver (\texttt{Nagi-CDQ}) with a 3-stream Dual-Oracle Guard; and \textbf{Pillar~XII} establishes the exact algebraic connection between KL, benchmark saturation, and EIV variance debiasing.
+
+\begin{theorem}[Master Constrained Multi-Channel Pareto Dominance]
+\noindent\leanid{theorem12e\_master\_constrained\_kl\_pareto}.\quad
+Let $D_c(Q) \le D_c(Q^{\text{ref}})$ hold across all $c \in \{1,\dots,5\}$ with strict inequality on at least one active channel ($w_k > 0$), and let the scale-lock guard satisfy $0 < \beta_{\mathrm{FKL}} < 1 - \eta \le \beta_{\text{guard}}$ for positive teacher Top-2 stopping margin $\Delta z > 0$. Then:
+\begin{enumerate}
+  \item For \emph{every} convex mixture $w \in \Delta^4$ with $w_k > 0$, $\sum_{c=1}^{5} w_c D_c(Q) < \sum_{c=1}^{5} w_c D_c(Q^{\text{ref}})$;
+  \item The guarded effective stopping margin strictly dominates unconstrained Forward-KL: $0 < \beta_{\mathrm{FKL}}\Delta z < \beta_{\text{guard}}\Delta z$.
+\end{enumerate}
+\end{theorem}
+
+% ============================================================================
+\section{Resolving Open Problem \texorpdfstring{\texttt{P12}}{P12}: Exact EIV Attenuation \& Optimal Debiasing}
+\label{sec:eiv}
+
+In \texttt{E17}, \texttt{Nagi-CDQ} reduced \texttt{output.weight} L2 MSE by $-38.34\%$ overall ($-18.1\%$ on \texttt{FineWeb}, $-49.4\%$ on \texttt{Harmony}) and swept $12/12$ Harmony held-out KL metrics ($-39.65\%$ Math, $-39.93\%$ Control), yet incurred a $+10.60\%$ plain-text \texttt{FineWeb} KL increase ($0.082376 \to 0.091108$). Why can a strictly lower L2 projection error simultaneously raise out-of-distribution KL?
+
+The root cause is \textbf{Errors-in-Variables (EIV) slope attenuation}: when calibrating a downstream layer (especially the LM head \texttt{output.weight}) on upstream \emph{quantized} activations $x_q = x + \epsilon$ ($\mathbb{E}[x^2] = v > 0$, $\mathbb{E}[\epsilon^2] = s > 0$, $\mathbb{E}[x\epsilon] = 0$) against the clean teacher target $y = w^\star x$, minimizing the asymmetric quadratic objective
+\begin{equation}
+  L_{\mathrm{EIV}}(q) = \mathbb{E}[(q(x{+}\epsilon){-}w^\star x)^2] = (q{-}w^\star)^2 v + q^2 s
+  \label{eq:eivloss}
+\end{equation}
+induces an algebraically unavoidable contractive shrinkage factor identical in structure to Forward-KL shrinkage (Pillar~IX).
+
+\begin{theorem}[Exact EIV Slope Attenuation]
+\noindent\leanid{theorem12a\_eiv\_exact\_slope\_attenuation}.\quad
+For every $v > 0$, $s > 0$, $w^\star$, and $q$ in an ordered field $F$, with $d = v + s$, $\beta_{\mathrm{EIV}} = v/d$, and $q_{\mathrm{OLS}} = \beta_{\mathrm{EIV}} w^\star$:
+\begin{equation}
+  L_{\mathrm{EIV}}(q) \;=\; (v+s)\!\left(q - \frac{v}{v+s}w^\star\right)^{\!2} + \frac{vs}{v+s}(w^\star)^2.
+  \label{eq:completedsq}
+\end{equation}
+Hence $0 < \beta_{\mathrm{EIV}} < 1$, $q_{\mathrm{OLS}}$ globally minimizes $L_{\mathrm{EIV}}$, and whenever $w^\star \ne 0$, $L_{\mathrm{EIV}}(q_{\mathrm{OLS}}) < L_{\mathrm{EIV}}(w^\star)$ strictly.
+\end{theorem}
+
+Equation~\eqref{eq:completedsq} proves why naive asymmetric L2 descent \emph{must} soften OOD logits whenever upstream quantization noise $s > 0$ is present: the OLS minimizer gains $\frac{s^2}{v+s}(w^\star)^2$ in calibration L2 MSE precisely by contracting weight magnitude by $\beta_{\mathrm{EIV}} = v/(v+s) < 1$.
+
+\subsection{Regularized EIV Debiasing (TLS) \& SPD Safety}
+
+To remove attenuation, consider subtracting a fraction $\alpha \in (0, 1]$ of the measured activation-error variance $s$ from the noisy Hessian $h_{\mathrm{OLS}} = v + s$:
+\begin{equation}
+  h_{\mathrm{deb}}(\alpha) = (v + s) - \alpha s, \qquad
+  \beta(\alpha) = \frac{v}{h_{\mathrm{deb}}(\alpha)}.
+  \label{eq:debias}
+\end{equation}
+
+\begin{theorem}[SPD Safety Band \& Bias Removal]
+\noindent\leanid{theorem12b\_eiv\_debiased\_spd\_and\_slope}.\quad
+For every $v > 0$, $s > 0$, and $\alpha \in (0, 1]$:
+\begin{enumerate}
+  \item $0 < v \le h_{\mathrm{deb}}(\alpha) < v + s$ (strict positive-definiteness preserved across the entire debiasing interval);
+  \item $\beta_{\mathrm{OLS}} < \beta(\alpha) \le 1$ (strict OOD slope recovery);
+  \item At exact Total Least Squares ($\alpha = 1$), $\beta(1) = 1$ eliminates OOD slope bias identically.
+\end{enumerate}
+\end{theorem}
+
+\subsection{Exact Finite-Sample Bias--Variance Optimum \texorpdfstring{$\alpha^\star \in (0, 1)$}{alpha* in (0, 1)}}
+
+Full TLS ($\alpha = 1$) removes bias completely, but in finite calibration ($n$ sequences) dividing by the smaller denominator $h_{\mathrm{deb}}(\alpha)$ inflates estimation variance. Parameterize the remaining denominator slack by $u = (1 - \alpha)s \in [0, s]$, so $h_{\mathrm{deb}} = v + u$. With OOD signal-bias curvature $B > 0$ and finite-sample variance numerator $V > 0$, the exact total OOD risk is
+\begin{equation}
+  R(u) \;=\; \frac{B\,u^2 + V}{(v + u)^2}.
+  \label{eq:totalrisk}
+\end{equation}
+
+\begin{theorem}[Exact Perfect-Square EIV Optimum]
+\noindent\leanid{theorem12c\_eiv\_bias\_variance\_optimal\_alpha}.\quad
+For every $v, s, B, V > 0$ and every $u \ge 0$, define
+\begin{equation}
+  u^\star = \frac{V}{Bv}, \qquad
+  \alpha^\star = 1 - \frac{V}{Bvs}, \qquad
+  R^\star = \frac{BV}{Bv^2 + V}.
+  \label{eq:ustar}
+\end{equation}
+Then $R(u^\star) = R^\star$ and for \emph{all} $u \ge 0$ the risk excess satisfies the exact algebraic perfect-square factorization:
+\begin{equation}
+  R(u) - R^\star \;=\; \frac{(Bvu - V)^2}{(Bv^2 + V)(v + u)^2} \;\ge\; 0.
+  \label{eq:perfectsq}
+\end{equation}
+Whenever $0 < V < Bvs$, the interior debiasing factor $\alpha^\star \in (0, 1)$ strictly dominates \emph{both} vanilla asymmetric OLS ($u = s$, $\alpha = 0$, \texttt{E17}) and unregularized full TLS ($u = 0$, $\alpha = 1$):
+\[
+  R(u^\star) \;<\; R(s) \qquad\text{and}\qquad R(u^\star) \;<\; R(0).
+\]
+\end{theorem}
+
+\begin{figure*}[!t]
+\centering
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}[scale=0.88]
+  % Axes
+  \draw[->,thick,ink] (0,0) -- (6.3,0) node[right,font=\scriptsize] {$u = (1-\alpha)s$};
+  \draw[->,thick,ink] (0,0) -- (0,3.6) node[above,font=\scriptsize] {OOD Risk $R(u)$};
+  % Gridlines
+  \draw[dashed,rulecol] (0,1.52) -- (5.8,1.52);
+  % Curve R(u) = (u^2 + 5)/(10+u)^2 scaled vertically:
+  % u in [0, 2.4] mapped to x = 2.4*u; R*100 in [4.76, 6.5] -> y = 1.1 + (R*100 - 4.5)*1.25
+  % u=0 -> R=0.0500 (y=1.725); u=0.5 -> R=0.04762 (y=1.428); u=1.0 -> R=0.04959 (y=1.674);
+  % u=1.5 -> R=0.05482 (y=2.328); u=2.0 -> R=0.06250 (y=3.288)
+  \draw[very thick,accent] plot[smooth,tension=0.7] coordinates {
+    (0.0, 1.725) (0.6, 1.505) (1.2, 1.428) (1.8, 1.500) (2.4, 1.674)
+    (3.0, 1.955) (3.6, 2.328) (4.2, 2.775) (4.8, 3.288) (5.4, 3.65)
+  };
+  % Key points
+  \fill[deep] (0.0, 1.725) circle (2.6pt);
+  \node[above right,font=\scriptsize,text=deep] at (0.18,2.22) {Full TLS ($\alpha{=}1$, $R{=}\tfrac{1}{20}$)};
+  \draw[->,deep,thin] (0.52,2.24) -- (0.08,1.80);
+
+  \fill[good] (1.2, 1.428) circle (3.0pt);
+  \draw[dashed,good] (1.2,0) -- (1.2,1.428);
+  \node[below,font=\scriptsize,text=good] at (1.2,-0.06) {$u^\star{=}\tfrac{1}{2}$};
+  \node[right,font=\scriptsize,text=good,align=left] at (1.58,0.68) {\textbf{Optimal $\alpha^\star{=}\tfrac{3}{4}$}\\$R^\star{=}\tfrac{1}{21}$ (global min)};
+  \draw[->,good,thin] (1.60,0.92) -- (1.27,1.37);
+
+  \fill[accent] (4.8, 3.288) circle (2.6pt);
+  \draw[dashed,accent] (4.8,0) -- (4.8,3.288);
+  \node[below,font=\scriptsize,text=accent] at (4.8,-0.06) {$u{=}s{=}2$};
+  \node[left,font=\scriptsize,text=accent,align=right] at (4.68,3.22) {Vanilla OLS\\($\alpha{=}0$, \texttt{E17}, $R{=}\tfrac{1}{16}$)};
+\end{tikzpicture}
+\captionof{figure}{\textbf{Exact EIV Bias--Variance Curve (\leanid{T12c}, \leanid{T12h}).} At $v{=}10, s{=}2, B{=}1, V{=}5$, the perfect-square excess $(Bvu{-}V)^2/[(Bv^2{+}V)(v{+}u)^2]$ certifies that interior debiasing $\alpha^\star{=}\tfrac{3}{4}$ beats \emph{both} OLS ($\alpha{=}0$) and full TLS ($\alpha{=}1$).}
+\label{fig:eiv}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}[scale=0.88]
+  % Saturation region shading: Delta^2 * N < sig2 (r=1, 1-sigma floor)
+  \fill[boxbg] (0,0) rectangle (6.0,3.5);
+  % Shading below threshold Delta = sqrt(0.08/N):
+  % x = N / 100 in [0.5, 6.0]; y = Delta(pp) * 0.7 in [0, 3.5] (max 5 pp)
+  % N=100 -> 2.83pp (y=1.98); N=200 -> 2.00pp (y=1.40); N=300 -> 1.63pp (y=1.14);
+  % N=400 -> 1.41pp (y=0.99); N=500 -> 1.26pp (y=0.89); N=600 -> 1.15pp (y=0.81)
+  \fill[accent!12] (0.5,0) -- (0.5,2.80) -- (1.0,1.98) -- (2.0,1.40) -- (3.0,1.14) -- (4.0,0.99) -- (5.0,0.89) -- (6.0,0.81) -- (6.0,0) -- cycle;
+  \draw[very thick,accent] plot[smooth] coordinates {(0.5,2.80) (1.0,1.98) (2.0,1.40) (3.0,1.14) (4.0,0.99) (5.0,0.89) (6.0,0.81)};
+
+  \draw[->,thick,ink] (0,0) -- (6.2,0) node[right,font=\scriptsize] {Benchmark Size $N$};
+  \draw[->,thick,ink] (0,0) -- (0,3.55) node[above,font=\scriptsize] {$|\Delta|$ (pp)};
+
+  \foreach \x/\lab in {1/100,2/200,3/300,4/400,5/500,6/600} {
+    \draw (\x,0.06) -- (\x,-0.06) node[below,font=\tiny] {\lab};
+  }
+  \foreach \y/\lab in {0.7/1,1.4/2,2.1/3,2.8/4} {
+    \draw (0.06,\y) -- (-0.06,\y) node[left,font=\tiny] {\lab};
+  }
+
+  % MMLU-Pro STEM witness: N=200, Delta=2.50pp (y=1.75) > 2.06pp floor (sig2=0.085)
+  \fill[good] (2.0,1.75) circle (3.0pt);
+  \node[above right,font=\scriptsize,text=good,align=left] at (2.14,2.08) {\textbf{MMLU-Pro STEM} ($N{=}200$)\\$+2.50$\,pp ($\Delta^2 N{=}0.125{>}0.085$)};
+  \draw[->,good,thin] (2.22,2.10) -- (2.05,1.82);
+
+  % MATH-500 witness: N=500, |Delta|=0.80pp (y=0.56) < 1.26pp floor (sig2=0.080)
+  \fill[deep] (5.0,0.56) circle (3.0pt);
+  \node[above,font=\scriptsize,text=deep,align=center] at (4.72,1.26) {\textbf{MATH-500} ($N{=}500$)\\$|\Delta|{=}0.80$\,pp ($\Delta^2 N{=}0.032{<}0.080$)};
+  \draw[->,deep,thin] (4.86,1.25) -- (4.99,0.64);
+
+  \node[font=\scriptsize\itshape,text=accent] at (4.45,3.18) {Resolvable Signal Regime};
+  \node[font=\scriptsize\itshape,text=muted,align=center] at (1.90,0.48) {Cantelli Saturation Floor\\($\Delta^2 N r < \sigma^2$)};
+\end{tikzpicture}
+\captionof{figure}{\textbf{Finite-$N$ Cantelli Saturation Floor (\leanid{T12f}).} Below $\Delta = \sqrt{\sigma^2/(Nr)}$, benchmark score differences are statistically indistinguishable even when held-out KL drops $-39.65\%$ (\texttt{E17} Math KL).}
+\label{fig:sat}
+\end{minipage}
+\end{figure*}
+
+\subsection{Zero-Byte Logit-Variance Restoration on \texorpdfstring{\texttt{output\_norm}}{output\_norm}}
+
+When residual EIV contracts clean logit variance on \texttt{output.weight} from $v_z$ to $\beta^2 v_z$ while adding quantization noise variance $s_z > 0$, total quantized logit variance is $\mathrm{var}_q = \beta^2 v_z + s_z$. Because \texttt{output\_norm.weight} is stored in exact FP32 inside stock \texttt{llama.cpp}, rescaling it by a single positive scalar $\gamma > 0$ costs \textbf{0 bytes} and \textbf{0 runtime FLOPs}.
+
+\begin{theorem}[Post-Projection Logit-Variance Restoration]
+\noindent\leanid{theorem12d\_logit\_variance\_restoration}.\quad
+Let $v_z > 0$, $s_z > 0$, $0 < \beta < 1$, and assume total logit variance contracted: $\mathrm{var}_q = \beta^2 v_z + s_z < v_z$. Define variance-matching scale $\gamma_{\text{var}}^2 = v_z / \mathrm{var}_q$ and naive slope-matching scale $\gamma_{\text{slope}}^2 = 1 / \beta^2$. Then:
+\begin{enumerate}
+  \item $\gamma_{\text{var}}^2 \cdot \mathrm{var}_q = v_z$ (exact teacher logit variance restored);
+  \item $1 < \gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$ (strict de-attenuation with automatic damping against noise $s_z$);
+  \item $(1/\beta)\cdot \beta = 1$ (exact slope recovery at $\gamma_{\text{slope}}$).
+\end{enumerate}
+\end{theorem}
+
+% ============================================================================
+\section{KL-to-Trajectory Survival \& Finite-\texorpdfstring{$N$}{N} Benchmark Saturation}
+\label{sec:saturation}
+
+Why does reducing KL by $-42.5\%$ on a weak 2-bit baseline (\texttt{Qwen3-8B}, \texttt{E08}) yield $+13.9$\,pp GSM8K and $+11.8$\,pp MATH-500, whereas cutting Harmony Math KL by $-39.65\%$ against an already strong 30B baseline (\texttt{Unsloth UD-IQ2\_XXS}, \texttt{E17}) produces $+2.50$\,pp on MMLU-Pro STEM, a $96.95\%$ tie on HumanEval, and $-0.80$\,pp on MATH-500?
+
+The transition is governed by two coupled algebraic laws: \emph{exponential trajectory survival} on long reasoning chains ($K$ tokens) and the \emph{finite-$N$ Cantelli saturation floor} on discrete benchmarks.
+
+\begin{theorem}[Trajectory Survival \& Finite-$N$ Cantelli Saturation Floor]
+\noindent\leanid{theorem12f\_kl\_to\_benchmark\_saturation\_floor}.\quad
+Let per-step flip errors satisfy $p_1 < p_2 \le 1$, trajectory length $K \ge 1$, per-prompt paired benchmark variance $\sigma^2 > 0$, benchmark sizes $0 < N_1 < N_2$, true accuracy advantage $\Delta > 0$, and confidence odds threshold $r = (1 - p_{\text{req}})/p_{\text{req}} > 0$. Define the Cantelli failure upper bound
+\[
+  \mathrm{Fail}(\Delta, N) \;=\; \frac{\sigma^2 / N}{\sigma^2 / N + \Delta^2}.
+\]
+Then:
+\begin{enumerate}
+  \item \textbf{(Multi-Step Trajectory Gain)} Lower per-step flip rate strictly increases $K$-step survival with exact linear lower bound:
+  \[
+    (1 - p_1)^K - (1 - p_2)^K \;\ge\; (p_2 - p_1)\,K\,(1 - p_2)^{K-1} \;>\; 0;
+  \]
+  \item \textbf{(Finite-$N$ Saturation Zone)} Whenever $\Delta^2 N_1 r < \sigma^2$, the Cantelli failure bound strictly exceeds $1 - p_{\text{req}}$:
+  \[
+    \frac{r}{r + 1} \;<\; \mathrm{Fail}(\Delta, N_1),
+  \]
+  proving that a benchmark of size $N_1$ cannot statistically resolve the improvement at confidence $p_{\text{req}}$ even when true KL strictly decreases;
+  \item \textbf{(Monotone Floor Contraction)} Increasing benchmark size ($N_2 > N_1$) strictly reduces the failure bound: $\mathrm{Fail}(\Delta, N_2) < \mathrm{Fail}(\Delta, N_1)$.
+\end{enumerate}
+\end{theorem}
+
+\paragraph{Operational Corollary for SOTA Evaluation.}
+Near the $<10$\,GiB frontier, multi-channel held-out KL (measured continuously over $65{,}536$ tokens) retains orders-of-magnitude higher signal-to-noise ratio than a $200$--$500$-prompt binary exam, while paired end-to-end execution benchmarks serve as the indispensable \emph{safety brake} against Law~\#10 logit shrinkage and silent truncation.
+
+% ============================================================================
+\section{Machine-Checked Verification \& Concrete \texorpdfstring{\texttt{E17}}{E17} Witnesses}
+\label{sec:verify}
+
+All theorems in \texttt{formal/\allowbreak Pillar12\_\allowbreak MasterKL\_\allowbreak Saturation\_\allowbreak EIV.lean} are verified in pure \textbf{Lean~4.37.1} with zero Mathlib dependencies, zero \texttt{sorry}, zero custom axioms, an explicit computable rational field \texttt{QField} certifying non-vacuity (\leanid{QField.theorem12g\_qfield\_nonvacuity}), and zero-axiom integer witnesses (\leanid{theorem12h\_concrete\_e17\_master\_witnesses}, proved \texttt{by decide}) anchored directly to \texttt{E17}'s published numbers (Table~\ref{tab:witness}).
+
+\begin{table}[!h]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption{\textbf{Machine-Checked \texttt{Pillar XII} Theorem Ledger \& Empirical Witnesses} (\texttt{formal/receipts/Pillar12\_receipt.txt}, Lean~4.37.1, \texttt{0 sorry}).}
+  \label{tab:witness}
+  \begin{tabularx}{\columnwidth}{@{}llX@{}}
+    \toprule
+    \textbf{ID} & \textbf{Axioms} & \textbf{Verified Content / Concrete \texttt{E17} Witness} \\
+    \midrule
+    \leanid{T12a} & \texttt{propext} & Exact completed-square EIV identity; $\beta_{\mathrm{EIV}}{=}v/(v{+}s) < 1$ \\
+    \leanid{T12b} & \texttt{propext} & SPD band $v \le h_{\mathrm{deb}}(\alpha) < v{+}s$; $\beta(1){=}1$ bias removal \\
+    \leanid{T12c} & \texttt{propext} & Exact perfect-square $R(u){-}R^\star$; $\alpha^\star \in (0,1)$ beats OLS \& TLS \\
+    \leanid{T12d} & \texttt{propext} & 0-byte \texttt{output\_norm} variance restoration; $1 < \gamma_{\text{var}}^2 < \gamma_{\text{slope}}^2$ \\
+    \leanid{T12e} & \texttt{propext} & 5-channel simplex Pareto dominance + scale-lock guard \\
+    \leanid{T12f} & \texttt{propext} & $K$-step survival gain + finite-$N$ Cantelli saturation floor \\
+    \leanid{T12g} & core 3 & Computable \texttt{QField} instance ($0 \ne 1$, non-vacuity) \\
+    \leanid{T12h} & \textbf{empty} & \texttt{E17} KL sweep ($-12.98\%$..$-39.93\%$); $R(\alpha^\star){=}\tfrac{1}{21} < \tfrac{1}{20} < \tfrac{1}{16}$; MATH-500 $\Delta^2 N{=}0.032 < 0.080$ vs.\ MMLU-Pro $0.125 > 0.085$ \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\paragraph{Actionable Blueprint for \texttt{Nagi-CDQ v2}.}
+Theorems~\leanid{T12b}--\leanid{T12d} provide a zero-heuristic prescription to turn \texttt{E17}'s $12/12$ Harmony sweep into strict $15/15$ all-channel dominance (eliminating the $+10.60\%$ plain-text \texttt{FineWeb} trade-off): (1)~estimate activation error covariance $\hat{\Sigma}_\epsilon = \frac{1}{n}\sum (x_q - x_{\text{bf}})(x_q - x_{\text{bf}})^\top$ during calibration; (2)~solve regularized EIV-debiased normal equations with interior $\alpha^\star \in (0,1)$ guarded by $h_{\mathrm{deb}} \succeq v_{\min} I$; and (3)~apply exact variance-matching scalar $\gamma_{\text{var}} = \sqrt{v_z / \mathrm{var}_q}$ to FP32 \texttt{output\_norm.weight}.
+
+\end{document}

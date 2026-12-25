@@ -1,5 +1,5 @@
 [project]
-name = "nagi-quant-theory"
+name = "nagi-quant"
 version = "0.6.0"
 description = "Lean 4 machine-checked mathematical theory & experimental laboratory for sub-4-bit flagship LLM quantization."
 requires-python = ">=3.11"

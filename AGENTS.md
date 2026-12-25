@@ -1,4 +1,4 @@
-# Scientific & Engineering Protocol (`nagi-quant-theory`)
+# Scientific & Engineering Protocol (`nagi-quant`)
 
 Every research sprint and coding session inside this repository MUST obey these invariants:
 

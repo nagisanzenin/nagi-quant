@@ -1,4 +1,4 @@
-# `nagi-quant-theory`
+# `nagi-quant`
 
 **Sub-10 GiB 2-Bit Flagship LLM Quantization in Unmodified Stock `llama.cpp` — Open-Source `Nagi-CDQ` Compiler, 136 Lean 4 Proofs & 13 Empirical Boundary Laws**
 
@@ -141,6 +141,6 @@ Released under the [Apache-2.0 License](LICENSE). If you build on the Lean 4 the
   year        = {2026},
   month       = dec,
   doi         = {10.5281/zenodo.25604534},
-  url         = {https://github.com/nagisanzenin/nagi-quant-theory}
+  url         = {https://github.com/nagisanzenin/nagi-quant}
 }
 ```

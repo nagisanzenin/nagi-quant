@@ -10,7 +10,7 @@
 **Author:** Duong Quan (`nagisanzenin`)  
 **Quick Links:** [**Hugging Face Flagship Weights (`<10 GiB`)**](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF) · [**Crown-Jewel Monograph PDF (`Pillar XII`, 3 pp.)**](paper/crown_jewel_pillar12_master_kl_eiv.pdf) · [**Technical Report PDF (`v1.0.1`, 8 pp.)**](paper/nagi_quant_theory_v1.pdf) · [**`llama.cpp` Discussion #35799**](https://github.com/ggml-org/llama.cpp/discussions/35799) · [**`llama.cpp` PR #35810**](https://github.com/ggml-org/llama.cpp/pull/35810) · [**Companion `Qwen3-8B` GGUF**](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF) · [**Research Protocol Skill**](https://github.com/nagisanzenin/formal-empirical-research)
 
-![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS Paired Benchmark Overview](docs/figures/e17_nagi_iq2_xxs_benchmark.png)
+![Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS E18c Zero-Leak Paired Benchmark Overview](docs/figures/e18c_nagi_iq2_xxs_benchmark.png)
 
 > **Why this repository is open:** Most extreme GGUF quantization pipelines ship only final weights without exposing the mathematical theory, calibration recipe, failure modes, or solver code. This repository publishes the complete scientific record under Apache-2.0—**13 self-contained Lean 4 proof pillars (`143` numbered theorems / `1,140` declarations, `0 sorry`, core axioms only)**, **19 full experiment suites (`E01–E18c`) including every negative result and `14` Empirical Boundary Laws**, and the **bit-exact GPU GGML `Nagi-CDQ` compiler (`111/111 pytest PASS`)**.
 

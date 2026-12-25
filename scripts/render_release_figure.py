@@ -152,7 +152,7 @@ def _build_html(data: dict) -> str:
     padding-bottom: 3px;
     font-size: 13.5px;
   }}
-  .leg {{ display: flex; align-items: center; gap: 8px; }}
+  .leg {{ display: flex; align-items: center; gap: 8px; white-space: nowrap; }}
   .sw-n {{ width: 15px; height: 11px; border-radius: 1.5px; background: #C2410C; display: inline-block; }}
   .sw-u {{ width: 15px; height: 11px; border-radius: 1.5px; background: #C7C3B8; display: inline-block; }}
   .leg-n {{ font-weight: 700; color: #18181B; }}
@@ -268,19 +268,19 @@ def _build_html(data: dict) -> str:
 <div class="page">
   <div class="header">
     <div>
-      <h1>Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS</h1>
-      <div class="meta"><strong>9.998 GiB</strong> (&minus;4.8 MiB) &middot; 3.083 BPW &middot; Stock llama.cpp &middot; Full 1,064-prompt greedy eval</div>
+      <h1>{data.get("title", "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS")}</h1>
+      <div class="meta">{data.get("meta_html", "<strong>9.998 GiB</strong> (&minus;4.8 MiB) &middot; 3.083 BPW &middot; Stock llama.cpp &middot; Full 1,064-prompt greedy eval")}</div>
     </div>
     <div class="legend">
-      <span class="leg"><span class="sw-n"></span><span class="leg-n">Nagi IQ2_XXS (9.998 GiB)</span></span>
-      <span class="leg"><span class="sw-u"></span><span class="leg-u">Unsloth UD-IQ2_XXS (10.003 GiB)</span></span>
+      <span class="leg"><span class="sw-n"></span><span class="leg-n">{data.get("legend_nagi", "Nagi IQ2_XXS (9.998 GiB)")}</span></span>
+      <span class="leg"><span class="sw-u"></span><span class="leg-u">{data.get("legend_unsloth", "Unsloth UD-IQ2_XXS (10.003 GiB)")}</span></span>
     </div>
   </div>
 
   <div class="main">
     <div>
       <div class="sec-head">
-        <span class="sec-title">Downstream Accuracy</span>
+        <span class="sec-title">{data.get("left_title", "Downstream Accuracy")}</span>
         <span class="sec-dir">higher is better &uarr;</span>
       </div>
       {"".join(ds_html)}
@@ -291,7 +291,7 @@ def _build_html(data: dict) -> str:
 
     <div>
       <div class="sec-head">
-        <span class="sec-title">Held-Out BF16 Teacher KL (val_64)</span>
+        <span class="sec-title">{data.get("right_title", "Held-Out BF16 Teacher KL (val_64)")}</span>
         <span class="sec-dir">lower is better &darr;</span>
       </div>
       {"".join(kl_html)}
@@ -300,7 +300,7 @@ def _build_html(data: dict) -> str:
   </div>
 
   <div class="footer">
-    <div>56/56 K/V &rarr; Q4_K (0 FFN donors) &middot; CDQuant + LDLQ &middot; verify-logits 3/3 &middot; --jinja reasoning_effort=low</div>
+    <div>{data.get("footer_left", "56/56 K/V &rarr; Q4_K (0 FFN donors) &middot; CDQuant + LDLQ &middot; verify-logits 3/3 &middot; --jinja reasoning_effort=low")}</div>
     <div class="footer-url">huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF</div>
   </div>
 </div>

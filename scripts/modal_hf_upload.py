@@ -46,6 +46,8 @@ def upload_gguf_and_card(
     repo_id: str,
     path_in_repo: str,
     readme_text: str,
+    figure_bytes: bytes = b"",
+    figure_path_in_repo: str = "assets/benchmark_iq2_xxs.png",
 ) -> dict:
     t0 = time.time()
     out = Path("/results") / job
@@ -53,31 +55,30 @@ def upload_gguf_and_card(
         return {"status": "refused", "why": f"/results/{job} exists"}
     out.mkdir(parents=True)
 
-    from huggingface_hub import HfApi
+    from huggingface_hub import CommitOperationAdd, HfApi
 
     tok = os.environ["HF_TOKEN"]
     api = HfApi(token=tok)
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
     src = Path(gguf_vol_path)
     assert src.exists(), f"Missing {src}"
-    api.upload_file(
-        path_or_fileobj=str(src),
-        path_in_repo=path_in_repo,
+    ops = [
+        CommitOperationAdd(path_in_repo=path_in_repo, path_or_fileobj=str(src)),
+        CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme_text.encode("utf-8")),
+    ]
+    if figure_bytes:
+        ops.append(CommitOperationAdd(path_in_repo=figure_path_in_repo, path_or_fileobj=figure_bytes))
+    api.create_commit(
         repo_id=repo_id,
         repo_type="model",
-        commit_message=f"Release {path_in_repo} (Nagi 2-bit GGUF)",
-    )
-    api.upload_file(
-        path_or_fileobj=readme_text.encode("utf-8"),
-        path_in_repo="README.md",
-        repo_id=repo_id,
-        repo_type="model",
-        commit_message="Upload model card and verified benchmark receipts",
+        operations=ops,
+        commit_message=f"Release {path_in_repo} + updated Model Card & benchmark chart (E18c v1.2 Zero-Leak)",
     )
     res = {
         "status": "ok",
         "repo_id": repo_id,
         "path_in_repo": path_in_repo,
+        "uploaded_figure": bool(figure_bytes),
         "bytes": src.stat().st_size,
         "gib": round(src.stat().st_size / (1024**3), 4),
         "wall_s": round(time.time() - t0, 2),
@@ -94,13 +95,18 @@ def main(
     repo_id: str,
     path_in_repo: str,
     readme_file: str,
+    figure_file: str = "",
+    figure_path_in_repo: str = "assets/benchmark_iq2_xxs.png",
 ) -> None:
     readme_text = Path(readme_file).read_text(encoding="utf-8")
+    figure_bytes = Path(figure_file).read_bytes() if figure_file else b""
     res = upload_gguf_and_card.remote(
         job=job,
         gguf_vol_path=gguf_vol_path,
         repo_id=repo_id,
         path_in_repo=path_in_repo,
         readme_text=readme_text,
+        figure_bytes=figure_bytes,
+        figure_path_in_repo=figure_path_in_repo,
     )
     print(json.dumps(res, indent=2), flush=True)

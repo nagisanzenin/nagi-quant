@@ -47,7 +47,7 @@ All benchmarks run identically on **unmodified stock `llama-server`** (`-ngl 999
 ## 2. How `Nagi-CDQ` Works (`0` Format Changes, `~29m` on 1× GPU)
 
 1. **Convex-Knee Bit Allocation (`plan_knee_kv_qtypes`, Pillar X `T10b`):** Upgrades all `56/56` sub-4-bit GQA `attn_k/v` matrices to `Q4_K`, funded purely by `27/27` mid-layer `Q4_K → IQ4_XS` donors—**zero FFN downgrades** and strictly `< 10.00 GiB`.
-2. **Inversion-Free Full-Hessian Asymmetric `CDQuant` (`apex_ldlq.py`, Pillar XI `T11a–T11c`):** Directly minimizes the exact asymmetric quadratic objective $\operatorname{tr}(Q H_{\text{obj}} Q^\top - 2 Q P^\top)$ over native GGML 256-weight super-blocks (`IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_XS`) with lazy BLAS-3 global residual updates and zero $H^{-1}$ matrix inversion—completely immune to rank-deficient Hessians.
+2. **Inversion-Free Full-Hessian Asymmetric `CDQuant` (`apex_ldlq.py`, Pillar XI `T11a–T11c`):** Directly minimizes the exact asymmetric quadratic objective $\mathrm{tr}(Q H_{\mathrm{obj}} Q^\top - 2 Q P^\top)$ over native GGML 256-weight super-blocks (`IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_XS`) with lazy BLAS-3 global residual updates and zero $H^{-1}$ matrix inversion—completely immune to rank-deficient Hessians.
 3. **Full-Tuple LDLQ + 3-Stream Dual-Oracle Guard (`run_apex.py`, Pillar XI `T11e`):** Evaluates every matrix against Unsloth's own clean activation stream across both FineWeb and native `--jinja` Harmony slices, preventing Simpson's-paradox domain regressions.
 4. **Zero-Contamination Diverse + Strict-Greedy `temp=0.0` Calibration:** Eliminates both the Harmony control-token nullspace blowup (`Boundary Law #9`) and `temp=0.6` CoT length inflation (`Boundary Law #11`).
 
@@ -59,7 +59,15 @@ All benchmarks run identically on **unmodified stock `llama-server`** (`-ngl 999
 
 All 12 pillars unify into one constrained minimax multi-channel KL problem over stock `llama.cpp` GGUF space $\mathcal{G}_{\text{stock}}(\le B)$:
 
-$$\min_{Q \in \mathcal{G}_{\text{stock}}(\le B)} \;\; \sup_{w \in \Delta^{C-1}} \sum_{c=1}^{C} w_c\, D_{\mathrm{KL}}(P_c \,\|\, Q_c) \quad \text{s.t.} \quad \begin{cases} D_{\mathrm{KL}}(P_c \| Q_c) \le D_{\mathrm{KL}}(P_c \| Q_c^{\text{ref}}) \;\;\forall c \in \mathcal{C}_{\text{guard}}, \\ \beta(Q) \ge 1 - \eta \;\; (\text{no CoT length inflation}), \\ \mathrm{Acc}_{\text{exec}}(Q) \ge \mathrm{Acc}_{\text{exec}}(Q^{\text{ref}}) - \varepsilon_{\text{stat}}. \end{cases}$$
+$$
+\min_{Q \in \mathcal{G}_{\mathrm{stock}}(\le B)} \;\; \sup_{w \in \Delta^{C-1}} \sum_{c=1}^{C} w_c\, D_{\mathrm{KL}}(P_c \,\Vert\, Q_c)
+\quad \text{s.t.} \quad
+\begin{cases}
+D_{\mathrm{KL}}(P_c \Vert Q_c) \le D_{\mathrm{KL}}(P_c \Vert Q_c^{\mathrm{ref}}) & \forall c \in \mathcal{C}_{\mathrm{guard}}, \\
+\beta(Q) \ge 1 - \eta & (\text{no CoT length inflation}), \\
+\mathrm{Acc}_{\mathrm{exec}}(Q) \ge \mathrm{Acc}_{\mathrm{exec}}(Q^{\mathrm{ref}}) - \varepsilon_{\mathrm{stat}}.
+\end{cases}
+$$
 
 In **`Pillar XII`** (`T12a–T12h`), we prove the **exact perfect-square EIV bias–variance optimum** $R(u)-R^\star = \frac{(Bvu-V)^2}{(Bv^2+V)(v+u)^2} \ge 0$ at $u^\star = V/(Bv)$ (`T12c`), zero-byte `output_norm` variance restoration (`T12d`), and the **finite-$N$ Cantelli benchmark saturation floor** $\Delta^2 N r < \sigma^2 \implies \mathrm{Fail}(\Delta, N) > 1 - p_{\text{req}}$ (`T12f`)—which `E18b` directly confirmed on live 30B hardware.
 
@@ -98,7 +106,7 @@ Every failed branch was isolated to its mathematical root cause instead of disca
 | **7** | **Non-Pareto FineWeb Law** | Beating aggregate KL while losing FineWeb `+13.7%` lost `-1.34 pp` live | Never gate on aggregate KL; enforce per-domain Pareto dominance (`Pillar7 :: T7d`) |
 | **8** | **Harmony Control Covariate Shift** | Plain-text `val_64` missed live `--jinja` template failures (`id >= 200000`) | Evaluate and calibrate directly on exact native chat-template control tokens (`Pillar8`) |
 | **9** | **Harmony Nullspace `4.66×` Blowup** | Plain-text `Stage 3` beat FineWeb `-13.3%` yet exploded **`4.66×`** on `--jinja` | Zero Hessian energy in Harmony control-token subspace (`Pillar9 :: T9a`); cured in `E16/E17` |
-| **10** | **Forward-KL Shrinkage (`4/4` runs)** | `16/16` Harmony KL sweep STILL inflated `MATH` length (`trunc 20/250`) | Forward-KL uniquely forces $\beta^*=v/(v+s)<1$, compressing `<\|end\|>` margins (`Pillar9 :: T9b`) |
+| **10** | **Forward-KL Shrinkage (`4/4` runs)** | `16/16` Harmony KL sweep STILL inflated `MATH` length (`trunc 20/250`) | Forward-KL uniquely forces $\beta^*=v/(v+s)\lt 1$, compressing `<\|end\|>` margins (`Pillar9 :: T9b`) |
 | **11** | **Support Overfit & FFN Donor Raid** | `n_cal=160` + `14` FFN donors (`1.47B` params) dropped `MATH-64` `-4.7 pp` | Use `>=512` diverse + greedy `temp=0.0` seqs & zero FFN downgrades (`Pillar10 :: T10a–b`) |
 | **12** | **`E17` EIV Attenuation Nuance** | `E17` won `87.25%` SOTA & `-38.3%` LM-head MSE, yet FineWeb KL `+10.6%` | Asymmetric L2 on noisy $x_q$ + Bug #1 `-α·λ·I` contraction; diagnosed in `E18a` (`p50` `-10.7%` win, `p99` `+24.4%` spikes) |
 | **13** | **Saturation Wall & Guard Fragmentation** | `E18b` hit `0.0764` KL (beating `10.72 GiB` XS `4/4`), yet `MATH` stayed `78.8%` & `MMLU` dropped `-4.0 pp` | Confirms `Pillar XII :: T12f` saturation floor; rejecting `60/417` mid-layer matrices fragmented autoregressive coherence (`p90 +60 tok`) |

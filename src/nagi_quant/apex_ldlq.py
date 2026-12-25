@@ -38,6 +38,7 @@ from nagi_quant.post_rco_codecs import (
     TYPE_Q5_K,
     TYPE_Q8_0,
     _get_torch_tables,
+    _q4k_scale_min_torch,
     read_gguf_index,
 )
 
@@ -569,17 +570,32 @@ def _proj_unconstrained_chunk(
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
+def _apply_lw_shrinkage_inplace(H_sym: torch.Tensor, shrinkage_eta: float) -> torch.Tensor:
+    """In-place Ledoit-Wolf diagonal-anchored shrinkage (Pillar XIV T14a): H <- (1-eta)*H + eta*diag(diag(H))."""
+    eta = float(shrinkage_eta)
+    assert 0.0 <= eta <= 1.0, f"shrinkage_eta must be in [0.0, 1.0], got {eta}"
+    if eta > 0.0:
+        diag_orig = H_sym.diagonal().clone()
+        H_sym.mul_(1.0 - eta)
+        H_sym.diagonal().copy_(diag_orig)
+    return H_sym
+
+
+@torch.no_grad()
 def prepare_ldlq_cholesky(
     H_in: torch.Tensor,
     bsz: int = 256,
     damp_frac: float = 0.01,
     use_block_order: bool = True,
+    shrinkage_eta: float = 0.0,
 ) -> Dict[str, torch.Tensor]:
     """Factorize H_in ONCE for reuse across all matrices in a norm group & analytic AWQ scaling (U_awq = U * s)!"""
     dev = H_in.device
     K = H_in.shape[0]
     n_blk = K // bsz
     H_sym = 0.5 * (H_in.float() + H_in.float().T)
+    if shrinkage_eta > 0.0:
+        _apply_lw_shrinkage_inplace(H_sym, shrinkage_eta)
     if use_block_order and n_blk > 1:
         diag_blk = H_sym.diagonal().reshape(n_blk, bsz).sum(dim=-1)
         blk_perm = torch.argsort(diag_blk, descending=True)
@@ -667,6 +683,7 @@ def quantize_tensor_ldlq_ggml(
     subblock_ldlq: bool = False,
     precomp: Optional[Dict[str, torch.Tensor]] = None,
     init_iters: int = 2,
+    shrinkage_eta: float = 0.0,
 ) -> Tuple[np.ndarray, torch.Tensor]:
     """Quantize W_in (d_out, d_in) with exact Block-ActOrder Schur-Complement LDLQ into bit-exact GGML bytes.
 
@@ -689,7 +706,9 @@ def quantize_tensor_ldlq_ggml(
         inv_col_perm = precomp["inv_col_perm"]
         U = precomp["U"]
     else:
-        pc = prepare_ldlq_cholesky(H_in, bsz=bsz, damp_frac=damp_frac, use_block_order=use_block_order)
+        pc = prepare_ldlq_cholesky(
+            H_in, bsz=bsz, damp_frac=damp_frac, use_block_order=use_block_order, shrinkage_eta=shrinkage_eta
+        )
         inv_blk_perm = pc["inv_blk_perm"]
         col_perm = pc["col_perm"]
         inv_col_perm = pc["inv_col_perm"]
@@ -1221,6 +1240,7 @@ CDQUANT_SUPPORTED_QTYPES = (
     TYPE_IQ3_XXS,
     TYPE_IQ3_S,
     TYPE_IQ4_XS,
+    TYPE_Q4_K,
 )
 
 
@@ -1242,12 +1262,14 @@ def cdquant_refine_ggml(
     lambda_v: float = 0.0,
     use_exact_weff: bool = True,
     k4: int = 6,
+    shrinkage_eta: float = 0.0,
 ) -> Tuple[np.ndarray, torch.Tensor]:
-    """Inversion-Free Exact Full-Hessian Asymmetric CDQuant Refinement (Lean 4 Pillar XI).
+    """Inversion-Free Exact Full-Hessian Asymmetric CDQuant Refinement (Lean 4 Pillar XI + XIV).
 
     Minimizes the exact asymmetric quadratic reconstruction objective WITHOUT inverting H_q:
         L_asym(Q) = tr(Q H_obj Q^T - 2 Q P^T) + const
-        H_obj = H_sym + lam * I + lambda_v * V_drift
+        H_shrunk = (1 - shrinkage_eta) * H_sym + shrinkage_eta * diag(diag(H_sym))
+        H_obj = H_shrunk + lam * I + lambda_v * V_drift
         P = W_bf @ (H_obj + alpha_asym * (C_cross - H_sym))
     Note: Tikhonov damping lam * I and CMPQ residual-variance damping lambda_v * V_drift are anchored
     strictly at W_bf (zero spurious contraction toward 0!).
@@ -1259,6 +1281,9 @@ def cdquant_refine_ggml(
       - IQ4_XS:  (A) Global-H signed sub-scale ls[0..7] in [-32..31] sweep
                  (B) Exact branchless ZERO-SYNC 16-level KVALUES_IQ4NL codeword qidx[0..255] CDQ
                  (C) Re-polish ls[0..7] & FP16 super-scale d
+      - Q4_K:    (A) Global-H 6-bit (sc, mn) sub-scale sweeps
+                 (B) Exact branchless ZERO-SYNC 4-bit qs nibble [0..15] Hessian-weighted CDQ
+                 (C) Re-polish (sc, mn) & exact float64 2D (d, dmin) KKT polish
     Returns bit-exact `(packed_bytes, Q_refined)` with `0.0` dequantization discrepancy!
     """
     assert k4 >= 2 and k4 % 2 == 0, f"k4 must be an even integer >= 2, got {k4}"
@@ -1275,14 +1300,18 @@ def cdquant_refine_ggml(
     tbl = _get_torch_tables(dev)
 
     H_sym = 0.5 * (H_q.float() + H_q.float().T)
+    need_raw_drift = (C_cross is not None and alpha_asym > 0.0)
+    H_sym_raw = H_sym.clone() if (need_raw_drift and shrinkage_eta > 0.0) else H_sym
+    if shrinkage_eta > 0.0:
+        _apply_lw_shrinkage_inplace(H_sym, shrinkage_eta)
     mean_d = float(H_sym.diagonal().clamp_min(1e-8).mean().item())
     H_obj = H_sym + (damp_frac * mean_d) * torch.eye(K, device=dev, dtype=torch.float32)
     if V_drift is not None and lambda_v > 0.0:
         V_sym = 0.5 * (V_drift.float() + V_drift.float().T)
         H_obj = H_obj + float(lambda_v) * V_sym
-    if C_cross is not None and alpha_asym > 0.0:
+    if need_raw_drift and C_cross is not None:
         # Anchor Tikhonov + CMPQ V_drift strictly at W_bf (zero spurious contraction toward 0!)
-        H_rhs = H_obj + alpha_asym * (C_cross.float() - H_sym)
+        H_rhs = H_obj + alpha_asym * (C_cross.float() - H_sym_raw)
     else:
         H_rhs = H_obj
     h_diag = H_obj.diagonal()
@@ -1293,10 +1322,11 @@ def cdquant_refine_ggml(
     Q_out = torch.empty((M_total, K), device=dev, dtype=torch.float32)
 
     is_iq4 = (qtype_id == TYPE_IQ4_XS)
+    is_q4k = (qtype_id == TYPE_Q4_K)
     H_tt_inv_f32: Optional[torch.Tensor] = None
     p_t_all: Optional[torch.Tensor] = None
     eff_top_k = int(top_k_quad) if top_k_quad is not None else (16 if qtype_id == TYPE_IQ3_S else 32)
-    if not is_iq4:
+    if not is_iq4 and not is_q4k:
         grid = tbl["grids"][qtype_id]
         g2 = grid.square()
         ksigns_pm1 = tbl["ksigns_pm1"]
@@ -1365,13 +1395,204 @@ def cdquant_refine_ggml(
         row_arange = torch.arange(M, device=dev)
         blks_np = raw_blocks_all[r0:r1].reshape(M * n_blk, bbytes)
 
-        d = torch.from_numpy(unpack_super_d(blks_np, qtype_id).copy()).to(dev).reshape(M, n_blk)
         if W_bf_cross is not None and C_cross is not None and alpha_asym > 0.0:
             P = (W_bf[r0:r1].float() @ H_obj) + alpha_asym * (
-                (W_bf_cross[r0:r1].float() @ C_cross.float()) - (W_bf[r0:r1].float() @ H_sym)
+                (W_bf_cross[r0:r1].float() @ C_cross.float()) - (W_bf[r0:r1].float() @ H_sym_raw)
             )
         else:
             P = W_bf[r0:r1].float() @ H_rhs
+
+        if is_q4k:
+            d = torch.from_numpy(np.ascontiguousarray(blks_np[:, 0:2]).view(np.float16).astype(np.float32).reshape(M, n_blk).copy()).to(dev)
+            dmin = torch.from_numpy(np.ascontiguousarray(blks_np[:, 2:4]).view(np.float16).astype(np.float32).reshape(M, n_blk).copy()).to(dev)
+            sc_raw, mn_raw = _q4k_scale_min_torch(torch.from_numpy(blks_np[:, 4:16].copy()).to(dev).to(torch.int32))
+            sc = sc_raw.reshape(M, n_blk, 8)
+            mn = mn_raw.reshape(M, n_blk, 8)
+            qs_b = torch.from_numpy(blks_np[:, 16:144].copy()).to(dev).to(torch.int32).reshape(M * n_blk, 4, 1, 32)
+            Q_u = ((qs_b >> tbl["s04"].reshape(1, 1, 2, 1)) & 0x0F).reshape(M, n_blk, 256).float()
+            # Always initialize Q & R bit-exact from unpacked raw_init bytes (warm-start safe!)
+            Q = (
+                (d.unsqueeze(-1) * sc.repeat_interleave(32, dim=-1)) * Q_u
+                - (dmin.unsqueeze(-1) * mn.repeat_interleave(32, dim=-1))
+            ).reshape(M, K)
+            R = P - Q @ H_obj
+
+            for _ in range(n_passes):
+                for b in blk_order:
+                    c0, c1 = b * 256, (b + 1) * 256
+                    H_bb = H_obj[c0:c1, c0:c1]
+                    h_bb_diag = H_bb.diagonal()
+                    Q_b_start = Q[:, c0:c1].clone()
+                    R_b = R[:, c0:c1].clone()
+                    d_b = d[:, b]
+                    dm_b = dmin[:, b]
+                    valid_d = d_b.abs() > 1e-12
+                    valid_dm = dm_b.abs() > 1e-12
+                    safe_d = torch.where(valid_d, d_b, torch.ones_like(d_b))
+                    safe_dm = torch.where(valid_dm, dm_b, torch.ones_like(dm_b))
+
+                    for s in range(8):
+                        ls0, ls1 = s * 32, (s + 1) * 32
+                        H_ss = H_bb[ls0:ls1, ls0:ls1]
+                        h_row_sum = H_bb[ls0:ls1, :].sum(dim=0)  # (256,)
+                        denom_m = H_ss.sum()
+                        valid_denom_m = denom_m > 1e-14
+
+                        # (A1) 6-bit sub-scale sc[s] in [0..63] sweep
+                        qs = Q_u[:, b, ls0:ls1]
+                        qH = qs @ H_ss
+                        denom_s = (qH * qs).sum(dim=-1)
+                        r_dot_q = (R_b[:, ls0:ls1] * qs).sum(dim=-1)
+                        da_opt = torch.where(denom_s > 1e-14, r_dot_q / denom_s.clamp_min(1e-14), torch.zeros_like(denom_s))
+                        a_old = d_b * sc[:, b, s]
+                        sc_new = torch.where(valid_d, torch.round((a_old + da_opt) / safe_d).clamp(0.0, 63.0), sc[:, b, s])
+                        da = d_b * (sc_new - sc[:, b, s])
+                        dL_s = da.square() * denom_s - 2.0 * da * r_dot_q
+                        acc_s = valid_d & (dL_s < -1e-12)
+                        da_eff = torch.where(acc_s, da, torch.zeros_like(da))
+                        sc[:, b, s] = torch.where(acc_s, sc_new, sc[:, b, s])
+                        dq_s = da_eff[:, None] * qs
+                        Q[:, c0 + ls0 : c0 + ls1].add_(dq_s)
+                        R_b.addmm_(dq_s, H_bb[ls0:ls1, :], alpha=-1.0)
+
+                        # (A2) 6-bit sub-min mn[s] in [0..63] sweep (dq = -dm * 1_s)
+                        r_sum = R_b[:, ls0:ls1].sum(dim=-1)
+                        dm_opt = torch.where(valid_denom_m, -r_sum / denom_m.clamp_min(1e-14), torch.zeros_like(r_sum))
+                        m_old = dm_b * mn[:, b, s]
+                        mn_new = torch.where(valid_dm, torch.round((m_old + dm_opt) / safe_dm).clamp(0.0, 63.0), mn[:, b, s])
+                        dm_chg = dm_b * (mn_new - mn[:, b, s])
+                        dL_m = dm_chg.square() * denom_m + 2.0 * dm_chg * r_sum
+                        acc_m = valid_dm & valid_denom_m & (dL_m < -1e-12)
+                        dm_eff = torch.where(acc_m, dm_chg, torch.zeros_like(dm_chg))
+                        mn[:, b, s] = torch.where(acc_m, mn_new, mn[:, b, s])
+                        Q[:, c0 + ls0 : c0 + ls1].add_(-dm_eff[:, None])
+                        R_b.addr_(dm_eff, h_row_sum, alpha=1.0)
+
+                        # (B) Branchless ZERO-SYNC 4-bit nibble q[ls0..ls1-1] in [0..15] Hessian-weighted CDQ
+                        a_s = d_b * sc[:, b, s]
+                        valid_a = a_s.abs() > 1e-12
+                        inv_a = torch.where(valid_a, 1.0 / torch.where(valid_a, a_s, torch.ones_like(a_s)), torch.zeros_like(a_s))
+                        h_ss_diag = h_bb_diag[ls0:ls1]
+                        valid_h = h_ss_diag > 1e-14
+                        inv_h_ss = torch.where(valid_h, 1.0 / h_ss_diag.clamp_min(1e-14), torch.zeros_like(h_ss_diag))
+                        for k_loc in range(32):
+                            j = ls0 + k_loc
+                            h_jj = h_ss_diag[k_loc]
+                            g_j = R_b[:, j]
+                            q_old_int = Q_u[:, b, j]
+                            q_new_int = torch.round(q_old_int + (g_j * inv_h_ss[k_loc]) * inv_a).clamp(0.0, 15.0)
+                            dq_j = a_s * (q_new_int - q_old_int)
+                            dL_j = dq_j.square() * h_jj - 2.0 * dq_j * g_j
+                            acc_j = valid_a & valid_h[k_loc] & (dL_j < -1e-12)
+                            dq_eff = torch.where(acc_j, dq_j, torch.zeros_like(dq_j))
+                            Q_u[:, b, j] = torch.where(acc_j, q_new_int, q_old_int)
+                            Q[:, c0 + j].add_(dq_eff)
+                            R_b.addr_(dq_eff, H_bb[j], alpha=-1.0)
+
+                        # (C1) Re-polish sc[s] & mn[s] after 4-bit nibble updates
+                        qs2 = Q_u[:, b, ls0:ls1]
+                        qH2 = qs2 @ H_ss
+                        denom_s2 = (qH2 * qs2).sum(dim=-1)
+                        r_dot_q2 = (R_b[:, ls0:ls1] * qs2).sum(dim=-1)
+                        da_opt2 = torch.where(denom_s2 > 1e-14, r_dot_q2 / denom_s2.clamp_min(1e-14), torch.zeros_like(denom_s2))
+                        a_old2 = d_b * sc[:, b, s]
+                        sc_new2 = torch.where(valid_d, torch.round((a_old2 + da_opt2) / safe_d).clamp(0.0, 63.0), sc[:, b, s])
+                        da2 = d_b * (sc_new2 - sc[:, b, s])
+                        dL_s2 = da2.square() * denom_s2 - 2.0 * da2 * r_dot_q2
+                        acc_s2 = valid_d & (dL_s2 < -1e-12)
+                        da_eff2 = torch.where(acc_s2, da2, torch.zeros_like(da2))
+                        sc[:, b, s] = torch.where(acc_s2, sc_new2, sc[:, b, s])
+                        dq_s2 = da_eff2[:, None] * qs2
+                        Q[:, c0 + ls0 : c0 + ls1].add_(dq_s2)
+                        R_b.addmm_(dq_s2, H_bb[ls0:ls1, :], alpha=-1.0)
+
+                        r_sum2 = R_b[:, ls0:ls1].sum(dim=-1)
+                        dm_opt2 = torch.where(valid_denom_m, -r_sum2 / denom_m.clamp_min(1e-14), torch.zeros_like(r_sum2))
+                        m_old2 = dm_b * mn[:, b, s]
+                        mn_new2 = torch.where(valid_dm, torch.round((m_old2 + dm_opt2) / safe_dm).clamp(0.0, 63.0), mn[:, b, s])
+                        dm_chg2 = dm_b * (mn_new2 - mn[:, b, s])
+                        dL_m2 = dm_chg2.square() * denom_m + 2.0 * dm_chg2 * r_sum2
+                        acc_m2 = valid_dm & valid_denom_m & (dL_m2 < -1e-12)
+                        dm_eff2 = torch.where(acc_m2, dm_chg2, torch.zeros_like(dm_chg2))
+                        mn[:, b, s] = torch.where(acc_m2, mn_new2, mn[:, b, s])
+                        Q[:, c0 + ls0 : c0 + ls1].add_(-dm_eff2[:, None])
+                        R_b.addr_(dm_eff2, h_row_sum, alpha=1.0)
+
+                    # (C2) Exact float64 2D (d, dmin) KKT non-negative polish evaluated in FP16 increment form!
+                    U_pos = sc[:, b, :].repeat_interleave(32, dim=-1) * Q_u[:, b, :]
+                    U_neg = -mn[:, b, :].repeat_interleave(32, dim=-1)
+                    H_pos = U_pos @ H_bb
+                    H_neg = U_neg @ H_bb
+                    p11 = (H_pos * U_pos).sum(dim=-1).to(torch.float64)
+                    p22 = (H_neg * U_neg).sum(dim=-1).to(torch.float64)
+                    p12 = (H_pos * U_neg).sum(dim=-1).to(torch.float64)
+                    r_pos = (R_b * U_pos).sum(dim=-1).to(torch.float64)
+                    r_neg = (R_b * U_neg).sum(dim=-1).to(torch.float64)
+                    d0_64 = d_b.to(torch.float64)
+                    m0_64 = dm_b.to(torch.float64)
+                    b1 = r_pos + d0_64 * p11 + m0_64 * p12
+                    b2 = r_neg + d0_64 * p12 + m0_64 * p22
+                    det2 = p11 * p22 - p12.square()
+                    det_ok = det2 > 1e-14 * (p11 * p22).clamp_min(1e-12)
+                    safe_det2 = torch.where(det_ok, det2, torch.ones_like(det2))
+                    d_u = torch.where(det_ok, (p22 * b1 - p12 * b2) / safe_det2, torch.full_like(d0_64, -1.0))
+                    m_u = torch.where(det_ok, (p11 * b2 - p12 * b1) / safe_det2, torch.full_like(m0_64, -1.0))
+                    int_ok = det_ok & (d_u >= 0.0) & (m_u >= 0.0)
+
+                    z64 = torch.zeros_like(d0_64)
+                    d1 = torch.where(p11 > 1e-18, (b1 / p11.clamp_min(1e-18)).clamp(0.0, 65504.0), z64).to(torch.float16).to(torch.float64)
+                    m2 = torch.where(p22 > 1e-18, (b2 / p22.clamp_min(1e-18)).clamp(0.0, 65504.0), z64).to(torch.float16).to(torch.float64)
+                    d3 = d_u.clamp(0.0, 65504.0).to(torch.float16).to(torch.float64)
+                    m3 = m_u.clamp(0.0, 65504.0).to(torch.float16).to(torch.float64)
+                    d_1d = torch.where(p11 > 1e-18, (d0_64 + r_pos / p11.clamp_min(1e-18)).clamp(0.0, 65504.0), d0_64).to(torch.float16).to(torch.float64)
+                    m_1d = torch.where(p22 > 1e-18, (m0_64 + r_neg / p22.clamp_min(1e-18)).clamp(0.0, 65504.0), m0_64).to(torch.float16).to(torch.float64)
+
+                    d_cands = torch.stack([d0_64, z64, d1, z64, d3, d_1d, d0_64], dim=-1)
+                    m_cands = torch.stack([m0_64, z64, z64, m2, m3, m0_64, m_1d], dim=-1)
+                    dd_c = d_cands - d0_64[:, None]
+                    dm_c = m_cands - m0_64[:, None]
+                    dL_c = (
+                        p11[:, None] * dd_c.square()
+                        + 2.0 * p12[:, None] * dd_c * dm_c
+                        + p22[:, None] * dm_c.square()
+                        - 2.0 * r_pos[:, None] * dd_c
+                        - 2.0 * r_neg[:, None] * dm_c
+                    )
+                    # Mask invalid interior candidate (index 4)
+                    dL_c[:, 4] = torch.where(int_ok, dL_c[:, 4], torch.full_like(d0_64, float("inf")))
+                    best_dL, best_k = dL_c.min(dim=-1)
+                    acc_2d = best_dL < -1e-12
+                    d_new = torch.where(acc_2d, d_cands[row_arange, best_k], d0_64).float()
+                    m_new = torch.where(acc_2d, m_cands[row_arange, best_k], m0_64).float()
+                    dd_eff = d_new - d_b
+                    dm_eff = m_new - dm_b
+                    d[:, b] = d_new
+                    dmin[:, b] = m_new
+                    Q[:, c0:c1].add_(dd_eff[:, None] * U_pos + dm_eff[:, None] * U_neg)
+
+                    # ONE exact BLAS-3 global residual update per 256-col super-block!
+                    dQ_blk = Q[:, c0:c1] - Q_b_start
+                    R.addmm_(dQ_blk, H_obj[c0:c1, :], alpha=-1.0)
+
+            Q_exact = (
+                (d.unsqueeze(-1) * sc.repeat_interleave(32, dim=-1)) * Q_u
+                - (dmin.unsqueeze(-1) * mn.repeat_interleave(32, dim=-1))
+            ).reshape(M, K)
+            Q_out[r0:r1] = Q_exact
+            packed_chunks.append(
+                np.ascontiguousarray(
+                    pack_q4_k_bytes(
+                        d.reshape(M * n_blk).cpu().numpy(),
+                        dmin.reshape(M * n_blk).cpu().numpy(),
+                        sc.reshape(M * n_blk, 8).to(torch.uint8).cpu().numpy(),
+                        mn.reshape(M * n_blk, 8).to(torch.uint8).cpu().numpy(),
+                        Q_u.reshape(M * n_blk, 256).to(torch.uint8).cpu().numpy(),
+                    )
+                ).reshape(-1)
+            )
+            continue
+
+        d = torch.from_numpy(unpack_super_d(blks_np, qtype_id).copy()).to(dev).reshape(M, n_blk)
 
         if is_iq4:
             kvals = tbl["kvalues_iq4nl"]

@@ -14,7 +14,7 @@ import subprocess
 import tarfile
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 import modal
 
@@ -811,25 +811,184 @@ def sprint_pooled_eval_v2_h200(
     return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 2820), hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
 
 
+def _results_path(path_or_rel: str) -> str:
+    p = path_or_rel.strip()
+    if p.startswith("/"):
+        return p
+    return f"/results/{p}"
+
+
+@app.function(
+    image=spin_image,
+    cpu=4.0,
+    memory=16384,
+    volumes={"/results": vol},
+    timeout=1200,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_prep_v3_cpu(
+    job: str,
+    bundle_b64: str,
+    fw_docs: int = 1600,
+    fw_skip: int = 3000,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint prep-v3-cpu --out $OUT --cache /results/cache "
+        f"--fw-docs {fw_docs} --fw-skip {fw_skip}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=1050, hw_label="CPU-4c-16G-prep-v3-cpu", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=2700,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_prep_v3_gpu_h200(
+    job: str,
+    bundle_b64: str,
+    cpu_dir: str,
+    cal_seqs: int = 1536,
+    seq_len: int = 1024,
+    val64_dir: str = "sprint_jinja_prep_v2",
+    parallel: int = 64,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint prep-v3-gpu --out $OUT --cpu-dir '{_results_path(cpu_dir)}' "
+        f"--cache /results/cache --val64-dir '{_results_path(val64_dir)}' "
+        f"--cal-seqs {cal_seqs} --seq-len {seq_len} --parallel {parallel}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=2550, hw_label="H200-4c-48G-prep-v3-gpu", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H100",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=1500,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e19_stage2_h100(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    stage2_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf",
+    n_cal: int = 1024,
+    shrinkage_eta: float = 0.28,
+    cdq_passes: int = 2,
+    fw_frac: float = 0.55,
+    work_s: int = 1320,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_apex e19-surgical-s1a --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}' --stage2-gguf '{stage2_gguf}' "
+        f"--dst-name '{dst_name}' --n-cal {n_cal} --shrinkage-eta {shrinkage_eta} "
+        f"--cdq-passes {cdq_passes} --fw-frac {fw_frac} --skip-verify --cache /results/cache"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 1380), hw_label="H100-4c-48G-e19-stage2", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=3000,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e19_stage3_h200(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    s1a_gguf: str,
+    unsloth_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf",
+    val64_dir: str = "sprint_jinja_prep_v2",
+    steps: int = 92,
+    grad_accum: int = 8,
+    micro_bs: int = 2,
+    lr_scale: float = 1.5e-4,
+    lr_norm: float = 4.0e-5,
+    alpha_skew: float = 0.10,
+    rkl_weight: float = 0.35,
+    tau0: float = 0.25,
+    huber_delta: float = 1.0,
+    beta_tail: float = 0.50,
+    lambda_margin: float = 0.20,
+    lambda_beta: float = 0.50,
+    ctrl_weight: float = 2.5,
+    eval_every: int = 23,
+    sweep_seqs: int = 32,
+    skip_smoke: bool = False,
+    work_s: int = 2800,
+) -> Dict[str, object]:
+    extra = " --skip-smoke" if skip_smoke else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint e19-tail-opkl --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}' --src-gguf '{_results_path(s1a_gguf)}' "
+        f"--dst-name '{dst_name}' --cache /results/cache "
+        f"--val64-dir '{_results_path(val64_dir)}' --unsloth-gguf '{unsloth_gguf}' "
+        f"--steps {steps} --grad-accum {grad_accum} --micro-bs {micro_bs} "
+        f"--lr-scale {lr_scale} --lr-norm {lr_norm} --grad-clip 1.0 "
+        f"--alpha-skew {alpha_skew} --rkl-weight {rkl_weight} --tau0 {tau0} "
+        f"--huber-delta {huber_delta} --beta-tail {beta_tail} "
+        f"--lambda-margin {lambda_margin} --margin-cap 2.0 --lambda-beta {lambda_beta} "
+        f"--ctrl-weight {ctrl_weight} --eval-every {eval_every} --sweep-seqs {sweep_seqs}{extra}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 2880), hw_label="H200-4c-48G-e19-stage3", omp_threads=4)
+
+
 @app.local_entrypoint()
 def main(
     action: str,
     job: str,
-    unsloth_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf",
+    unsloth_gguf: Optional[str] = None,
     stage3_gguf: str = "/results/nagi_apex_pareto_v1/stage3/Muse-Glimmer-1.5-30B-Nagi-Apex-Stage3.gguf",
     stage4_gguf: str = "/results/nagi_apex_postrco_v1/Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
     n_math: int = 64,
-    cal_seqs: int = 384,
+    cal_seqs: Optional[int] = None,
     prep_dir: str = "",
     src_gguf: str = "",
-    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf",
-    steps: int = 80,
+    dst_name: Optional[str] = None,
+    steps: Optional[int] = None,
     polish_steps: int = 16,
     ctrl_weight: float = 2.5,
-    rkl_weight: float = 0.0,
+    rkl_weight: Optional[float] = None,
     freeze_output_norm: bool = False,
-    lr_scale: float = 2.0e-4,
-    lr_norm: float = 5.0e-5,
+    lr_scale: Optional[float] = None,
+    lr_norm: Optional[float] = None,
     gguf: str = "",
     shard: str = "math_a",
     tasks: str = "math,json",
@@ -838,7 +997,7 @@ def main(
     mmlu_max_tokens: int = 1024,
     parallel: int = 64,
     unsloth_math: int = 0,
-    work_s: int = 1000,
+    work_s: Optional[int] = None,
     math_start: int = 0,
     math_end: int = 0,
     math_ranges: str = "",
@@ -848,22 +1007,51 @@ def main(
     ctx_size: int = 10240,
     he_max_tokens: int = 8192,
     json_max_tokens: int = 8192,
+    cpu_dir: str = "",
+    fw_docs: int = 1600,
+    fw_skip: int = 3000,
+    seq_len: int = 1024,
+    val64_dir: str = "sprint_jinja_prep_v2",
+    s1a_gguf: str = "",
+    shrinkage_eta: float = 0.28,
+    cdq_passes: int = 2,
+    fw_frac: float = 0.55,
+    grad_accum: int = 8,
+    micro_bs: int = 2,
+    alpha_skew: float = 0.10,
+    tau0: float = 0.25,
+    huber_delta: float = 1.0,
+    beta_tail: float = 0.50,
+    lambda_margin: float = 0.20,
+    lambda_beta: float = 0.50,
+    eval_every: Optional[int] = None,
+    sweep_seqs: int = 32,
+    skip_smoke: bool = False,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
+    default_unsloth_xs = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf"
+    default_unsloth_xxs = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"
+    eff_unsloth_xs = default_unsloth_xs if unsloth_gguf is None else unsloth_gguf
+    eff_work_default = 1000 if work_s is None else work_s
+
     if action == "gate0":
         res = sprint_gate0.remote(
-            job=job, bundle_b64=b64, unsloth_gguf=unsloth_gguf,
+            job=job, bundle_b64=b64, unsloth_gguf=eff_unsloth_xs,
             stage3_gguf=stage3_gguf, stage4_gguf=stage4_gguf, n_math=n_math,
         )
     elif action == "jinja_prep":
-        res = sprint_jinja_prep.remote(job=job, bundle_b64=b64, cal_seqs=cal_seqs)
+        res = sprint_jinja_prep.remote(job=job, bundle_b64=b64, cal_seqs=(384 if cal_seqs is None else cal_seqs))
     elif action == "jinja_postrco":
         res = sprint_jinja_postrco.remote(
             job=job, bundle_b64=b64, prep_dir=prep_dir, src_gguf=src_gguf,
-            dst_name=dst_name, steps=steps, polish_steps=polish_steps, ctrl_weight=ctrl_weight,
-            rkl_weight=rkl_weight, freeze_output_norm=freeze_output_norm,
-            lr_scale=lr_scale, lr_norm=lr_norm,
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-Apex-IQ2_XS.gguf"),
+            steps=(80 if steps is None else steps),
+            polish_steps=polish_steps, ctrl_weight=ctrl_weight,
+            rkl_weight=(0.0 if rkl_weight is None else rkl_weight),
+            freeze_output_norm=freeze_output_norm,
+            lr_scale=(2.0e-4 if lr_scale is None else lr_scale),
+            lr_norm=(5.0e-5 if lr_norm is None else lr_norm),
         )
     elif action == "eval_shard":
         ws = 480 if shard in ("math500", "math_tail") else (420 if shard == "he_mmlu_json" else 360)
@@ -873,67 +1061,68 @@ def main(
             job=job, bundle_b64=b64, gguf=gguf, prep_dir=(prep_dir or "sprint_jinja_prep_v2"), n_math=n_math,
         )
     elif action == "eval_a100":
-        u_path = "" if unsloth_gguf == "none" else unsloth_gguf
+        u_path = "" if eff_unsloth_xs == "none" else eff_unsloth_xs
         res = sprint_eval_a100.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
             n_math=n_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
             math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
         )
     elif action == "eval_a80":
-        u_path = "" if unsloth_gguf == "none" else unsloth_gguf
+        u_path = "" if eff_unsloth_xs == "none" else eff_unsloth_xs
         res = sprint_eval_a80.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
             n_math=n_math, unsloth_math=unsloth_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
             parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
-            work_s=work_s,
+            work_s=eff_work_default,
         )
     elif action == "eval_a80_fast":
         res = sprint_eval_a80_fast.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
             parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
-            work_s=min(work_s, 540),
+            work_s=min(eff_work_default, 540),
         )
     elif action == "eval_a80_950":
         res = sprint_eval_a80_950.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
             parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
-            work_s=min(work_s, 900),
+            work_s=min(eff_work_default, 900),
         )
     elif action == "eval_h200_600":
-        u_path = "" if unsloth_gguf == "none" else unsloth_gguf
+        u_path = "" if eff_unsloth_xs == "none" else eff_unsloth_xs
         res = sprint_eval_h200_600.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path, tasks=tasks, unsloth_tasks=unsloth_tasks,
             math_start=math_start, math_end=math_end, math_ranges=math_ranges, parallel=parallel,
-            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens, work_s=min(work_s, 540),
+            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens, work_s=min(eff_work_default, 540),
         )
     elif action == "eval_h200_660":
         res = sprint_eval_h200_660.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, tasks=tasks,
             math_start=math_start, math_end=(math_end or n_math), math_ranges=math_ranges, parallel=parallel,
             math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
-            work_s=min(work_s, 600),
+            work_s=min(eff_work_default, 600),
         )
     elif action == "eval_h200_720":
         res = sprint_eval_h200_720.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, tasks=tasks,
             math_start=math_start, math_end=math_end, parallel=parallel,
             math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
-            work_s=min(work_s, 660),
+            work_s=min(eff_work_default, 660),
         )
     elif action == "probe_xxs":
         res = sprint_probe_xxs.remote(job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"), n_math=n_math)
     elif action == "harmony_stage3":
         res = sprint_harmony_stage3.remote(
             job=job, bundle_b64=b64, prep_dir=(prep_dir or "sprint_jinja_prep_v2"),
-            stage2_gguf=src_gguf, dst_name=dst_name, eval_math=n_math,
+            stage2_gguf=src_gguf, dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf"), eval_math=n_math,
         )
     elif action == "prep_cdq_1m":
-        res = sprint_prep_cdq_1m.remote(job=job, bundle_b64=b64, cal_seqs=cal_seqs)
+        res = sprint_prep_cdq_1m.remote(job=job, bundle_b64=b64, cal_seqs=(768 if cal_seqs is None else cal_seqs))
     elif action == "compile_cdq_xxs":
         res = sprint_compile_cdq_xxs.remote(
             job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v1"),
-            stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
-            dst_name=dst_name, n_cal=cal_seqs,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf"),
+            n_cal=(512 if cal_seqs is None else cal_seqs),
         )
     elif action == "probe_e18a":
         res = sprint_probe_e18a.remote(
@@ -941,13 +1130,11 @@ def main(
             nagi_gguf=(gguf or "/results/compile_cdq_xxs_v5/Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf"),
         )
     elif action == "compile_cdq_v2_h100":
-        eff_dst = dst_name if (dst_name and "Apex-IQ2_XS" not in dst_name) else "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-v2.gguf"
-        eff_cal = cal_seqs if cal_seqs != 384 else 512
         res = sprint_compile_cdq_v2_h100.remote(
             job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v2"),
-            stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
-            dst_name=eff_dst,
-            n_cal=eff_cal,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-v2.gguf"),
+            n_cal=(512 if cal_seqs is None else cal_seqs),
         )
     elif action == "eval_v2_single_h200":
         eff_tasks = tasks if (tasks and tasks != "math,json") else "he,mmlu,json,math"
@@ -959,13 +1146,11 @@ def main(
             mmlu_max_tokens=(mmlu_max_tokens or 1024),
         )
     elif action == "compile_e18c_h100":
-        eff_dst = dst_name if (dst_name and "Apex-IQ2_XS" not in dst_name) else "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e18c.gguf"
-        eff_cal = cal_seqs if cal_seqs != 384 else 512
         res = sprint_compile_e18c_h100.remote(
             job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v2"),
-            stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
-            dst_name=eff_dst,
-            n_cal=eff_cal,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e18c.gguf"),
+            n_cal=(512 if cal_seqs is None else cal_seqs),
         )
     elif action == "pooled_eval_v2_h200":
         eff_tasks = tasks if (tasks and tasks != "math,json") else "math,mmlu,he,json"
@@ -978,7 +1163,57 @@ def main(
             ctx_size=ctx_size, math_max_tokens=eff_math_tok, mmlu_max_tokens=eff_mmlu_tok,
             he_max_tokens=he_max_tokens, json_max_tokens=json_max_tokens,
             tasks=eff_tasks, n_samples=n_samples, temperature=temperature, top_p=top_p, top_k=eff_top_k,
-            work_s=(work_s if work_s != 1000 else 2600),
+            work_s=(2600 if work_s is None else work_s),
+        )
+    elif action == "prep_v3_cpu":
+        res = sprint_prep_v3_cpu.remote(
+            job=job, bundle_b64=b64, fw_docs=fw_docs, fw_skip=fw_skip,
+        )
+    elif action == "prep_v3_gpu_h200":
+        eff_cpu_dir = (cpu_dir or prep_dir).strip()
+        if not eff_cpu_dir:
+            raise ValueError("--cpu-dir (or --prep-dir) must be non-empty for action='prep_v3_gpu_h200'")
+        res = sprint_prep_v3_gpu_h200.remote(
+            job=job, bundle_b64=b64, cpu_dir=eff_cpu_dir,
+            cal_seqs=(1536 if cal_seqs is None else cal_seqs),
+            seq_len=seq_len, val64_dir=val64_dir, parallel=(parallel or 64),
+        )
+    elif action == "e19_stage2_h100":
+        eff_prep = prep_dir.strip()
+        if not eff_prep:
+            raise ValueError("--prep-dir must be non-empty for action='e19_stage2_h100'")
+        res = sprint_e19_stage2_h100.remote(
+            job=job, bundle_b64=b64, prep_dir=eff_prep,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf"),
+            n_cal=(1024 if cal_seqs is None else cal_seqs),
+            shrinkage_eta=shrinkage_eta, cdq_passes=cdq_passes, fw_frac=fw_frac,
+            work_s=(1320 if work_s is None else work_s),
+        )
+    elif action == "e19_stage3_h200":
+        eff_prep = prep_dir.strip()
+        eff_s1a = (s1a_gguf or src_gguf).strip()
+        if not eff_prep:
+            raise ValueError("--prep-dir must be non-empty for action='e19_stage3_h200'")
+        if not eff_s1a:
+            raise ValueError("--s1a-gguf must be non-empty for action='e19_stage3_h200'")
+        res = sprint_e19_stage3_h200.remote(
+            job=job, bundle_b64=b64, prep_dir=eff_prep, s1a_gguf=eff_s1a,
+            unsloth_gguf=(default_unsloth_xxs if unsloth_gguf is None else unsloth_gguf),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf"),
+            val64_dir=val64_dir,
+            steps=(92 if steps is None else steps),
+            grad_accum=grad_accum, micro_bs=micro_bs,
+            lr_scale=(1.5e-4 if lr_scale is None else lr_scale),
+            lr_norm=(4.0e-5 if lr_norm is None else lr_norm),
+            alpha_skew=alpha_skew,
+            rkl_weight=(0.35 if rkl_weight is None else rkl_weight),
+            tau0=tau0, huber_delta=huber_delta, beta_tail=beta_tail,
+            lambda_margin=lambda_margin, lambda_beta=lambda_beta,
+            ctrl_weight=ctrl_weight,
+            eval_every=(23 if eval_every is None else eval_every),
+            sweep_seqs=sweep_seqs, skip_smoke=skip_smoke,
+            work_s=(2800 if work_s is None else work_s),
         )
     else:
         raise ValueError(f"Unknown action: {action}")

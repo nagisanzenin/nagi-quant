@@ -2561,11 +2561,12 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
 
     # Build selected prompts ordered longest-first: MATH-500 -> MMLU-200 -> HE-164 -> JSON-200
     letters = "ABCDEFGHIJ"
+    uni_max = getattr(args, "max_tokens", None)
     task_max_tokens = {
-        "math": int(getattr(args, "math_max_tokens", 4096)),
-        "mmlu": int(getattr(args, "mmlu_max_tokens", 3072)),
-        "he": int(getattr(args, "he_max_tokens", 2048)),
-        "json": int(getattr(args, "json_max_tokens", 1024)),
+        "math": int(uni_max if uni_max is not None else getattr(args, "math_max_tokens", 8192)),
+        "mmlu": int(uni_max if uni_max is not None else getattr(args, "mmlu_max_tokens", 8192)),
+        "he": int(uni_max if uni_max is not None else getattr(args, "he_max_tokens", 8192)),
+        "json": int(uni_max if uni_max is not None else getattr(args, "json_max_tokens", 8192)),
     }
     base_jobs: List[Tuple[str, int, str, int]] = []
     if "math" in selected_tasks:
@@ -3044,13 +3045,14 @@ def main() -> None:
     p9.add_argument("--out", required=True)
     p9.add_argument("--cache", default="/results/cache")
     p9.add_argument("--gguf", required=True)
-    p9.add_argument("--parallel", type=int, default=64)
+    p9.add_argument("--parallel", type=int, default=96)
     p9.add_argument("--threads-http", type=int, default=16)
-    p9.add_argument("--ctx-size", type=int, default=6144)
-    p9.add_argument("--math-max-tokens", type=int, default=4096)
-    p9.add_argument("--mmlu-max-tokens", type=int, default=3072)
-    p9.add_argument("--he-max-tokens", type=int, default=2048)
-    p9.add_argument("--json-max-tokens", type=int, default=1024)
+    p9.add_argument("--ctx-size", type=int, default=10240)
+    p9.add_argument("--max-tokens", type=int, default=None, help="Uniform max_tokens override for all tasks")
+    p9.add_argument("--math-max-tokens", type=int, default=8192)
+    p9.add_argument("--mmlu-max-tokens", type=int, default=8192)
+    p9.add_argument("--he-max-tokens", type=int, default=8192)
+    p9.add_argument("--json-max-tokens", type=int, default=8192)
     p9.add_argument("--tasks", default="math,mmlu,he,json")
     p9.add_argument("--n-samples", type=int, default=1)
     p9.add_argument("--temperature", type=float, default=0.0)

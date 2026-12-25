@@ -772,7 +772,7 @@ def sprint_compile_e18c_h100(
     cpu=2.0,
     memory=24576,
     volumes={"/results": vol},
-    timeout=2100,
+    timeout=3000,
     startup_timeout=45,
     retries=0,
     max_containers=1,
@@ -785,20 +785,20 @@ def sprint_pooled_eval_v2_h200(
     job: str,
     bundle_b64: str,
     gguf: str,
-    parallel: int = 64,
+    parallel: int = 96,
     threads_http: int = 16,
-    ctx_size: int = 6144,
-    math_max_tokens: int = 4096,
-    mmlu_max_tokens: int = 3072,
-    he_max_tokens: int = 2048,
-    json_max_tokens: int = 1024,
+    ctx_size: int = 10240,
+    math_max_tokens: int = 8192,
+    mmlu_max_tokens: int = 8192,
+    he_max_tokens: int = 8192,
+    json_max_tokens: int = 8192,
     tasks: str = "math,mmlu,he,json",
     n_samples: int = 1,
     temperature: float = 0.0,
     top_p: float = 1.0,
     top_k: int = 1,
     reasoning_effort: str = "low",
-    work_s: int = 1920,
+    work_s: int = 2600,
 ) -> Dict[str, object]:
     cmd = (
         f"python -m nagi_quant.run_sprint pooled-eval-v2 --out $OUT --cache /results/cache "
@@ -808,7 +808,7 @@ def sprint_pooled_eval_v2_h200(
         f"--tasks '{tasks}' --n-samples {n_samples} --temperature {temperature} --top-p {top_p} --top-k {top_k} "
         f"--reasoning-effort '{reasoning_effort}'"
     )
-    return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 1980), hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
+    return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 2820), hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
 
 
 @app.local_entrypoint()
@@ -845,9 +845,9 @@ def main(
     n_samples: int = 1,
     temperature: float = 0.0,
     top_p: float = 1.0,
-    ctx_size: int = 6144,
-    he_max_tokens: int = 2048,
-    json_max_tokens: int = 1024,
+    ctx_size: int = 10240,
+    he_max_tokens: int = 8192,
+    json_max_tokens: int = 8192,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
@@ -969,15 +969,16 @@ def main(
         )
     elif action == "pooled_eval_v2_h200":
         eff_tasks = tasks if (tasks and tasks != "math,json") else "math,mmlu,he,json"
-        eff_math_tok = math_max_tokens if math_max_tokens != 2048 else 4096
-        eff_mmlu_tok = mmlu_max_tokens if mmlu_max_tokens != 1024 else 3072
+        eff_par = parallel if parallel != 64 else 96
+        eff_math_tok = math_max_tokens if math_max_tokens != 2048 else 8192
+        eff_mmlu_tok = mmlu_max_tokens if mmlu_max_tokens != 1024 else 8192
         eff_top_k = 1 if temperature == 0.0 else 40
         res = sprint_pooled_eval_v2_h200.remote(
-            job=job, bundle_b64=b64, gguf=gguf, parallel=parallel, threads_http=16,
+            job=job, bundle_b64=b64, gguf=gguf, parallel=eff_par, threads_http=16,
             ctx_size=ctx_size, math_max_tokens=eff_math_tok, mmlu_max_tokens=eff_mmlu_tok,
             he_max_tokens=he_max_tokens, json_max_tokens=json_max_tokens,
             tasks=eff_tasks, n_samples=n_samples, temperature=temperature, top_p=top_p, top_k=eff_top_k,
-            work_s=(work_s if work_s != 1000 else 1920),
+            work_s=(work_s if work_s != 1000 else 2600),
         )
     else:
         raise ValueError(f"Unknown action: {action}")

@@ -1,0 +1,69 @@
+{
+  "id": "E18c",
+  "status": "COMPLETED_RELEASED",
+  "title": "Nagi-CDQ v1.2 Zero-Leak Clean Flagship (Block-Newton Schur CDQ + Deployed-Stream Fallback + Surgical 5.83 MiB Reallocation)",
+  "credit": "Reported-by: Chris (@scientist42-lab), GitHub Issue #1 (val_24 subset val_64 & counterfactual hv_u fallback)",
+  "hypothesis": "Replacing biased diagonal proxy w_eff=c_t/h_t with exact FP64 Block-Newton w_eff=c_t@H_tt^{-1} weighted by Schur precision p_t=1/diag(H_tt^{-1}) (Pillar XIII T13a-T13c), hardening FP16 NaN/KKT faces, enabling sb32=False on Q4_K/IQ4_XS (-37% K/V MSE), surgically upgrading blk.{0,1,3}.attn_q + blk.3.attn_k under 10.0000 GiB, fixing deployed-stream hv_q fallback + FFN-atomic rollback (T13d), and enforcing boilerplate-aware 100% zero-leak cal/guard/val splitting eliminate E18b fragmentation & Issue #1 contamination while beating Unsloth UD-IQ2_XXS on both zero-leak val_64 KL and live 1,064-prompt execution.",
+  "formal_proof": "formal/Pillar13_SchurCDQ_DeployedOracle_ZeroLeak.lean (13/13 Pillars verified, 0 sorry, 0 custom axioms)",
+  "budget_usd_cap": 6.5,
+  "actual_cost_usd": {
+    "compile_e18c_v1_canary_reconciled": 0.3015,
+    "compile_e18c_v2_h100_reconciled": 3.5063,
+    "eval_e18c_v1_h200_estimated": 1.24,
+    "hf_upload_cpu_estimated": 0.01,
+    "total_estimated_usd": 5.06
+  },
+  "results": {
+    "bytes": 10737264352,
+    "gib": 9.9999,
+    "file_type": 19,
+    "wins": "416/417",
+    "iq4xs_wins": "32/32",
+    "ffn_atomic_rollbacks": 0,
+    "verify_logits": "3/3 (max_lp_diff=0.0045)",
+    "zero_leak_split": {
+      "n_dropped_leak": 54,
+      "n_boilerplate_8grams": 210,
+      "n_clean_real_harmony": 83,
+      "n_guard_real_harmony": 12
+    },
+    "val64_zero_leak": {
+      "overall_kl": 0.080602,
+      "overall_kl_drop_vs_unsloth_pct": -14.56,
+      "overall_margin": 0.416147,
+      "overall_flip_pct": 9.72,
+      "fineweb_kl": 0.085688,
+      "fineweb_p99": 1.044379,
+      "fineweb_max": 9.3305,
+      "jinja_math_kl": 0.041879,
+      "jinja_math_flip_pct": 5.755,
+      "jinja_code_kl": 0.083769,
+      "jinja_sci_kl": 0.119532,
+      "jinja_ctrl_kl": 0.144488,
+      "jinja_ctrl_clean_kl": 0.185386
+    },
+    "live_1064_legacy_comparable": {
+      "humaneval_pct": 98.17,
+      "humaneval_ok": "161/164",
+      "mmlu_pro_stem_pct": 84.5,
+      "mmlu_pro_stem_ok": "169/200",
+      "math500_pct": 78.4,
+      "math500_ok": "392/500",
+      "strict_json_pct": 100.0,
+      "loop_rate_legacy_pct": 0.0,
+      "macro_3bench_pct": 87.02
+    },
+    "live_1064_strict_audit_v2": {
+      "mmlu_pro_stem_v2_pct": 84.0,
+      "loop_rate_full_pct": 0.282,
+      "n_crossed_2048_ctx": 12,
+      "macro_3bench_v2_pct": 86.86
+    }
+  },
+  "receipts": [
+    "experiments/receipts/e18c/e18c_compile_summary.json",
+    "experiments/receipts/e18c/e18c_eval_summary.json",
+    "experiments/receipts/e18c/e18c_raw_responses.jsonl.gz"
+  ],
+  "completed_utc": "2026-12-25T16:22:00Z"
+}

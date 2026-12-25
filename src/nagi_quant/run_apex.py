@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -1279,6 +1280,575 @@ def plan_knee_kv_qtypes(
     }
 
 
+# Verified Unsloth UD-IQ2_XXS val_64 baseline (from E18b receipt on prep_cdq_1m_v2 / sprint_jinja_prep_v2)
+VERIFIED_UNSLOTH_XXS_VAL64: Dict[str, Any] = {
+    "kl": {
+        "overall": 0.094343,
+        "fineweb": 0.082334,
+        "jinja_code": 0.101633,
+        "jinja_math": 0.074341,
+        "jinja_sci": 0.13131,
+        "jinja_ctrl": 0.233059,
+    },
+    "margin": {
+        "overall": 0.512284,
+        "fineweb": 0.312976,
+        "jinja_code": 0.653224,
+        "jinja_math": 0.433068,
+        "jinja_sci": 0.762166,
+    },
+    "flip_pct": {
+        "overall": 10.467,
+        "fineweb": 12.82,
+        "jinja_code": 9.121,
+        "jinja_math": 7.838,
+        "jinja_sci": 11.844,
+    },
+    "composite": 0.1968,
+    "ctrl_tokens_eval": 1550,
+    "fw_0_12_kl": 0.071559,
+    "fw_12_20_kl": 0.098496,
+    "fw_tok_kl_p50": 0.032845,
+    "fw_tok_kl_p90": 0.17071,
+    "fw_tok_kl_p99": 0.903916,
+    "fw_tok_kl_max": 6.9139,
+    "fw_frac_kl_gt_1": 0.0086,
+    "source": "verified_unsloth_ud_iq2_xxs_val64_e18b",
+}
+
+
+def plan_e18c_qtypes(
+    s2_tidx: Mapping[str, Any],
+    n_layer: int = 52,
+    base_gguf_bytes: Optional[int] = None,
+    max_total_bytes: int = 10 * (1024**3),
+) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    """E18c Exact 5.834 MiB Surgical Bit-Plan built on `plan_knee_kv_qtypes`.
+
+    - Keeps ALL 104 attn_k/v at >= Q4_K (56 upgraded + 48 already Q4_K), and upgrades `blk.3.attn_k.weight` -> Q8_0.
+    - Converts ALL 32 non-KV Q4_K block tensors (27 knee donors + 5 remaining blk.{39,44,45,46,47}.attn_q) -> IQ4_XS.
+    - Upgrades `blk.{0,1,3}.attn_q.weight` from IQ2_S -> IQ3_XXS (3 * 1,703,936 B) + `blk.3.attn_k` Q4_K -> Q8_0 (851,968 B).
+    - Guarantees 0 FFN qtype changes (156/156 FFN untouched -> FFN-atomic rollback has Delta bytes = 0) and
+      projected total GGUF size strictly < 10.0000 GiB (10,737,418,240 B).
+    """
+    lin_names = [nm for nm in _all_418_tensor_names(n_layer) if nm != "token_embd.weight" and nm in s2_tidx]
+
+    def _nbytes(nm: str, qid: int) -> int:
+        bsz, bbytes = BLOCK_SPECS_ALL[qid]
+        return (int(s2_tidx[nm].n_elements) // bsz) * bbytes
+
+    plan, knee_info = plan_knee_kv_qtypes(s2_tidx, n_layer=n_layer, max_delta_bytes=-4 * 1024 * 1024)
+
+    # Convert remaining non-KV Q4_K block tensors -> IQ4_XS (e.g. blk.{39,44,45,46,47}.attn_q.weight)
+    extra_q4k_donors: List[str] = []
+    extra_donor_savings = 0
+    for nm in lin_names:
+        if not nm.startswith("blk.") or ".attn_k." in nm or ".attn_v." in nm:
+            continue
+        if plan[nm] == TYPE_Q4_K:
+            saving = _nbytes(nm, TYPE_Q4_K) - _nbytes(nm, TYPE_IQ4_XS)
+            plan[nm] = TYPE_IQ4_XS
+            extra_q4k_donors.append(nm)
+            extra_donor_savings += saving
+
+    # Surgical E18c upgrades: blk.{0,1,3}.attn_q (IQ2_S -> IQ3_XXS) + blk.3.attn_k (Q4_K -> Q8_0)
+    upgraded_attn_q: List[str] = []
+    upgrade_cost = 0
+    for nm in ("blk.0.attn_q.weight", "blk.1.attn_q.weight", "blk.3.attn_q.weight"):
+        if nm in plan and plan[nm] == TYPE_IQ2_S:
+            upgrade_cost += _nbytes(nm, TYPE_IQ3_XXS) - _nbytes(nm, TYPE_IQ2_S)
+            plan[nm] = TYPE_IQ3_XXS
+            upgraded_attn_q.append(nm)
+    k3_nm = "blk.3.attn_k.weight"
+    k3_upgraded = False
+    if k3_nm in plan and plan[k3_nm] != TYPE_Q8_0:
+        upgrade_cost += _nbytes(k3_nm, TYPE_Q8_0) - _nbytes(k3_nm, plan[k3_nm])
+        plan[k3_nm] = TYPE_Q8_0
+        k3_upgraded = True
+
+    net_delta = sum(_nbytes(nm, plan[nm]) - _nbytes(nm, int(s2_tidx[nm].qtype_id)) for nm in lin_names)
+    n_ffn_changed = sum(1 for nm in lin_names if ".ffn_" in nm and plan[nm] != int(s2_tidx[nm].qtype_id))
+    assert n_ffn_changed == 0, f"E18c plan must have 0 FFN qtype changes, got {n_ffn_changed}"
+
+    projected_total_bytes: Optional[int] = None
+    if base_gguf_bytes is not None:
+        projected_total_bytes = int(base_gguf_bytes) + net_delta
+        assert projected_total_bytes < max_total_bytes, (
+            f"E18c plan projected size {projected_total_bytes} >= {max_total_bytes} (10.0000 GiB)"
+        )
+
+    crushed_qtypes = {TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS}
+    n_kv_below = sum(1 for nm in lin_names if (".attn_k." in nm or ".attn_v." in nm) and plan[nm] in crushed_qtypes)
+    n_q4k_to_iq4xs = sum(1 for nm in lin_names if int(s2_tidx[nm].qtype_id) == TYPE_Q4_K and plan[nm] == TYPE_IQ4_XS)
+    info = {
+        "mode": "e18c_surgical_5p83mb",
+        "n_kv_upgraded_q4k": int(knee_info["n_kv_upgraded"]),
+        "n_kv_below_q4k": n_kv_below,
+        "blk3_attn_k_q8": k3_upgraded,
+        "upgraded_attn_q_iq3xxs": upgraded_attn_q,
+        "n_q4k_to_iq4xs": n_q4k_to_iq4xs,
+        "extra_q4k_donors": extra_q4k_donors,
+        "extra_donor_savings_bytes": extra_donor_savings,
+        "upgrade_cost_bytes": upgrade_cost,
+        "n_iq3s_to_iq3xxs": 0,
+        "n_ffn_changed": n_ffn_changed,
+        "net_delta_bytes": net_delta,
+        "net_delta_mb": round(net_delta / (1024**2), 3),
+        "projected_total_bytes": projected_total_bytes,
+    }
+    return plan, info
+
+
+def _read_gguf_tokenizer_tokens(path: Path) -> Optional[List[str]]:
+    """Read `tokenizer.ggml.tokens` from a GGUF header (fast, skips all other arrays)."""
+    from nagi_quant.post_rco_codecs import _read_kv_val, _read_str, _read_u32, _read_u64
+
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return None
+            _ = _read_u32(f)
+            _ = _read_u64(f)
+            n_kv = _read_u64(f)
+            for _ in range(n_kv):
+                key = _read_str(f)
+                vtype = _read_u32(f)
+                if key == "tokenizer.ggml.tokens" and vtype == 9:
+                    elem_type = _read_u32(f)
+                    count = _read_u64(f)
+                    if elem_type == 8:
+                        return [_read_str(f) for _ in range(count)]
+                    return None
+                _read_kv_val(f, vtype, keep_arrays=False)
+    except Exception:
+        return None
+    return None
+
+
+def _decode_non_ctrl_normalized(
+    seq: Sequence[int],
+    tokenizer_tokens: Sequence[str],
+    ctrl_threshold: int = 200000,
+) -> str:
+    n_tok = len(tokenizer_tokens)
+    parts: List[str] = []
+    for tid in seq:
+        t = int(tid)
+        if 0 <= t < ctrl_threshold and t < n_tok:
+            s = tokenizer_tokens[t]
+            if s.startswith("<|") and s.endswith("|>"):
+                parts.append(" ")
+            else:
+                parts.append(s)
+        else:
+            parts.append(" ")
+    txt = "".join(parts)
+    txt = txt.replace("\u0120", " ").replace("\u2581", " ").replace("\u010a", "\n").replace("\u0109", "\t")
+    return re.sub(r"\s+", " ", txt.lower()).strip()
+
+
+def _mask_val_boilerplate_tokens(
+    rows: Sequence[Sequence[int]],
+    boil_ngrams: set[Tuple[int, ...]],
+    boil_k: int = 8,
+    ctrl_threshold: int = 200000,
+) -> List[List[int]]:
+    """Mask individual token positions covered by high-DF template/system-prompt boilerplate n-grams with -1."""
+    if not boil_ngrams:
+        return [list(r) for r in rows]
+    masked_rows: List[List[int]] = []
+    for row in rows:
+        out = [int(x) for x in row]
+        n = len(out)
+        mask = [False] * n
+        rs = 0
+        for j, t in enumerate(out):
+            if t < 0 or t >= ctrl_threshold:
+                rs = j + 1
+                continue
+            if j - rs + 1 >= boil_k:
+                w = tuple(out[j - boil_k + 1 : j + 1])
+                if w in boil_ngrams:
+                    for p in range(j - boil_k + 1, j + 1):
+                        mask[p] = True
+        for j in range(n):
+            if mask[j]:
+                out[j] = -1
+        masked_rows.append(out)
+    return masked_rows
+
+
+def _decode_masked_segments(
+    seq: Sequence[int],
+    tokenizer_tokens: Sequence[str],
+    ctrl_threshold: int = 200000,
+    min_chars: int = 48,
+) -> List[str]:
+    """Decode contiguous non-control, non-boilerplate token spans into normalized text segments (no cross-gap bridging)."""
+    n_tok = len(tokenizer_tokens)
+    raw_segs: List[str] = []
+    cur: List[str] = []
+    for tid in seq:
+        t = int(tid)
+        if 0 <= t < ctrl_threshold and t < n_tok:
+            s = tokenizer_tokens[t]
+            if s.startswith("<|") and s.endswith("|>"):
+                if cur:
+                    raw_segs.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(s)
+        else:
+            if cur:
+                raw_segs.append("".join(cur))
+                cur = []
+    if cur:
+        raw_segs.append("".join(cur))
+    out: List[str] = []
+    for seg in raw_segs:
+        seg = seg.replace("\u0120", " ").replace("\u2581", " ").replace("\u010a", "\n").replace("\u0109", "\t")
+        seg = re.sub(r"\s+", " ", seg.lower()).strip()
+        if len(seg) >= min_chars:
+            out.append(seg)
+    return out
+
+
+def filter_leaked_train_seqs(
+    train_ids: Any,
+    val_ids: Any,
+    ngram: int = 12,
+    min_non_ctrl_hits: int = 1,
+    ctrl_threshold: int = 200000,
+    tokenizer_tokens: Optional[Sequence[str]] = None,
+    min_text_match_chars: int = 48,
+    boilerplate_k: int = 8,
+    boilerplate_min_df: int = 4,
+) -> Tuple[List[int], List[int], Dict[str, Any]]:
+    """Remove any train sequence sharing a contiguous non-boilerplate content n-gram OR >=48-char text with val_ids.
+
+    Automatically detects and masks shared chat-template / system-prompt / domain-wrapper boilerplate spans
+    (any contiguous `boilerplate_k`-gram appearing in `>= boilerplate_min_df` distinct `val_ids` sequences when
+    `len(val_ids) >= 2 * boilerplate_min_df`) so Harmony system prompts never cause false-positive drops.
+    """
+    tr_rows_raw: List[List[int]] = train_ids.detach().cpu().tolist() if isinstance(train_ids, torch.Tensor) else [list(r) for r in train_ids]
+    vl_rows_raw: List[List[int]] = val_ids.detach().cpu().tolist() if isinstance(val_ids, torch.Tensor) else [list(r) for r in val_ids]
+
+    # 0. Identify template/system-prompt boilerplate spans (df >= boilerplate_min_df across val_ids)
+    boil_ngrams: set[Tuple[int, ...]] = set()
+    if boilerplate_k > 0 and len(vl_rows_raw) >= max(8, 2 * boilerplate_min_df):
+        df_boil: Dict[Tuple[int, ...], int] = {}
+        for row in vl_rows_raw:
+            seen_b: set[Tuple[int, ...]] = set()
+            rs = 0
+            for j, tok in enumerate(row):
+                t = int(tok)
+                if t < 0 or t >= ctrl_threshold:
+                    rs = j + 1
+                    continue
+                if j - rs + 1 >= boilerplate_k:
+                    w = tuple(int(x) for x in row[j - boilerplate_k + 1 : j + 1])
+                    if len(set(w)) > 1:
+                        seen_b.add(w)
+            for w in seen_b:
+                df_boil[w] = df_boil.get(w, 0) + 1
+        boil_ngrams = {w for w, c in df_boil.items() if c >= boilerplate_min_df}
+
+    vl_rows = _mask_val_boilerplate_tokens(vl_rows_raw, boil_ngrams, boil_k=boilerplate_k, ctrl_threshold=ctrl_threshold)
+    tr_rows = _mask_val_boilerplate_tokens(tr_rows_raw, boil_ngrams, boil_k=boilerplate_k, ctrl_threshold=ctrl_threshold)
+
+    # 1. Index all non-control, non-boilerplate contiguous n-grams from val_ids
+    val_ngrams: set[Tuple[int, ...]] = set()
+    for row in vl_rows:
+        n_r = len(row)
+        if n_r < ngram:
+            continue
+        run_start = 0
+        for j, tok in enumerate(row):
+            t = int(tok)
+            if t < 0 or t >= ctrl_threshold:
+                run_start = j + 1
+                continue
+            if j - run_start + 1 >= ngram:
+                w = tuple(int(x) for x in row[j - ngram + 1 : j + 1])
+                if len(set(w)) > 1:
+                    val_ngrams.add(w)
+
+    # 2. Optional decoded normalized segment index (lossless 24-char anchors on boilerplate-masked segments)
+    val_segs: List[str] = []
+    val_anchors: Dict[str, List[Tuple[int, int]]] = {}
+    anchor_len = max(8, min_text_match_chars // 2)
+    use_text = bool(tokenizer_tokens)
+    if use_text and tokenizer_tokens is not None:
+        for row in vl_rows:
+            for vtxt in _decode_masked_segments(row, tokenizer_tokens, ctrl_threshold=ctrl_threshold, min_chars=min_text_match_chars):
+                si = len(val_segs)
+                val_segs.append(vtxt)
+                Lv = len(vtxt)
+                for pos in range(0, Lv - anchor_len + 1, anchor_len):
+                    anc = vtxt[pos : pos + anchor_len]
+                    if len(set(anc)) <= 2:
+                        continue
+                    val_anchors.setdefault(anc, []).append((si, pos))
+
+    def _has_text_overlap(row_masked: Sequence[int]) -> bool:
+        if not val_anchors or tokenizer_tokens is None:
+            return False
+        for ttxt in _decode_masked_segments(row_masked, tokenizer_tokens, ctrl_threshold=ctrl_threshold, min_chars=min_text_match_chars):
+            Lt = len(ttxt)
+            for tpos in range(0, Lt - anchor_len + 1):
+                hits = val_anchors.get(ttxt[tpos : tpos + anchor_len])
+                if not hits:
+                    continue
+                for si, vpos in hits:
+                    vtxt = val_segs[si]
+                    Lv = len(vtxt)
+                    left = 0
+                    max_left = min(tpos, vpos)
+                    while left < max_left and ttxt[tpos - left - 1] == vtxt[vpos - left - 1]:
+                        left += 1
+                    right = anchor_len
+                    max_right = min(Lt - tpos, Lv - vpos)
+                    while right < max_right and ttxt[tpos + right] == vtxt[vpos + right]:
+                        right += 1
+                    if left + right >= min_text_match_chars:
+                        return True
+        return False
+
+    clean_indices: List[int] = []
+    leaked_indices: List[int] = []
+    n_dropped_ngram = 0
+    n_dropped_text = 0
+
+    for idx, row in enumerate(tr_rows):
+        ngram_hits = 0
+        run_start = 0
+        for j, tok in enumerate(row):
+            t = int(tok)
+            if t < 0 or t >= ctrl_threshold:
+                run_start = j + 1
+                continue
+            if j - run_start + 1 >= ngram:
+                w = tuple(int(x) for x in row[j - ngram + 1 : j + 1])
+                if len(set(w)) > 1 and w in val_ngrams:
+                    ngram_hits += 1
+                    if ngram_hits >= min_non_ctrl_hits:
+                        break
+        if ngram_hits >= min_non_ctrl_hits:
+            leaked_indices.append(idx)
+            n_dropped_ngram += 1
+            continue
+        if use_text and _has_text_overlap(row):
+            leaked_indices.append(idx)
+            n_dropped_text += 1
+            continue
+        clean_indices.append(idx)
+
+    info = {
+        "n_total": len(tr_rows),
+        "n_clean": len(clean_indices),
+        "n_dropped_leak": len(leaked_indices),
+        "n_dropped_ngram": n_dropped_ngram,
+        "n_dropped_text": n_dropped_text,
+        "n_boilerplate_8grams": len(boil_ngrams),
+        "ngram": ngram,
+        "min_non_ctrl_hits": min_non_ctrl_hits,
+        "min_text_match_chars": min_text_match_chars,
+        "used_tokenizer_text_check": use_text,
+    }
+    return clean_indices, leaked_indices, info
+
+
+def build_disjoint_cal_and_guard_split(
+    train_ids: torch.Tensor,
+    val_ids: torch.Tensor,
+    n_fw_comp: int,
+    n_cal: int,
+    fw_frac: float = 0.55,
+    n_guard_fw: int = 12,
+    n_guard_hm: int = 12,
+    tokenizer_tokens: Optional[Sequence[str]] = None,
+    min_clean_fw: int = 200,
+    min_clean_hm: int = 24,
+) -> Tuple[List[int], int, List[int], int, Dict[str, Any]]:
+    """Option-A zero-leak filtering + carving strictly disjoint 24-seq `guard_val` and `cal_train`."""
+    clean_idxs, leaked_idxs, leak_info = filter_leaked_train_seqs(
+        train_ids, val_ids, ngram=12, min_non_ctrl_hits=1, ctrl_threshold=200000, tokenizer_tokens=tokenizer_tokens,
+    )
+    n_tr = int(train_ids.shape[0])
+    if 0 < n_fw_comp < n_tr:
+        clean_fw = [i for i in clean_idxs if i < n_fw_comp]
+        clean_hm_stem = [i for i in clean_idxs if i >= n_fw_comp]
+    else:
+        has_hm = (train_ids >= 200007).any(dim=1).tolist()
+        clean_hm_stem = [i for i in clean_idxs if has_hm[i]]
+        clean_fw = [i for i in clean_idxs if not has_hm[i]]
+
+    assert len(clean_fw) >= min_clean_fw, f"Insufficient clean FineWeb seqs: {len(clean_fw)} < {min_clean_fw}"
+    assert len(clean_hm_stem) >= min_clean_hm, f"Insufficient clean HM/STEM seqs: {len(clean_hm_stem)} < {min_clean_hm}"
+
+    def _pick_even(pool: Sequence[int], k: int) -> List[int]:
+        if k <= 0 or not pool:
+            return []
+        k_eff = min(k, len(pool))
+        out: List[int] = []
+        seen_local: set[int] = set()
+        for j in range(k_eff):
+            cand = pool[int((j * len(pool)) // k_eff)]
+            if cand not in seen_local:
+                seen_local.add(cand)
+                out.append(cand)
+        return out
+
+    guard_fw = _pick_even(clean_fw, n_guard_fw)
+    total_real_harmony_in_train = int((train_ids >= 200007).any(dim=1).sum().item())
+    clean_real_harmony = [i for i in clean_hm_stem if bool((train_ids[i] >= 200007).any().item())]
+    if total_real_harmony_in_train >= 40:
+        assert len(clean_real_harmony) >= min(24, n_guard_hm * 2), (
+            f"Boilerplate over-filtering suspected: {len(clean_real_harmony)} clean real Harmony seqs left "
+            f"out of {total_real_harmony_in_train} (must keep >= {min(24, n_guard_hm * 2)})!"
+        )
+    guard_hm = _pick_even(clean_real_harmony, n_guard_hm)
+    if len(guard_hm) < n_guard_hm:
+        hm_rem = [i for i in clean_hm_stem if i not in set(guard_hm)]
+        guard_hm.extend(_pick_even(hm_rem, n_guard_hm - len(guard_hm)))
+    if total_real_harmony_in_train >= 40:
+        n_guard_rh = sum(1 for i in guard_hm if i in set(clean_real_harmony))
+        assert n_guard_rh >= min(8, n_guard_hm), f"guard_val has only {n_guard_rh} real Harmony seqs!"
+    guard_idxs = guard_fw + guard_hm
+    guard_set = set(guard_idxs)
+
+    rem_fw = [i for i in clean_fw if i not in guard_set]
+    rem_hm = [i for i in clean_hm_stem if i not in guard_set]
+    eff_fw_frac = fw_frac if fw_frac > 0.0 else 0.55
+    n_cal_eff = min(n_cal, len(rem_fw) + len(rem_hm))
+    n_fw_pick = min(len(rem_fw), int(round(n_cal_eff * eff_fw_frac)))
+    n_hm_pick = min(len(rem_hm), n_cal_eff - n_fw_pick)
+    n_fw_pick = min(len(rem_fw), n_cal_eff - n_hm_pick)
+
+    fw_sel = _pick_even(rem_fw, n_fw_pick)
+    hm_sel = _pick_even(rem_hm, n_hm_pick)
+    cal_idxs = fw_sel + hm_sel
+    cal_fw_end = len(fw_sel)
+
+    # Hard zero-leak & zero-overlap assertions!
+    assert guard_set.isdisjoint(set(cal_idxs)), "guard_val and cal_train share indices!"
+    guard_t = train_ids[guard_idxs]
+    val_row_set = {tuple(r) for r in val_ids.detach().cpu().tolist()}
+    for row in guard_t.detach().cpu().tolist():
+        assert tuple(row) not in val_row_set, "guard_val has exact sequence overlap with val_64!"
+    _, guard_leaked, _ = filter_leaked_train_seqs(
+        guard_t, val_ids, ngram=12, min_non_ctrl_hits=1, ctrl_threshold=200000, tokenizer_tokens=tokenizer_tokens,
+    )
+    assert len(guard_leaked) == 0, f"guard_val leaked against val_64: {len(guard_leaked)} seqs!"
+
+    split_meta = {
+        **leak_info,
+        "n_clean_fw": len(clean_fw),
+        "n_clean_hm": len(clean_hm_stem),
+        "n_clean_real_harmony": len(clean_real_harmony),
+        "n_guard_fw": len(guard_fw),
+        "n_guard_hm": len(guard_hm),
+        "n_guard_real_harmony": sum(1 for i in guard_hm if i in set(clean_real_harmony)),
+        "n_cal_fw": len(fw_sel),
+        "n_cal_hm": len(hm_sel),
+    }
+    return cal_idxs, cal_fw_end, guard_idxs, len(guard_fw), split_meta
+
+
+@torch.no_grad()
+def extract_bf16_topk_targets(
+    hv_lm_bf: torch.Tensor,
+    lm_bf: torch.Tensor,
+    logit_scale: float,
+    softcap: float = 0.0,
+    top_k: int = 128,
+    batch_size: int = 4,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute exact BF16 top-K + tail probability targets on-the-fly for disjoint `guard_val`."""
+    n_seq, seq_len, _ = hv_lm_bf.shape
+    vocab = lm_bf.shape[0]
+    k = min(top_k, vocab)
+    top_idx_chunks: List[torch.Tensor] = []
+    top_prob_chunks: List[torch.Tensor] = []
+    tail_prob_chunks: List[torch.Tensor] = []
+    for p in range(0, n_seq, batch_size):
+        e = min(n_seq, p + batch_size)
+        logits = F.linear(hv_lm_bf[p:e], lm_bf)[:, :-1, :].float() * logit_scale
+        if softcap > 0.0:
+            logits = softcap * torch.tanh(logits / softcap)
+        probs = F.softmax(logits, dim=-1)
+        tp, ti = probs.topk(k, dim=-1)
+        tl = (1.0 - tp.sum(dim=-1)).clamp_min(1e-7)
+        assert torch.isfinite(tp).all() and torch.isfinite(tl).all(), "Non-finite BF16 top-K targets!"
+        top_idx_chunks.append(ti.to(dtype=torch.int32).cpu())
+        top_prob_chunks.append(tp.to(dtype=torch.float32).cpu())
+        tail_prob_chunks.append(tl.to(dtype=torch.float32).cpu())
+    top_idx = torch.cat(top_idx_chunks, dim=0)
+    top_prob = torch.cat(top_prob_chunks, dim=0)
+    tail_prob = torch.cat(tail_prob_chunks, dim=0)
+    assert top_idx.shape == (n_seq, seq_len - 1, k)
+    assert top_prob.shape == (n_seq, seq_len - 1, k)
+    assert tail_prob.shape == (n_seq, seq_len - 1)
+    return top_idx, top_prob, tail_prob
+
+
+@torch.no_grad()
+def eval_output_mse_domains(
+    y_q: torch.Tensor,
+    y_bf: torch.Tensor,
+    n_val_fw: int,
+) -> Tuple[float, float, float, float]:
+    """Return (overall_rel_mse, fineweb_rel_mse, harmony_rel_mse, fw_tail_top3_rel_mse) for precomputed outputs."""
+    n_seq = y_bf.shape[0]
+    diff2 = (y_q.float() - y_bf.float()).square().sum(dim=(1, 2)).tolist()
+    base2 = y_bf.float().square().sum(dim=(1, 2)).tolist()
+    num_all, den_all = 0.0, 0.0
+    num_fw, den_fw = 0.0, 0.0
+    num_hm, den_hm = 0.0, 0.0
+    fw_seq_rels: List[float] = []
+    for i in range(n_seq):
+        sn, sd = float(diff2[i]), float(base2[i])
+        num_all += sn
+        den_all += sd
+        if i < n_val_fw:
+            num_fw += sn
+            den_fw += sd
+            fw_seq_rels.append(sn / max(sd, 1e-12))
+        else:
+            num_hm += sn
+            den_hm += sd
+    all_rel = num_all / max(den_all, 1e-12)
+    fw_rel = (num_fw / max(den_fw, 1e-12)) if den_fw > 0.0 else all_rel
+    hm_rel = (num_hm / max(den_hm, 1e-12)) if den_hm > 0.0 else all_rel
+    fw_tail = float(np.mean(sorted(fw_seq_rels, reverse=True)[: min(3, len(fw_seq_rels))])) if fw_seq_rels else fw_rel
+    return all_rel, fw_rel, hm_rel, fw_tail
+
+
+def should_rollback_ffn_block(
+    cand_m: Tuple[float, float, float, float],
+    s2_m: Tuple[float, float, float, float],
+    fw_tol: float = 1.000,
+    fwt_tol: float = 1.005,
+) -> bool:
+    """Return True iff the nonlinear FFN block degrades ALL-domain guard_val MSE or violates FW/tail tolerances."""
+    eps = 1e-12
+    return (
+        (cand_m[0] > s2_m[0] + eps)
+        or (cand_m[1] > s2_m[1] * fw_tol + eps)
+        or (cand_m[3] > s2_m[3] * fwt_tol + eps)
+    )
+
+
+def _resolve_qep_ldlq_defaults(args: argparse.Namespace) -> Tuple[float, float]:
+    """Resolve (lambda_v, pareto_fw_tol) without shadowed argparse defaults."""
+    v2_balanced = bool(getattr(args, "v2_balanced", False))
+    raw_lv = getattr(args, "lambda_v", None)
+    lambda_v = float(raw_lv) if raw_lv is not None else (0.15 if v2_balanced else 0.0)
+    raw_fwt = getattr(args, "pareto_fw_tol", None)
+    pareto_fw_tol = float(raw_fwt) if raw_fwt is not None else (1.000 if v2_balanced else 1.005)
+    return lambda_v, pareto_fw_tol
+
+
 def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     t0 = time.time()
     # Enable Hopper TF32 Tensor Cores (~15x faster H_d/C_d & Schur GEMMs; cuSOLVER Cholesky stays full IEEE FP32!)
@@ -1321,20 +1891,26 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     val_t = val_bundle["val"]
     val_slices = val_bundle["slices"]
 
-    # Plan target qtypes (Pillar 7/10: knee-only K/V -> Q4_K [0 FFN donors!] OR kv_to_q8)
+    # Plan target qtypes (E18c surgical 5.834 MiB plan, knee-only K/V -> Q4_K, OR kv_to_q8)
+    e18c_plan = bool(getattr(args, "e18c_plan", False))
     knee_kv_only = bool(getattr(args, "knee_kv_only", False))
     kv_to_q8 = bool(getattr(args, "kv_to_q8", False))
     allow_mid_iq3s = bool(getattr(args, "allow_mid_iq3s_donors", False))
     template_bf16 = bool(getattr(args, "template_bf16", False))
     v2_balanced = bool(getattr(args, "v2_balanced", False))
-    lambda_v = float(getattr(args, "lambda_v", 0.15 if v2_balanced else 0.0))
-    pareto_fw_tol = float(getattr(args, "pareto_fw_tol", 1.000 if v2_balanced else 1.005))
+    lambda_v, pareto_fw_tol = _resolve_qep_ldlq_defaults(args)
     awq_norm_thresh = float(getattr(args, "awq_norm_thresh", 0.78))
     cdq_passes = int(getattr(args, "cdq_passes", 0) or 0)
     full_tuple_ldlq = bool(getattr(args, "full_tuple_ldlq", False))
     dual_oracle_guard = bool(getattr(args, "dual_oracle_guard", False))
     cdq_alpha = float(getattr(args, "cdq_alpha", 0.35))
-    if knee_kv_only:
+    enable_probe_fd_awq = bool(getattr(args, "probe_fd_awq", False))
+    disjoint_guard_val = bool(getattr(args, "disjoint_guard_val", False) or e18c_plan)
+    if e18c_plan:
+        target_qtypes, qplan_info = plan_e18c_qtypes(
+            s2_tidx, n_layer=n_layer, base_gguf_bytes=stage2_gguf.stat().st_size,
+        )
+    elif knee_kv_only:
         target_qtypes, qplan_info = plan_knee_kv_qtypes(s2_tidx, n_layer=n_layer, max_delta_bytes=-4 * 1024 * 1024)
     else:
         max_delta_b = (-4 * 1024 * 1024) if allow_mid_iq3s else (-16 * 1024 * 1024)
@@ -1343,72 +1919,100 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         )
     print(
         f"[qep-ldlq] Target qtype plan: {qplan_info} (jinja_prep={is_jinja_prep}, template_bf16={template_bf16}, "
-        f"cdq_passes={cdq_passes}, full_tuple={full_tuple_ldlq}, dual_oracle={dual_oracle_guard}, "
-        f"v2_balanced={v2_balanced}, lambda_v={lambda_v}, fw_tol={pareto_fw_tol})",
+        f"cdq_passes={cdq_passes}, cdq_alpha={cdq_alpha}, full_tuple={full_tuple_ldlq}, dual_oracle={dual_oracle_guard}, "
+        f"v2_balanced={v2_balanced}, lambda_v={lambda_v}, fw_tol={pareto_fw_tol}, "
+        f"probe_fd_awq={enable_probe_fd_awq}, disjoint_guard_val={disjoint_guard_val})",
         flush=True,
     )
 
-    # Pick n_cal calibration seqs with exact FineWeb vs STEM/Harmony separation (fixes prep_cdq_1m BOS>=200000 bug!)
+    # Pick n_cal calibration seqs & guard_val (Option-A zero-leak + strictly disjoint guard_val when enabled!)
     n_tr = train_t["input_ids"].shape[0]
     n_cal = min(int(args.n_cal), n_tr)
     fw_frac = float(getattr(args, "fw_frac", 0.75))
     n_fw_comp = int(prep_meta.get("composition", {}).get("fineweb", 0))
-    if v2_balanced and n_fw_comp > 0 and n_fw_comp < n_tr:
-        fw_pool = list(range(0, n_fw_comp))
-        onp_pool = list(range(n_fw_comp, n_tr))
-    elif is_jinja_prep:
-        has_harmony = (train_t["input_ids"] >= 200000).any(dim=1).tolist()
-        onp_pool = [i for i, flag in enumerate(has_harmony) if flag]
-        fw_pool = [i for i, flag in enumerate(has_harmony) if not flag]
-    else:
-        onp_pool = list(range(1, min(n_tr, 502), 2))
-        fw_pool = list(range(0, min(n_tr, 502), 2)) + list(range(502, n_tr))
+    leak_split_meta: Optional[Dict[str, Any]] = None
 
-    cal_fw_end = 0
-    if v2_balanced and n_fw_comp > 0 and n_fw_comp < n_tr:
-        eff_fw_frac = fw_frac if fw_frac > 0.0 else 0.55
-        n_fw_pick = min(len(fw_pool), int(round(n_cal * eff_fw_frac)))
-        n_onp_pick = min(len(onp_pool), n_cal - n_fw_pick)
-        n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
-        # Place pure FineWeb contiguously FIRST [0:cal_fw_end], STEM+Harmony SECOND [cal_fw_end:n_cal]!
-        fw_sel = [fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)] if n_fw_pick > 0 else []
-        onp_sel = [onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)] if n_onp_pick > 0 else []
-        cal_idxs = fw_sel + onp_sel
-        cal_fw_end = len(fw_sel)
-    elif fw_frac < 0.0:
-        cal_idxs = [int((i * n_tr) // n_cal) for i in range(n_cal)]
-        onp_set = set(onp_pool)
-        n_onp_pick = sum(1 for i in cal_idxs if i in onp_set)
-        n_fw_pick = n_cal - n_onp_pick
-    else:
-        n_fw_pick = min(len(fw_pool), int(round(n_cal * fw_frac)))
-        n_onp_pick = min(len(onp_pool), n_cal - n_fw_pick)
-        n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
-        cal_idxs = sorted(
-            ([onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)] if n_onp_pick > 0 else [])
-            + ([fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)] if n_fw_pick > 0 else [])
+    if disjoint_guard_val:
+        tok_vocab = _read_gguf_tokenizer_tokens(bf16_path) or _read_gguf_tokenizer_tokens(stage2_gguf)
+        cal_idxs, cal_fw_end, guard_idxs, n_val_fw, leak_split_meta = build_disjoint_cal_and_guard_split(
+            train_t["input_ids"],
+            val_t["input_ids"],
+            n_fw_comp=n_fw_comp,
+            n_cal=n_cal,
+            fw_frac=fw_frac,
+            n_guard_fw=12,
+            n_guard_hm=12,
+            tokenizer_tokens=tok_vocab,
         )
-    n_cal = len(cal_idxs)
-    tr_ids = train_t["input_ids"][cal_idxs]  # (n_cal, T)
-    print(f"[qep-ldlq] Selected {n_cal} calibration seqs (fw={n_fw_pick} [{100*n_fw_pick/n_cal:.1f}%], harmony_onp={n_onp_pick}, cal_fw_end={cal_fw_end})", flush=True)
+        n_cal = len(cal_idxs)
+        n_fw_pick = cal_fw_end
+        n_onp_pick = n_cal - cal_fw_end
+        tr_ids = train_t["input_ids"][cal_idxs]
+        vl_ids = train_t["input_ids"][guard_idxs]
+        val_idxs = guard_idxs
+        print(
+            f"[qep-ldlq] Option-A Zero-Leak Split: {leak_split_meta} | "
+            f"cal={n_cal} (fw={n_fw_pick} [{100*n_fw_pick/n_cal:.1f}%], hm={n_onp_pick}) | "
+            f"disjoint guard_val={vl_ids.shape[0]} (fw={n_val_fw}, hm={vl_ids.shape[0]-n_val_fw})",
+            flush=True,
+        )
+    else:
+        if v2_balanced and n_fw_comp > 0 and n_fw_comp < n_tr:
+            fw_pool = list(range(0, n_fw_comp))
+            onp_pool = list(range(n_fw_comp, n_tr))
+        elif is_jinja_prep:
+            has_harmony = (train_t["input_ids"] >= 200007).any(dim=1).tolist()
+            onp_pool = [i for i, flag in enumerate(has_harmony) if flag]
+            fw_pool = [i for i, flag in enumerate(has_harmony) if not flag]
+        else:
+            onp_pool = list(range(1, min(n_tr, 502), 2))
+            fw_pool = list(range(0, min(n_tr, 502), 2)) + list(range(502, n_tr))
 
-    # Held-out validation sequences: FineWeb FIRST ([:n_val_fw]), Harmony SECOND ([n_val_fw:])!
-    val_fw_idxs: List[int] = []
-    val_hm_idxs: List[int] = []
-    target_val_fw = 12 if dual_oracle_guard else 6
-    target_val_hm = 12 if dual_oracle_guard else 10
-    hm_doms = [k for k in val_slices if k != "fineweb"]
-    per_hm = max(2, (target_val_hm + max(1, len(hm_doms)) - 1) // max(1, len(hm_doms)))
-    if "fineweb" in val_slices:
-        a, b = val_slices["fineweb"]
-        val_fw_idxs = list(range(a, min(b, a + target_val_fw)))
-    for dk in hm_doms:
-        a, b = val_slices[dk]
-        val_hm_idxs.extend(list(range(a, min(b, a + per_hm))))
-    val_hm_idxs = val_hm_idxs[:target_val_hm]
-    n_val_fw = len(val_fw_idxs)
-    val_idxs = val_fw_idxs + val_hm_idxs
-    vl_ids = val_t["input_ids"][val_idxs]  # [:n_val_fw] = FineWeb, [n_val_fw:] = Harmony!
+        cal_fw_end = 0
+        if v2_balanced and n_fw_comp > 0 and n_fw_comp < n_tr:
+            eff_fw_frac = fw_frac if fw_frac > 0.0 else 0.55
+            n_fw_pick = min(len(fw_pool), int(round(n_cal * eff_fw_frac)))
+            n_onp_pick = min(len(onp_pool), n_cal - n_fw_pick)
+            n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
+            # Place pure FineWeb contiguously FIRST [0:cal_fw_end], STEM+Harmony SECOND [cal_fw_end:n_cal]!
+            fw_sel = [fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)] if n_fw_pick > 0 else []
+            onp_sel = [onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)] if n_onp_pick > 0 else []
+            cal_idxs = fw_sel + onp_sel
+            cal_fw_end = len(fw_sel)
+        elif fw_frac < 0.0:
+            cal_idxs = [int((i * n_tr) // n_cal) for i in range(n_cal)]
+            onp_set = set(onp_pool)
+            n_onp_pick = sum(1 for i in cal_idxs if i in onp_set)
+            n_fw_pick = n_cal - n_onp_pick
+        else:
+            n_fw_pick = min(len(fw_pool), int(round(n_cal * fw_frac)))
+            n_onp_pick = min(len(onp_pool), n_cal - n_fw_pick)
+            n_fw_pick = min(len(fw_pool), n_cal - n_onp_pick)
+            cal_idxs = sorted(
+                ([onp_pool[int((i * len(onp_pool)) // n_onp_pick)] for i in range(n_onp_pick)] if n_onp_pick > 0 else [])
+                + ([fw_pool[int((i * len(fw_pool)) // n_fw_pick)] for i in range(n_fw_pick)] if n_fw_pick > 0 else [])
+            )
+        n_cal = len(cal_idxs)
+        tr_ids = train_t["input_ids"][cal_idxs]  # (n_cal, T)
+        print(f"[qep-ldlq] Selected {n_cal} calibration seqs (fw={n_fw_pick} [{100*n_fw_pick/n_cal:.1f}%], harmony_onp={n_onp_pick}, cal_fw_end={cal_fw_end})", flush=True)
+
+        # Legacy held-out validation sequences: FineWeb FIRST ([:n_val_fw]), Harmony SECOND ([n_val_fw:])!
+        val_fw_idxs: List[int] = []
+        val_hm_idxs: List[int] = []
+        target_val_fw = 12 if dual_oracle_guard else 6
+        target_val_hm = 12 if dual_oracle_guard else 10
+        hm_doms = [k for k in val_slices if k != "fineweb"]
+        per_hm = max(2, (target_val_hm + max(1, len(hm_doms)) - 1) // max(1, len(hm_doms)))
+        if "fineweb" in val_slices:
+            a, b = val_slices["fineweb"]
+            val_fw_idxs = list(range(a, min(b, a + target_val_fw)))
+        for dk in hm_doms:
+            a, b = val_slices[dk]
+            val_hm_idxs.extend(list(range(a, min(b, a + per_hm))))
+        val_hm_idxs = val_hm_idxs[:target_val_hm]
+        n_val_fw = len(val_fw_idxs)
+        val_idxs = val_fw_idxs + val_hm_idxs
+        vl_ids = val_t["input_ids"][val_idxs]  # [:n_val_fw] = FineWeb, [n_val_fw:] = Harmony!
     n_val = vl_ids.shape[0]
     seq_len = tr_ids.shape[1]
 
@@ -1464,7 +2068,15 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
 
     alpha_qep = float(args.alpha_qep)
     bs_prop = 16 if n_cal >= 256 else 8
-    patched_tensors: Dict[str, Tuple[int, np.ndarray]] = {}
+    patched_tensors: Dict[str, Tuple[int, Any]] = {}
+    if template_bf16:
+        # Seed ALL 313 s2 F32 norm tensors directly from stage2_gguf unless overwritten by AWQ / T12d
+        n_seeded_norms = 0
+        for nm_s2, info_s2 in s2_tidx.items():
+            if info_s2.qtype_id == TYPE_F32:
+                patched_tensors[nm_s2] = (TYPE_F32, (stage2_gguf, info_s2.data_offset, info_s2.n_bytes))
+                n_seeded_norms += 1
+        print(f"[qep-ldlq] Seeded {n_seeded_norms} F32 norm tensors from {stage2_gguf.name}", flush=True)
     if use_ovr_special or template_bf16:
         patched_tensors["token_embd.weight"] = (emb_qid, emb_raw)
     chosen_qids: Dict[str, int] = {}
@@ -1475,9 +2087,12 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     n_awq_wins = 0
     n_cdq_wins = 0
     n_total_mats = 0
+    ffn_atomic_rollbacks = 0
 
     def _use_sb32_for(qid: int) -> bool:
-        if full_tuple_ldlq and qid in (TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S):
+        if full_tuple_ldlq and qid in (
+            TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S, TYPE_Q4_K, TYPE_IQ4_XS,
+        ):
             return False
         return True
 
@@ -1573,8 +2188,10 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         force_sb32: bool = False,
         V_drift: Optional[torch.Tensor] = None,
         passes_override: Optional[int] = None,
+        forced_alpha: Optional[float] = None,
+        out_meta: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, torch.Tensor, Tuple[float, float, float, float]]:
-        """Run LDLQ + optional Inversion-Free Asymmetric CDQuant (selecting alpha_asym via tail-aware dual val!)."""
+        """Run LDLQ + optional Inversion-Free CDQuant with 2-Alpha Warm-Start (0.0 -> 1-pass warm-start at cdq_alpha)."""
         nonlocal n_cdq_wins
         w_eval_ref = W_bf_ref if W_bf_ref is not None else W_bf
         H_for_ldlq = (H_q + lambda_v * V_drift) if (v2_balanced and V_drift is not None and lambda_v > 0.0 and pc is None) else H_q
@@ -1583,31 +2200,51 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             row_chunk=row_chunk, subblock_ldlq=(True if force_sb32 else _use_sb32_for(qid)), precomp=pc,
         )
         m0 = _val_mse_domains(wq0, xv_q_in, w_eval_ref, xv_bf_in)
+        if out_meta is not None:
+            out_meta["win_alpha"] = 0.0
         if cdq_passes <= 0 or qid not in CDQUANT_SUPPORTED_QTYPES:
             return rb0, wq0, m0
 
-        best_rb, best_wq, best_m = rb0, wq0, m0
+        best_rb, best_wq, best_m, best_a = rb0, wq0, m0, 0.0
         base_p = passes_override if passes_override is not None else cdq_passes
-        # Selective multi-pass on hard 2-bit formats & IQ4_XS/IQ3_S when overridden; 1 pass on middle 3/4-bit
         eff_passes = base_p if (passes_override is not None or qid in (TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S)) else min(1, base_p)
-        alphas_try = (cdq_alpha, 0.0) if cdq_alpha > 0.0 else (0.0,)
-        cdq_won_here = False
-        for a_cd in alphas_try:
-            rb_c, wq_c = cdquant_refine_ggml(
-                W_bf, wq0, rb0, H_q, C_cr, qid, n_passes=eff_passes, alpha_asym=a_cd,
-                row_chunk=row_chunk, W_bf_cross=W_bf_ref,
-                V_drift=(V_drift if v2_balanced else None),
-                lambda_v=(lambda_v if v2_balanced else 0.0),
+        v_arg = V_drift if v2_balanced else None
+        lv_arg = lambda_v if v2_balanced else 0.0
+
+        cands: List[Tuple[np.ndarray, torch.Tensor, Tuple[float, float, float, float], float]] = []
+        if forced_alpha is not None:
+            rb_f, wq_f = cdquant_refine_ggml(
+                W_bf, wq0, rb0, H_q, C_cr, qid, n_passes=eff_passes, alpha_asym=forced_alpha,
+                damp_frac=damp_frac, row_chunk=row_chunk, W_bf_cross=W_bf_ref,
+                V_drift=v_arg, lambda_v=lv_arg,
             )
-            mc = _val_mse_domains(wq_c, xv_q_in, w_eval_ref, xv_bf_in)
-            fw_ok = mc[1] <= best_m[1] * (1.0005 if v2_balanced else 1.001)
-            tail_ok = (not v2_balanced) or (mc[3] <= best_m[3] * 1.008)
-            if mc[0] < best_m[0] and fw_ok and mc[2] <= best_m[2] * 1.001 and tail_ok:
-                best_rb, best_wq, best_m = rb_c, wq_c, mc
+            cands.append((rb_f, wq_f, _val_mse_domains(wq_f, xv_q_in, w_eval_ref, xv_bf_in), forced_alpha))
+        else:
+            # 1. Always run symmetric a_cd = 0.0 (n_passes=eff_passes) and evaluate on guard_val
+            rb_0, wq_0 = cdquant_refine_ggml(
+                W_bf, wq0, rb0, H_q, C_cr, qid, n_passes=eff_passes, alpha_asym=0.0,
+                damp_frac=damp_frac, row_chunk=row_chunk, W_bf_cross=W_bf_ref,
+                V_drift=v_arg, lambda_v=lv_arg,
+            )
+            cands.append((rb_0, wq_0, _val_mse_domains(wq_0, xv_q_in, w_eval_ref, xv_bf_in), 0.0))
+            # 2. If cdq_alpha > 0.0 AND qid != TYPE_IQ4_XS, run 1 warm-start pass from (rb_0, wq_0) at alpha_asym=cdq_alpha
+            if cdq_alpha > 0.0 and qid != TYPE_IQ4_XS:
+                rb_ws, wq_ws = cdquant_refine_ggml(
+                    W_bf, wq_0, rb_0, H_q, C_cr, qid, n_passes=1, alpha_asym=cdq_alpha,
+                    damp_frac=damp_frac, row_chunk=row_chunk, W_bf_cross=W_bf_ref,
+                    V_drift=v_arg, lambda_v=lv_arg,
+                )
+                cands.append((rb_ws, wq_ws, _val_mse_domains(wq_ws, xv_q_in, w_eval_ref, xv_bf_in), cdq_alpha))
+
+        cdq_won_here = False
+        for rb_c, wq_c, mc, a_c in cands:
+            if _dual_accept(mc, best_m, qtype_changed=False):
+                best_rb, best_wq, best_m, best_a = rb_c, wq_c, mc, a_c
                 cdq_won_here = True
-                break
         if cdq_won_here:
             n_cdq_wins += 1
+        if out_meta is not None:
+            out_meta["win_alpha"] = best_a
         return best_rb, best_wq, best_m
 
     @torch.no_grad()
@@ -1676,10 +2313,9 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             H_q.div_(float(n_tok))
             C_cr.div_(float(n_tok))
 
-        # Validation post-norm inputs (3 streams: BF16, Unsloth true oracle, Nagi candidate!)
+        # Validation post-norm inputs (BF16 reference vs deployed quantized stream hv_q!)
         hv_bf = _rms_norm(Xv_in_bf, norm_bf, rms_eps)
         hv_q = _rms_norm(Xv_in_q, norm_cur, rms_eps)
-        hv_u = _rms_norm(Xv_in_u, norm_cur, rms_eps) if dual_oracle_guard else hv_q
 
         W_bfs = {nm: _load_bf16_mat(nm) for nm in mat_names}
         s2_data = {nm: _load_s2_mat(nm) for nm in mat_names}  # (qid, raw, W_s2)
@@ -1694,8 +2330,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         pc_256 = prepare_ldlq_cholesky(H_chol, bsz=256, damp_frac=damp_frac, use_block_order=True)
         pc_32 = prepare_ldlq_cholesky(H_chol, bsz=32, damp_frac=damp_frac, use_block_order=True) if any(target_qtypes[nm] == TYPE_Q8_0 for nm in mat_names) else None
 
-        # Evaluate Unsloth baseline on TRUE Unsloth oracle stream hv_u (ZERO unfair drift handicap!)
-        s2_errs = {nm: _val_mse_domains(s2_data[nm][2], hv_u, W_bfs[nm], hv_bf) for nm in mat_names}
+        # [P0-2] Evaluate W_s2 on DEPLOYED quantized stream hv_q (fixes counterfactual fallback & AWQ poisoning!)
+        s2_errs = {nm: _val_mse_domains(s2_data[nm][2], hv_q, W_bfs[nm], hv_bf) for nm in mat_names}
         g0_res: Dict[str, Tuple[int, np.ndarray, torch.Tensor, Tuple[float, float, float, float]]] = {}
         for nm in mat_names:
             qid = target_qtypes[nm]
@@ -1852,19 +2488,25 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             t_b0 = time.time()
             attn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_norm.weight")
             attn_norm_u = _load_f32_vec(f_s2, s2_tidx, f"{p}.attn_norm.weight")
-            q_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_q_norm.weight")
-            k_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_k_norm.weight")
-            post_attn_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_attention_norm.weight")
+            q_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_q_norm.weight")
+            k_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.attn_k_norm.weight")
+            post_attn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_attention_norm.weight")
+            q_norm_s2 = _load_f32_vec(f_s2, s2_tidx, f"{p}.attn_q_norm.weight")
+            k_norm_s2 = _load_f32_vec(f_s2, s2_tidx, f"{p}.attn_k_norm.weight")
+            post_attn_norm_s2 = _load_f32_vec(f_s2, s2_tidx, f"{p}.post_attention_norm.weight")
 
             wq_bf, wk_bf, wv_bf, wg_bf = (_load_bf16_mat(nm) for nm in attn_names)
             wq_q, wk_q, wv_q, wg_q = (attn_mats[nm][1] for nm in attn_names)
             wq_u, wk_u, wv_u, wg_u = (attn_u_mats[nm] for nm in attn_names)
 
-            def _attn_pre_o(x_in: torch.Tensor, nrm: torch.Tensor, wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wg: torch.Tensor) -> torch.Tensor:
+            def _attn_pre_o(
+                x_in: torch.Tensor, nrm: torch.Tensor, qn: torch.Tensor, kn: torch.Tensor,
+                wq: torch.Tensor, wk: torch.Tensor, wv: torch.Tensor, wg: torch.Tensor,
+            ) -> torch.Tensor:
                 b_c, t_c, _ = x_in.shape
                 ai = _rms_norm(x_in, nrm, rms_eps)
-                q = _rms_norm(F.linear(ai, wq).view(b_c, t_c, n_head, head_dim), q_norm, rms_eps).transpose(1, 2)
-                k = _rms_norm(F.linear(ai, wk).view(b_c, t_c, n_head_kv, head_dim), k_norm, rms_eps).transpose(1, 2)
+                q = _rms_norm(F.linear(ai, wq).view(b_c, t_c, n_head, head_dim), qn, rms_eps).transpose(1, 2)
+                k = _rms_norm(F.linear(ai, wk).view(b_c, t_c, n_head_kv, head_dim), kn, rms_eps).transpose(1, 2)
                 v = F.linear(ai, wv).view(b_c, t_c, n_head_kv, head_dim).transpose(1, 2)
                 if is_swa:
                     q = _apply_rope_norm(q, cos_rope, sin_rope)
@@ -1885,8 +2527,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 V_o_fw = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
                 for s in range(0, cal_fw_end, bs_prop):
                     s1 = min(cal_fw_end, s + bs_prop)
-                    ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
-                    oq = _attn_pre_o(X_q[s:s1], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
+                    ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, q_norm_bf, k_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
+                    oq = _attn_pre_o(X_q[s:s1], attn_norm_q, q_norm_s2, k_norm_s2, wq_q, wk_q, wv_q, wg_q)
                     if cache_attn_act:
                         ob_all[s:s1] = ob
                         oq_all[s:s1] = oq
@@ -1905,8 +2547,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 V_o_hm = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
                 for s in range(cal_fw_end, n_cal, bs_prop):
                     s1 = min(n_cal, s + bs_prop)
-                    ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
-                    oq = _attn_pre_o(X_q[s:s1], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
+                    ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, q_norm_bf, k_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
+                    oq = _attn_pre_o(X_q[s:s1], attn_norm_q, q_norm_s2, k_norm_s2, wq_q, wk_q, wv_q, wg_q)
                     if cache_attn_act:
                         ob_all[s:s1] = ob
                         oq_all[s:s1] = oq
@@ -1927,8 +2569,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 C_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
                 for s in range(0, n_cal, bs_prop):
                     s1 = min(n_cal, s + bs_prop)
-                    ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
-                    oq = _attn_pre_o(X_q[s:s1], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
+                    ob = _attn_pre_o(X_bf[s:s1], attn_norm_bf, q_norm_bf, k_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
+                    oq = _attn_pre_o(X_q[s:s1], attn_norm_q, q_norm_s2, k_norm_s2, wq_q, wk_q, wv_q, wg_q)
                     if cache_attn_act:
                         ob_all[s:s1] = ob
                         oq_all[s:s1] = oq
@@ -1939,15 +2581,16 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 H_o.div_(float(n_cal * seq_len))
                 C_o.div_(float(n_cal * seq_len))
 
-            ov_bf = torch.cat([_attn_pre_o(Xv_bf[s : s + 4], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf) for s in range(0, n_val, 4)], dim=0)
-            ov_q = torch.cat([_attn_pre_o(Xv_q[s : s + 4], attn_norm_q, wq_q, wk_q, wv_q, wg_q) for s in range(0, n_val, 4)], dim=0)
-            ov_u = torch.cat([_attn_pre_o(Xv_u[s : s + 4], attn_norm_u, wq_u, wk_u, wv_u, wg_u) for s in range(0, n_val, 4)], dim=0) if dual_oracle_guard else ov_q
+            ov_bf = torch.cat([_attn_pre_o(Xv_bf[s : s + 4], attn_norm_bf, q_norm_bf, k_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf) for s in range(0, n_val, 4)], dim=0)
+            ov_q = torch.cat([_attn_pre_o(Xv_q[s : s + 4], attn_norm_q, q_norm_s2, k_norm_s2, wq_q, wk_q, wv_q, wg_q) for s in range(0, n_val, 4)], dim=0)
+            ov_u = torch.cat([_attn_pre_o(Xv_u[s : s + 4], attn_norm_u, q_norm_s2, k_norm_s2, wq_u, wk_u, wv_u, wg_u) for s in range(0, n_val, 4)], dim=0) if dual_oracle_guard else ov_q
 
             wo_nm = f"{p}.attn_output.weight"
             wo_bf = _load_bf16_mat(wo_nm)
             wo_s2_qid, wo_s2_raw, wo_s2 = _load_s2_mat(wo_nm)
             wo_qid = target_qtypes[wo_nm]
-            wo_s2_m = _val_mse_domains(wo_s2, ov_u, wo_bf, ov_bf)
+            # [P0-2] Evaluate wo_s2 on DEPLOYED quantized stream ov_q!
+            wo_s2_m = _val_mse_domains(wo_s2, ov_q, wo_bf, ov_bf)
             wo_tgt, _ = compute_qep_target(wo_bf, H_o, C_o, alpha_qep=alpha_qep, damp_frac=(0.05 if cdq_passes > 0 else 0.01))
             wo_rb, wo_ldlq, wo_m = _quant_and_cdq(
                 wo_bf, wo_tgt, H_o, C_o, wo_qid, 0.01, ov_q, ov_bf,
@@ -1977,14 +2620,14 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             # Update residual streams X_bf, X_q, Xv_bf, Xv_q, Xv_u!
             for s in range(0, n_cal, bs_prop):
                 s1 = min(n_cal, s + bs_prop)
-                ob_s = ob_all[s:s1] if cache_attn_act else _attn_pre_o(X_bf[s:s1], attn_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
-                oq_s = oq_all[s:s1] if cache_attn_act else _attn_pre_o(X_q[s:s1], attn_norm_q, wq_q, wk_q, wv_q, wg_q)
-                X_bf[s:s1].add_(_rms_norm(F.linear(ob_s, wo_bf), post_attn_norm, post_norm_eps))
-                X_q[s:s1].add_(_rms_norm(F.linear(oq_s, wo_win), post_attn_norm, post_norm_eps))
-            Xv_bf.add_(_rms_norm(F.linear(ov_bf, wo_bf), post_attn_norm, post_norm_eps))
-            Xv_q.add_(_rms_norm(F.linear(ov_q, wo_win), post_attn_norm, post_norm_eps))
+                ob_s = ob_all[s:s1] if cache_attn_act else _attn_pre_o(X_bf[s:s1], attn_norm_bf, q_norm_bf, k_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
+                oq_s = oq_all[s:s1] if cache_attn_act else _attn_pre_o(X_q[s:s1], attn_norm_q, q_norm_s2, k_norm_s2, wq_q, wk_q, wv_q, wg_q)
+                X_bf[s:s1].add_(_rms_norm(F.linear(ob_s, wo_bf), post_attn_norm_bf, post_norm_eps))
+                X_q[s:s1].add_(_rms_norm(F.linear(oq_s, wo_win), post_attn_norm_s2, post_norm_eps))
+            Xv_bf.add_(_rms_norm(F.linear(ov_bf, wo_bf), post_attn_norm_bf, post_norm_eps))
+            Xv_q.add_(_rms_norm(F.linear(ov_q, wo_win), post_attn_norm_s2, post_norm_eps))
             if dual_oracle_guard:
-                Xv_u.add_(_rms_norm(F.linear(ov_u, wo_s2), post_attn_norm, post_norm_eps))
+                Xv_u.add_(_rms_norm(F.linear(ov_u, wo_s2), post_attn_norm_s2, post_norm_eps))
             del H_o, C_o, V_o, ob_all, oq_all, ov_bf, ov_q, ov_u, wq_bf, wk_bf, wv_bf, wg_bf, wq_q, wk_q, wv_q, wg_q, wq_u, wk_u, wv_u, wg_u, wo_bf, wo_s2, wo_ldlq, wo_win, attn_mats, attn_u_mats
             t_b = time.time() - t_b0
 
@@ -2002,7 +2645,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             t_d0 = time.time()
             ffn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.ffn_norm.weight")
             ffn_norm_u = _load_f32_vec(f_s2, s2_tidx, f"{p}.ffn_norm.weight")
-            post_ffn_norm = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_ffw_norm.weight")
+            post_ffn_norm_bf = _load_f32_vec(f_bf16, bf16_tidx, f"{p}.post_ffw_norm.weight")
+            post_ffn_norm_s2 = _load_f32_vec(f_s2, s2_tidx, f"{p}.post_ffw_norm.weight")
             fg_bf = _load_bf16_mat(ffn_in_names[0])
             fu_bf = _load_bf16_mat(ffn_in_names[1])
             fg_q = ffn_mats[ffn_in_names[0]][1]
@@ -2084,7 +2728,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 for s in range(0, n_val, 4)
             ], dim=0) if dual_oracle_guard else mv_q
 
-            fd_s2_m = _val_mse_domains(fd_s2, mv_u, fd_bf, mv_bf)
+            # [P0-2] Evaluate fd_s2 on DEPLOYED quantized stream mv_q!
+            fd_s2_m = _val_mse_domains(fd_s2, mv_q, fd_bf, mv_bf)
             fd_s2_err = fd_s2_m[0]
             # Pillar XI Theorem 11a: when CDQuant is active, SKIP 19968x19968 QEP matrix inversion (let Inversion-Free CDQ handle drift!)
             fd_alpha_qep = 0.0 if cdq_passes > 0 else alpha_qep
@@ -2092,9 +2737,10 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             H_d_chol = (H_d + lambda_v * V_d_ff) if (V_d_ff is not None and lambda_v > 0.0) else H_d
             pc_fd = prepare_ldlq_cholesky(H_d_chol, bsz=256, damp_frac=0.02, use_block_order=True)
             del H_d_chol
+            fd_meta: Dict[str, Any] = {}
             fd_rb, fd_ldlq, fd_m = _quant_and_cdq(
                 fd_bf, fd_tgt, H_d, C_d, fd_qid, 0.02, mv_q, mv_bf, pc=pc_fd, force_sb32=True,
-                V_drift=V_d_ff, passes_override=layer_cdq_p,
+                V_drift=V_d_ff, passes_override=layer_cdq_p, out_meta=fd_meta,
             )
             fd_err = fd_m[0]
 
@@ -2117,9 +2763,20 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             mv_q_awq = None
             mv_q_final = mv_q
             n_total_mats += 1
-            probe_fd_awq = (cs_d < 0.88 and (il <= 1 or il >= n_layer - 2))
-            if probe_fd_awq and fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS):
-                s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=0.25, s_min=0.25, s_max=4.0)
+            if enable_probe_fd_awq:
+                do_probe_fd_awq = (cs_d < 0.85) and (il <= 5 or il >= n_layer - 4 or fd_m[0] > 0.11)
+                fd_awq_gamma = 0.35
+                fd_awq_passes: Optional[int] = 1
+                fd_awq_alpha: Optional[float] = float(fd_meta.get("win_alpha", 0.0))
+                fd_awq_qtype_ok = fd_qid in SUPPORTED_LDLQ_QTYPES
+            else:
+                do_probe_fd_awq = (cs_d < 0.88 and (il <= 1 or il >= n_layer - 2))
+                fd_awq_gamma = 0.25
+                fd_awq_passes = layer_cdq_p
+                fd_awq_alpha = None
+                fd_awq_qtype_ok = fd_qid not in (TYPE_IQ2_S, TYPE_IQ2_XXS)
+            if do_probe_fd_awq and fd_awq_qtype_ok:
+                s_d = compute_awq_gauge(a_rms_d, w_rms_d, gamma=fd_awq_gamma, s_min=0.25, s_max=4.0)
                 pc_fd_awq = scale_ldlq_cholesky_awq(pc_fd, s_d)
                 inv_sd = 1.0 / s_d
                 H_d_awq = H_d * (inv_sd[:, None] * inv_sd[None, :])
@@ -2135,7 +2792,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 fd_rb_awq, fd_ldlq_awq, fd_m_awq = _quant_and_cdq(
                     fd_bf * s_d[None, :], fd_tgt * s_d[None, :], H_d_awq, C_d_awq, fd_qid, 0.02,
                     mv_q_awq, mv_bf, pc=pc_fd_awq, W_bf_ref=fd_bf, force_sb32=True,
-                    V_drift=V_d_awq, passes_override=layer_cdq_p,
+                    V_drift=V_d_awq, passes_override=fd_awq_passes, forced_alpha=fd_awq_alpha,
                 )
                 del H_d_awq, C_d_awq, V_d_awq
                 tail_fd_ok = (not v2_balanced) or (fd_m_awq[3] <= fd_best_m[3] * 1.008)
@@ -2165,18 +2822,72 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                         patched_tensors[fd_nm] = (fd_s2_qid, fd_s2_raw)
             del V_d_ff
 
+            # [P0-2] FFN-Atomic Rollback Guard: compare full nonlinear FFN block output on exact deployed Xv_q!
+            fg_nm, fu_nm = ffn_in_names[0], ffn_in_names[1]
+            fg_s2_qid = int(s2_tidx[fg_nm].qtype_id)
+            fu_s2_qid = int(s2_tidx[fu_nm].qtype_id)
+            ffn_same_qtype = (
+                chosen_qids[fg_nm] == fg_s2_qid
+                and chosen_qids[fu_nm] == fu_s2_qid
+                and chosen_qids[fd_nm] == fd_s2_qid
+            )
+            ffn_rolled_back = False
+            if ffn_same_qtype:
+                y_ffn_bf = _rms_norm(F.linear(mv_bf, fd_bf), post_ffn_norm_bf, post_norm_eps)
+                y_ffn_cand = _rms_norm(F.linear(mv_q_final, fd_best_w), post_ffn_norm_s2, post_norm_eps)
+                mv_s2_on_q = torch.cat([
+                    F.silu(F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_u, rms_eps), fg_u))
+                    * F.linear(_rms_norm(Xv_q[s : s + 4], ffn_norm_u, rms_eps), fu_u)
+                    for s in range(0, n_val, 4)
+                ], dim=0)
+                y_ffn_s2 = _rms_norm(F.linear(mv_s2_on_q, fd_s2), post_ffn_norm_s2, post_norm_eps)
+                ffn_cand_m = eval_output_mse_domains(y_ffn_cand, y_ffn_bf, n_val_fw)
+                ffn_s2_m = eval_output_mse_domains(y_ffn_s2, y_ffn_bf, n_val_fw)
+                if should_rollback_ffn_block(ffn_cand_m, ffn_s2_m, fw_tol=pareto_fw_tol, fwt_tol=1.005):
+                    ffn_rolled_back = True
+                    ffn_atomic_rollbacks += 1
+                    ffn_norm_q = ffn_norm_u
+                    fg_q = fg_u
+                    fu_q = fu_u
+                    fd_best_w = fd_s2
+                    mv_q_final = mv_s2_on_q
+                    chosen_qids[fg_nm] = fg_s2_qid
+                    chosen_qids[fu_nm] = fu_s2_qid
+                    chosen_qids[fd_nm] = fd_s2_qid
+                    if template_bf16:
+                        info_fn = s2_tidx[f"{p}.ffn_norm.weight"]
+                        patched_tensors[f"{p}.ffn_norm.weight"] = (TYPE_F32, (stage2_gguf, info_fn.data_offset, info_fn.n_bytes))
+                        patched_tensors[fg_nm] = (fg_s2_qid, read_tensor_raw(f_s2, s2_tidx[fg_nm]))
+                        patched_tensors[fu_nm] = (fu_s2_qid, read_tensor_raw(f_s2, s2_tidx[fu_nm]))
+                        patched_tensors[fd_nm] = (fd_s2_qid, fd_s2_raw)
+                    else:
+                        patched_tensors.pop(f"{p}.ffn_norm.weight", None)
+                        patched_tensors.pop(fg_nm, None)
+                        patched_tensors.pop(fu_nm, None)
+                        patched_tensors.pop(fd_nm, None)
+                    print(
+                        f"  [ffn-atomic-rollback] L{il:02d} ROLLED BACK (all={ffn_cand_m[0]:.5f} vs {ffn_s2_m[0]:.5f}, "
+                        f"fw={ffn_cand_m[1]:.5f} vs {ffn_s2_m[1]:.5f}, fwt={ffn_cand_m[3]:.5f} vs {ffn_s2_m[3]:.5f})",
+                        flush=True,
+                    )
+                del y_ffn_bf, y_ffn_cand, y_ffn_s2, mv_s2_on_q
+
             # Update residual streams X_bf, X_q, Xv_bf, Xv_q, Xv_u after FFN!
             for s in range(0, n_cal, bs_prop):
                 hb_in = _rms_norm(X_bf[s : s + bs_prop], ffn_norm_bf, rms_eps)
                 hq_in = _rms_norm(X_q[s : s + bs_prop], ffn_norm_q, rms_eps)
                 mid_b = F.silu(F.linear(hb_in, fg_bf)) * F.linear(hb_in, fu_bf)
                 mid_q = F.silu(F.linear(hq_in, fg_q)) * F.linear(hq_in, fu_q)
-                X_bf[s : s + bs_prop].add_(_rms_norm(F.linear(mid_b, fd_bf), post_ffn_norm, post_norm_eps))
-                X_q[s : s + bs_prop].add_(_rms_norm(F.linear(mid_q, fd_best_w), post_ffn_norm, post_norm_eps))
-            Xv_bf.add_(_rms_norm(F.linear(mv_bf, fd_bf), post_ffn_norm, post_norm_eps))
-            Xv_q.add_(_rms_norm(F.linear(mv_q_final, fd_best_w), post_ffn_norm, post_norm_eps))
+                X_bf[s : s + bs_prop].add_(_rms_norm(F.linear(mid_b, fd_bf), post_ffn_norm_bf, post_norm_eps))
+                X_q[s : s + bs_prop].add_(_rms_norm(F.linear(mid_q, fd_best_w), post_ffn_norm_s2, post_norm_eps))
+            Xv_bf.add_(_rms_norm(F.linear(mv_bf, fd_bf), post_ffn_norm_bf, post_norm_eps))
+            Xv_q.add_(_rms_norm(F.linear(mv_q_final, fd_best_w), post_ffn_norm_s2, post_norm_eps))
             if dual_oracle_guard:
-                Xv_u.add_(_rms_norm(F.linear(mv_u, fd_s2), post_ffn_norm, post_norm_eps))
+                Xv_u.add_(_rms_norm(F.linear(mv_u, fd_s2), post_ffn_norm_s2, post_norm_eps))
+
+            # Read-only diagnostic telemetry: rel_L2(Xv_q, Xv_bf) vs rel_L2(Xv_u, Xv_bf)
+            xv_q_mse = eval_output_mse_domains(Xv_q, Xv_bf, n_val_fw)
+            xv_u_mse = eval_output_mse_domains(Xv_u, Xv_bf, n_val_fw) if dual_oracle_guard else xv_q_mse
 
             row_stat = {
                 "il": il,
@@ -2187,6 +2898,11 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 "fd_best": round(fd_best_err, 5),
                 "fd_cut_pct": round(100.0 * (fd_s2_err - fd_best_err) / max(fd_s2_err, 1e-12), 2),
                 "fd_awq": fd_awq_used,
+                "ffn_atomic_rollback": ffn_rolled_back,
+                "xv_rel_l2_q": round(math.sqrt(xv_q_mse[0]), 5),
+                "xv_rel_l2_u": round(math.sqrt(xv_u_mse[0]), 5),
+                "xv_rel_l2_q_fw": round(math.sqrt(xv_q_mse[1]), 5),
+                "xv_rel_l2_u_fw": round(math.sqrt(xv_u_mse[1]), 5),
                 "s": round(time.time() - tl, 1),
             }
             layer_stats.append(row_stat)
@@ -2196,7 +2912,8 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 print(
                     f"[qep-ldlq] L{il:02d} ({row_stat['s']}s{dt_str}): attn={info_a['cut_pct']:+.1f}%(awq={info_a['awq']}) "
                     f"wo={row_stat['wo_cut_pct']:+.1f}% ffn_in={info_c['cut_pct']:+.1f}%(awq={info_c['awq']}) "
-                    f"fd={row_stat['fd_cut_pct']:+.1f}%(awq={fd_awq_used}) cdq_wins={n_cdq_wins}",
+                    f"fd={row_stat['fd_cut_pct']:+.1f}%(awq={fd_awq_used},rb={ffn_rolled_back}) "
+                    f"xv_l2={row_stat['xv_rel_l2_q']:.4f}/{row_stat['xv_rel_l2_u']:.4f} cdq_wins={n_cdq_wins}",
                     flush=True,
                 )
             del H_d, C_d, fd_bf, fd_s2, fd_tgt, fd_ldlq, fd_ldlq_awq, fd_best_w, fg_bf, fu_bf, fg_q, fu_q, fg_u, fu_u, fu_scaled_q, mv_bf, mv_q, mv_u, mv_q_awq, ffn_mats, ffn_u_mats
@@ -2261,20 +2978,30 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         lm_bf = _load_bf16_mat("output.weight")
         lm_s2_qid, lm_s2_raw, lm_s2_w = _load_s2_mat("output.weight")
         lm_qid = target_qtypes["output.weight"]
-        lm_s2_m = _val_mse_domains(lm_s2_w, hv_lm_u, lm_bf, hv_lm_bf)
+        # [P0-2] Evaluate lm_s2_w on DEPLOYED quantized stream hv_lm_q!
+        lm_s2_m = _val_mse_domains(lm_s2_w, hv_lm_q, lm_bf, hv_lm_bf)
         lm_s2_err, lm_s2_fw, lm_s2_hm, _ = lm_s2_m
         a_rms_lm = H_lm.diagonal().clamp_min(1e-8).sqrt()
         w_rms_lm = lm_bf.float().square().mean(dim=0).sqrt()
 
-        # Exact 5-channel val_24 KL + Margin + FineWeb p99 oracle for output.weight in v2_balanced mode!
-        use_kl_lm_oracle = bool(v2_balanced and is_jinja_prep and ctrl_ids)
+        # Exact 5-channel guard_val KL + Margin + FineWeb p99 oracle for output.weight in v2_balanced mode!
+        use_kl_lm_oracle = bool(v2_balanced and (is_jinja_prep or disjoint_guard_val))
         if use_kl_lm_oracle:
             from nagi_quant.run_sprint import _weighted_mopkl_loss_and_metrics
-            ctrl_t_lm = torch.tensor(ctrl_ids, dtype=torch.long, device=device)
+            clean_ctrl_lm = [t for t in ctrl_ids if t >= 200000]
+            ctrl_t_lm = torch.tensor(clean_ctrl_lm or ctrl_ids, dtype=torch.long, device=device) if (clean_ctrl_lm or ctrl_ids) else None
             vl_ids_gpu = vl_ids.to(device)
-            vl_top_idx = val_t["top_idx"][val_idxs]
-            vl_top_prob = val_t["top_prob"][val_idxs]
-            vl_tail_prob = val_t["tail_prob"][val_idxs]
+            if disjoint_guard_val:
+                # [R3-P0-A] Compute exact BF16 top-128 targets on-the-fly for disjoint guard_val (<0.8s on GPU!)
+                t_ek = time.time()
+                vl_top_idx, vl_top_prob, vl_tail_prob = extract_bf16_topk_targets(
+                    hv_lm_bf, lm_bf, logit_scale=logit_scale, softcap=softcap, top_k=128, batch_size=4,
+                )
+                print(f"  [lm-head] Extracted exact on-the-fly BF16 top-128 targets for {n_val} guard_val seqs in {time.time()-t_ek:.2f}s", flush=True)
+            else:
+                vl_top_idx = val_t["top_idx"][val_idxs]
+                vl_top_prob = val_t["top_prob"][val_idxs]
+                vl_tail_prob = val_t["tail_prob"][val_idxs]
 
             def _eval_lm_kl24(H_in: torch.Tensor, W_mat: torch.Tensor, scale: float = 1.0) -> Dict[str, float]:
                 kls: List[float] = []
@@ -2289,12 +3016,13 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     ti = vl_top_idx[p_i:e_i].to(device, dtype=torch.long)
                     tp = vl_top_prob[p_i:e_i].to(device)
                     tl = vl_tail_prob[p_i:e_i].to(device)
-                    cm = torch.isin(vl_ids_gpu[p_i:e_i, 1:], ctrl_t_lm)
+                    cm = torch.isin(vl_ids_gpu[p_i:e_i, 1:], ctrl_t_lm) if ctrl_t_lm is not None else None
                     lsm = F.log_softmax(z, dim=-1)
                     for bi in range(e_i - p_i):
+                        cm_i = cm[bi : bi + 1] if cm is not None else None
                         _, kv_i, mv_i, _, _ = _weighted_mopkl_loss_and_metrics(
                             z[bi : bi + 1], ti[bi : bi + 1], tp[bi : bi + 1], tl[bi : bi + 1],
-                            ctrl_mask=cm[bi : bi + 1], ctrl_weight=1.0, lambda_margin=0.20, margin_cap=2.0,
+                            ctrl_mask=cm_i, ctrl_weight=1.0, lambda_margin=0.20, margin_cap=2.0,
                         )
                         kls.append(float(kv_i.item()))
                         margs.append(float(mv_i.item()))
@@ -2388,7 +3116,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                         lm_best_cfg = {"alpha_qep": a_try, "gamma": 0.0, "t12d_gamma": 1.0, "qtype": TYPE_NAMES[lm_qid]}
                         best_a_for_awq = a_try
                 del wq_try
-            if cdq_passes <= 0 or v2_balanced:
+            if cdq_passes <= 0:
                 w_tgt_lm, _ = compute_qep_target(lm_bf, H_lm, C_lm, alpha_qep=best_a_for_awq, damp_frac=0.02)
                 s_lm = compute_awq_gauge(a_rms_lm, w_rms_lm, gamma=0.25, s_min=0.25, s_max=4.0)
                 pc_try = scale_ldlq_cholesky_awq(pc_lm, s_lm)
@@ -2489,25 +3217,32 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # Assemble Stage3 GGUF via bit-exact assemble_mixed_gguf (uses clean upstream BF16 metadata when template_bf16=True!)
+    # Assemble Stage3 GGUF via bit-exact assemble_mixed_gguf (clean BF16 metadata + file_type=19 MOSTLY_IQ2_XXS!)
     dst_name = str(getattr(args, "dst_name", "") or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf")
     stage3_gguf = out_dir / dst_name
     tmpl_src = bf16_path if template_bf16 else stage2_gguf
-    p_stats = assemble_mixed_gguf(tmpl_src, stage3_gguf, patched_tensors)
+    p_stats = assemble_mixed_gguf(
+        tmpl_src, stage3_gguf, patched_tensors,
+        patch_file_type=(19 if (template_bf16 or e18c_plan or knee_kv_only) else None),
+    )
+    if e18c_plan:
+        assert int(p_stats["bytes"]) < 10 * (1024**3), f"E18c GGUF exceeded 10.0000 GiB: {p_stats}"
     print(
         f"[qep-ldlq] Assembled Stage3 GGUF: {p_stats} (wins={n_ldlq_wins}/{n_total_mats}, "
-        f"iq4xs_wins={n_iq4xs_wins}/{n_iq4xs_total}, awq_wins={n_awq_wins})",
+        f"iq4xs_wins={n_iq4xs_wins}/{n_iq4xs_total}, awq_wins={n_awq_wins}, ffn_rollbacks={ffn_atomic_rollbacks})",
         flush=True,
     )
 
     @torch.no_grad()
     def _eval_4domain_streaming(gguf_p: Path) -> Dict[str, Any]:
-        """OOM-proof 14 GB streaming layer-by-layer val_64 evaluator with exact FineWeb p50/p90/p99/max telemetry."""
+        """OOM-proof 14 GB streaming layer-by-layer val_64 evaluator with dual ctrl_ids + FineWeb p50/p90/p99/max."""
         from nagi_quant.run_sprint import _weighted_mopkl_loss_and_metrics
         _, tidx_e = read_gguf_index(gguf_p)
         ids_e = val_t["input_ids"].to(device)
         n_v_e = ids_e.shape[0]
         ctrl_t_e = torch.tensor(ctrl_ids, dtype=torch.long, device=device)
+        ctrl_ids_clean = [t for t in ctrl_ids if t >= 200000]
+        ctrl_t_clean_e = torch.tensor(ctrl_ids_clean, dtype=torch.long, device=device) if ctrl_ids_clean else None
         fw_a_e, fw_b_e = int(val_slices["fineweb"][0]), int(val_slices["fineweb"][1])
         with open(gguf_p, "rb") as fe:
             def _lq(nm: str) -> torch.Tensor:
@@ -2556,6 +3291,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             We = _lq("output.weight")
             kl_l, m_l, fl_l, fw_toks_e = [], [], [], []
             ckl_s, ctok_c = 0.0, 0.0
+            ckl_clean_s, ctok_clean_c = 0.0, 0.0
             for p_i in range(0, n_v_e, 4):
                 e_i = min(n_v_e, p_i + 4)
                 z = F.linear(He[p_i:e_i], We)[:, :-1, :].float() * logit_scale
@@ -2565,6 +3301,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                 tp = val_t["top_prob"][p_i:e_i].to(device)
                 tl = val_t["tail_prob"][p_i:e_i].to(device)
                 cm_b = torch.isin(ids_e[p_i:e_i, 1:], ctrl_t_e)
+                cm_clean_b = torch.isin(ids_e[p_i:e_i, 1:], ctrl_t_clean_e) if ctrl_t_clean_e is not None else None
                 lsm = F.log_softmax(z, dim=-1)
                 for bi in range(e_i - p_i):
                     cm_i = cm_b[bi : bi + 1]
@@ -2579,6 +3316,17 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
                     if cc > 0:
                         ckl_s += float(ckv_i.item()) * cc
                         ctok_c += cc
+                    if cm_clean_b is not None:
+                        cm_ci = cm_clean_b[bi : bi + 1]
+                        cc_cl = float(cm_ci.sum().item())
+                        if cc_cl > 0:
+                            lp_q_c = torch.gather(lsm[bi : bi + 1], dim=-1, index=ti[bi : bi + 1])
+                            tp_f_c = tp[bi : bi + 1].float().clamp_min(1e-7)
+                            tl_f_c = tl[bi : bi + 1].float().clamp_min(1e-7)
+                            st_c = torch.exp(lp_q_c).sum(dim=-1).clamp(0.0, 1.0 - 1e-7)
+                            fkl_c = (tp_f_c * (torch.log(tp_f_c) - lp_q_c)).sum(dim=-1) + tl_f_c * (torch.log(tl_f_c) - torch.log((1.0 - st_c).clamp_min(1e-7)))
+                            ckl_clean_s += float((fkl_c * cm_ci.float()).sum().item())
+                            ctok_clean_c += cc_cl
                     if fw_a_e <= (p_i + bi) < fw_b_e:
                         lp_q = torch.gather(lsm[bi : bi + 1], dim=-1, index=ti[bi : bi + 1])
                         tp_f = tp[bi : bi + 1].float().clamp_min(1e-7)
@@ -2595,6 +3343,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             return d
         kd = _ag(kl_l, 6)
         kd["jinja_ctrl"] = round(ckl_s / max(ctok_c, 1.0), 6)
+        kd["jinja_ctrl_clean"] = round(ckl_clean_s / max(ctok_clean_c, 1.0), 6) if ctok_clean_c > 0 else 0.0
         md = _ag(m_l, 6)
         fld = _ag(fl_l, 3)
         fw_arr = np.concatenate(fw_toks_e) if fw_toks_e else np.zeros(1)
@@ -2604,6 +3353,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             "flip_pct": fld,
             "composite": round(kd["overall"] + 0.20 * md["overall"], 6),
             "ctrl_tokens_eval": int(round(ctok_c)),
+            "ctrl_tokens_eval_clean": int(round(ctok_clean_c)),
             "fw_0_12_kl": round(float(np.mean(kl_l[fw_a_e : fw_a_e + 12])), 6),
             "fw_12_20_kl": round(float(np.mean(kl_l[fw_a_e + 12 : fw_b_e])), 6),
             "fw_tok_kl_p50": round(float(np.percentile(fw_arr, 50)), 6),
@@ -2613,11 +3363,41 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             "fw_frac_kl_gt_1": round(float((fw_arr > 1.0).mean()), 5),
         }
 
-    # Evaluate Stage3 (and exact stage2 baseline) on full 64-seq held-out val!
+    # Evaluate Stage3 (and load cached/skipped OR live stage2 baseline) on full 64-seq held-out val!
+    base_val64_json_arg = str(getattr(args, "baseline_val64_json", "") or "")
+    skip_base_val64 = bool(getattr(args, "skip_baseline_val64", False))
+    stage2_cache_p = stage2_gguf.parent / "stage2_val64_cache.json"
+
+    def _resolve_baseline_val64() -> Optional[Dict[str, Any]]:
+        if base_val64_json_arg and Path(base_val64_json_arg).exists():
+            raw_b = json.loads(Path(base_val64_json_arg).read_text())
+            return raw_b.get("baseline_val64", raw_b)
+        if stage2_cache_p.exists():
+            try:
+                raw_c = json.loads(stage2_cache_p.read_text())
+                if raw_c.get("_stage2_name") in (None, stage2_gguf.name):
+                    return raw_c.get("baseline_val64", raw_c)
+            except Exception:
+                pass
+        if skip_base_val64:
+            if "IQ2_XXS" in stage2_gguf.name:
+                return dict(VERIFIED_UNSLOTH_XXS_VAL64)
+            return prep_meta.get("unsloth_val_64", dict(VERIFIED_UNSLOTH_XXS_VAL64))
+        return None
+
     if is_jinja_prep and ctrl_ids:
         if v2_balanced:
             s3_val = _eval_4domain_streaming(stage3_gguf)
-            u_val64 = _eval_4domain_streaming(stage2_gguf)
+            cached_u = _resolve_baseline_val64()
+            if cached_u is not None:
+                u_val64 = cached_u
+                print(f"[qep-ldlq] Reused baseline_val64 (skip/cache, saved ~60s): ov={u_val64['kl']['overall']:.6f}", flush=True)
+            else:
+                u_val64 = _eval_4domain_streaming(stage2_gguf)
+                try:
+                    stage2_cache_p.write_text(json.dumps({"_stage2_name": stage2_gguf.name, "baseline_val64": u_val64}, indent=2))
+                except OSError:
+                    pass
         else:
             from nagi_quant.run_sprint import _eval_4domain
             s3_model = MuseGlimmerGGUFModel(stage3_gguf, device=device, trainable=False)
@@ -2625,7 +3405,10 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
             del s3_model
             gc.collect()
             torch.cuda.empty_cache()
-            if stage2_gguf.name != Path(prep_meta.get("unsloth_path", "")).name:
+            cached_u = _resolve_baseline_val64()
+            if cached_u is not None:
+                u_val64 = cached_u
+            elif stage2_gguf.name != Path(prep_meta.get("unsloth_path", "")).name:
                 base_m = MuseGlimmerGGUFModel(stage2_gguf, device=device, trainable=False)
                 u_val64 = _eval_4domain(base_m, val_t, val_slices, ctrl_ids, device=device, bs=4)
                 del base_m
@@ -2639,7 +3422,7 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         del s3_model
         gc.collect()
         torch.cuda.empty_cache()
-        u_val64 = prep_meta["unsloth_val_64"]
+        u_val64 = _resolve_baseline_val64() or prep_meta["unsloth_val_64"]
 
     verify_res = None
     math_canary = None
@@ -2687,8 +3470,17 @@ def cmd_qep_ldlq(args: argparse.Namespace) -> None:
         "ldlq_wins": n_ldlq_wins,
         "cdq_wins": n_cdq_wins,
         "cdq_passes": cdq_passes,
+        "cdq_alpha": cdq_alpha,
+        "lambda_v": lambda_v,
+        "pareto_fw_tol": pareto_fw_tol,
         "full_tuple_ldlq": full_tuple_ldlq,
         "dual_oracle_guard": dual_oracle_guard,
+        "disjoint_guard_val": disjoint_guard_val,
+        "leak_split_meta": leak_split_meta,
+        "n_dropped_leak": leak_split_meta["n_dropped_leak"] if leak_split_meta else 0,
+        "n_clean_fw": leak_split_meta["n_clean_fw"] if leak_split_meta else None,
+        "n_clean_hm": leak_split_meta["n_clean_hm"] if leak_split_meta else None,
+        "ffn_atomic_rollbacks": ffn_atomic_rollbacks,
         "iq4xs_wins": n_iq4xs_wins,
         "iq4xs_total": n_iq4xs_total,
         "total_mats": n_total_mats,
@@ -3046,7 +3838,7 @@ def cmd_apex_build(args: argparse.Namespace) -> None:
 
     s3_sum = json.loads((s3_dir / "qep_ldlq_summary.json").read_text())
     s3_val = s3_sum["stage3_val64"]
-    u_val = s3_sum["unsloth_val64"]
+    u_val = s3_sum.get("baseline_val64") or s3_sum["unsloth_val64"]
     s3_pareto_ok = (
         s3_val["kl"]["fineweb"] < u_val["kl"]["fineweb"]
         and s3_val["kl"]["code"] < u_val["kl"]["code"]
@@ -3140,20 +3932,25 @@ def main() -> None:
     p3.add_argument("--alpha-qep", type=float, default=0.35)
     p3.add_argument("--kv-to-q8", action="store_true")
     p3.add_argument("--knee-kv-only", action="store_true")
+    p3.add_argument("--e18c-plan", action="store_true")
     p3.add_argument("--allow-mid-iq3s-donors", action="store_true")
     p3.add_argument("--cdq-passes", type=int, default=0)
     p3.add_argument("--cdq-alpha", type=float, default=0.35)
     p3.add_argument("--full-tuple-ldlq", action="store_true")
     p3.add_argument("--dual-oracle-guard", action="store_true")
+    p3.add_argument("--disjoint-guard-val", action="store_true")
+    p3.add_argument("--probe-fd-awq", action="store_true")
+    p3.add_argument("--baseline-val64-json", default="")
+    p3.add_argument("--skip-baseline-val64", action="store_true")
     p3.add_argument("--verify-logits", action="store_true")
     p3.add_argument("--template-bf16", action="store_true")
     p3.add_argument("--dst-name", default="Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf")
     p3.add_argument("--eval-math", type=int, default=0)
     p3.add_argument("--cache", default="/results/cache")
-    p3.add_argument("--pareto-fw-tol", type=float, default=1.005)
+    p3.add_argument("--pareto-fw-tol", type=float, default=None)
     p3.add_argument("--awq-norm-thresh", type=float, default=0.78)
     p3.add_argument("--v2-balanced", action="store_true")
-    p3.add_argument("--lambda-v", type=float, default=0.0)
+    p3.add_argument("--lambda-v", type=float, default=None)
     p3.add_argument("--skip-smoke", action="store_true")
     p3.set_defaults(func=cmd_qep_ldlq)
 

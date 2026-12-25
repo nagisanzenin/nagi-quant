@@ -1585,6 +1585,43 @@ def _extract_mc_letter(text: str) -> str:
     return ""
 
 
+def _extract_mc_letter_v2(text: str) -> str:
+    """Strict case-sensitive MMLU-Pro choice extractor (zero false matches on math vars or English words)."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"[\*`]+", "", text).strip()
+    if not cleaned:
+        return ""
+    # 1. Case-sensitive \boxed{X} or \boxed{\text{X}} / \textbf / \mathrm / \mathbf
+    m = list(re.finditer(
+        r"\\boxed\{\s*(?:\\(?:text|textbf|mathrm|mathbf)\{\s*[\(\[]?\s*([A-J])\s*[\)\]]?\.?\s*\}|[\(\[]?\s*([A-J])\s*[\)\]]?\.?)\s*\}",
+        cleaned,
+    ))
+    if m:
+        return m[-1].group(1) or m[-1].group(2)
+    # 2. Explicit "Final Answer / The Answer / Answer is/:" with case-sensitive [A-J] + non-letter lookahead
+    m = list(re.finditer(
+        r"(?i:\bfinal\s+answer|\bthe\s+answer|\banswer)\s*(?i:is|:)\s*(?:(?i:option|choice)\s+)?[\(\[\$\s]*([A-J])(?![a-zA-Z])",
+        cleaned,
+    ))
+    if m:
+        return m[-1].group(1)
+    # 3. Explicit "option (C)" / "choice (C)" with case-sensitive [A-J] + non-letter lookahead
+    m = list(re.finditer(
+        r"(?i:\boption|\bchoice)\s*(?i:is|:)?\s*[\(\[\$\s]*([A-J])(?![a-zA-Z])",
+        cleaned,
+    ))
+    if m:
+        return m[-1].group(1)
+    # 4. Final standalone [A-J] line (e.g. "B", "(B)", "B.", "B)")
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if lines:
+        m_last = re.fullmatch(r"[\(\[\$]?([A-J])[\)\]\$]?\.?", lines[-1])
+        if m_last:
+            return m_last.group(1)
+    return ""
+
+
 def _eval_one_arm(
     label: str,
     gguf_path: Path,

@@ -1,0 +1,18 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar13_SchurCDQ_DeployedOracle_ZeroLeak.lean
+=== COMPILE & AXIOM AUDIT ===
+'SchurCDQDeployedOracle.theorem13a_exact_block_newton_completion_of_squares' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'SchurCDQDeployedOracle.theorem13b_diagonal_proxy_exact_energy_loss_law' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'SchurCDQDeployedOracle.theorem13c_schur_precision_conditional_tightness' depends on axioms: [propext]
+'SchurCDQDeployedOracle.theorem13d_deployed_stream_fallback_optimality' depends on axioms: [propext]
+'SchurCDQDeployedOracle.multiblock_deployed_gate_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SchurCDQDeployedOracle.theorem13e_q4k_2d_kkt_boundary_face_optimality' depends on axioms: [propext]
+'SchurCDQDeployedOracle.theorem13f_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SchurCDQDeployedOracle.theorem13g_concrete_e18c_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

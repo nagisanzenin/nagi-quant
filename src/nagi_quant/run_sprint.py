@@ -17,10 +17,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gc
+import gzip
 import json
 import math
 import os
 import shutil
+import subprocess
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -54,6 +57,8 @@ from nagi_quant.run_post_rco import (
     _chat_batch,
     _download_cached,
     _extract_mc_letter,
+    _extract_mc_letter_v2,
+    _find_bin,
     _grade_humaneval_one,
     _load_eval_benchmarks,
     _mopkl_loss_and_metrics,
@@ -62,6 +67,7 @@ from nagi_quant.run_post_rco import (
     _stop_llama_server,
     _tokenize_server,
     _verify_pytorch_vs_llamacpp,
+    _wait_server,
 )
 
 
@@ -176,11 +182,8 @@ def _discover_ctrl_token_ids(
         ids = _tokenize_special(port, tok_s, add_special=False, parse_special=True)
         if len(ids) == 1:
             found.add(int(ids[0]))
-    if p_toks:
+    if p_toks and int(p_toks[0]) >= 200000:
         found.add(int(p_toks[0]))
-        found.add(int(p_toks[-1]))
-    if sample_gen_toks:
-        found.add(int(sample_gen_toks[-1]))
     return sorted(found)
 
 
@@ -1991,8 +1994,8 @@ def cmd_prep_cdq_1m(args: argparse.Namespace) -> None:
 
     all_seqs = s_fw + s_stem + s_hm
     ids_t = torch.tensor(all_seqs, dtype=torch.long)
-    n_with_ctrl = int((ids_t >= 200000).any(dim=1).sum().item())
-    ctrl_tok_cnt = int((ids_t >= 200000).sum().item())
+    n_with_ctrl = int((ids_t >= 200007).any(dim=1).sum().item())
+    ctrl_tok_cnt = int((ids_t >= 200007).sum().item())
     torch.save({"input_ids": ids_t}, out_dir / "teacher_train_jinja.pt")
 
     summary = {
@@ -2451,6 +2454,385 @@ def cmd_probe_e18a(args: argparse.Namespace) -> None:
     print(f"[e18a] FORENSICS: {json.dumps(forensics, indent=2)}", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# 7. POOLED-EVAL-V2: Single-Pool 1,064-Prompt Longest-First Eval + Dual Grading
+# ---------------------------------------------------------------------------
+
+def _start_llama_server_v2(
+    gguf_path: Path,
+    port: int,
+    ctx_size: int = 3072,
+    parallel: int = 96,
+    threads_http: int = 16,
+    reasoning_effort: str = "low",
+    ngl: int = 99,
+) -> Tuple[subprocess.Popen, Path]:
+    srv_bin = _find_bin("llama-server")
+    log_path = Path(tempfile.gettempdir()) / f"llama_server_{port}.log"
+    cmd = [
+        srv_bin,
+        "-m", str(gguf_path),
+        "-ngl", str(ngl),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--ctx-size", str(ctx_size * parallel),
+        "--parallel", str(parallel),
+        "--threads-http", str(threads_http),
+        "--jinja",
+        "--chat-template-kwargs", json.dumps({"reasoning_effort": reasoning_effort}),
+        "-fa", "on",
+    ]
+    log_f = open(log_path, "wb")
+    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+    proc._log_file = log_f  # type: ignore[attr-defined]
+    try:
+        _wait_server(port, timeout_s=300)
+    except Exception:
+        _stop_llama_server(proc, log_path, dump_tail=True)
+        raise
+    return proc, log_path
+
+
+def _chat_one_full(
+    port: int,
+    user_msg: str,
+    max_tokens: int,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 1,
+) -> Tuple[str, str, int, int]:
+    """Run /v1/chat/completions and return (content, reasoning_content, prompt_tokens, completion_tokens)."""
+    payload = json.dumps({
+        "messages": [{"role": "user", "content": user_msg}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "cache_prompt": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    msg = data["choices"][0]["message"]
+    usage = data.get("usage") or {}
+    return (
+        str(msg.get("content") or ""),
+        str(msg.get("reasoning_content") or ""),
+        int(usage.get("prompt_tokens", 0)),
+        int(usage.get("completion_tokens", 0)),
+    )
+
+
+def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
+    """Single-pool 1,064-prompt longest-first (MATH-500 -> MMLU-200 -> HE-164 -> JSON-200) greedy evaluator.
+
+    - FP16 KV cache untouched; single llama-server with --ctx-size 3072 --parallel 96 --threads-http 16.
+    - Incremental JSONL checkpointing every 32 completions (fault-resumable) + raw_responses.jsonl.gz archive.
+    - Parallel /tokenize loop audit (content-only legacy + full reasoning+content) and dual-column grading
+      (`legacy_comparable` vs `strict_audit_v2`) saved to `pooled_eval_v2_summary.json`.
+    """
+    t0 = time.time()
+    out_dir = Path(args.out)
+    cache_dir = Path(args.cache)
+    gguf_path = Path(args.gguf)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    benches = _load_eval_benchmarks(cache_dir)
+    par = int(args.parallel)
+    threads_http = int(args.threads_http)
+    ctx_size = int(args.ctx_size)
+    reasoning_effort = str(args.reasoning_effort)
+    port = int(args.port)
+
+    # Build ALL 1,064 prompts ordered longest-first: MATH-500 -> MMLU-200 -> HE-164 -> JSON-200
+    letters = "ABCDEFGHIJ"
+    task_max_tokens = {"math": 2048, "mmlu": 1024, "he": 768, "json": 512}
+    jobs: List[Tuple[str, int, str, int]] = []
+    for idx, r in enumerate(benches["math500"]):
+        jobs.append((
+            "math", idx,
+            f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{r['problem']}",
+            task_max_tokens["math"],
+        ))
+    for idx, r in enumerate(benches["mmlu_pro_stem"]):
+        opts = "\n".join(f"{letters[i]}) {opt}" for i, opt in enumerate(r["options"][:10]))
+        jobs.append((
+            "mmlu", idx,
+            f"Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n{r['question']}\n\n{opts}",
+            task_max_tokens["mmlu"],
+        ))
+    for idx, r in enumerate(benches["humaneval"]):
+        jobs.append((
+            "he", idx,
+            f"Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n```python\n{r['prompt']}\n```",
+            task_max_tokens["he"],
+        ))
+    for idx, r in enumerate(benches["json200"]):
+        jobs.append(("json", idx, str(r["prompt"]), task_max_tokens["json"]))
+
+    n_total = len(jobs)
+    ckpt_path = out_dir / "pooled_ckpt.jsonl"
+    completed: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    if ckpt_path.exists():
+        with open(ckpt_path, "r", encoding="utf-8") as cf:
+            for line in cf:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    completed[(str(rec["task"]), int(rec["idx"]))] = rec
+                except Exception:
+                    continue
+        print(f"[pooled-eval-v2] Resumed {len(completed)}/{n_total} items from {ckpt_path.name}", flush=True)
+
+    pending = [j for j in jobs if (j[0], j[1]) not in completed]
+    print(
+        f"[pooled-eval-v2] Launching llama-server ({gguf_path.name}, par={par}, threads_http={threads_http}, "
+        f"ctx_per_slot={ctx_size}, pending={len(pending)}/{n_total})...",
+        flush=True,
+    )
+
+    t_gen0 = time.time()
+    srv, log_path = _start_llama_server_v2(
+        gguf_path, port=port, ctx_size=ctx_size, parallel=par,
+        threads_http=threads_http, reasoning_effort=reasoning_effort, ngl=99,
+    )
+    try:
+        pending_buf: List[Dict[str, Any]] = []
+        done_cnt = len(completed)
+
+        def _flush_buf() -> None:
+            if not pending_buf:
+                return
+            with open(ckpt_path, "a", encoding="utf-8") as cf:
+                for item in pending_buf:
+                    cf.write(json.dumps(item, ensure_ascii=False) + "\n")
+                cf.flush()
+            pending_buf.clear()
+
+        if pending:
+            def _run_one(item: Tuple[str, int, str, int]) -> Dict[str, Any]:
+                task, idx, prompt, max_tok = item
+                c, r, pt, ct = _chat_one_full(port, prompt, max_tokens=max_tok, temperature=0.0, top_p=1.0, top_k=1)
+                return {
+                    "task": task,
+                    "idx": idx,
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "reasoning_content": r,
+                    "content": c,
+                }
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=par) as ex:
+                # Submit in strict longest-first order so tail drain overlaps!
+                futs = [ex.submit(_run_one, j) for j in pending]
+                for fut in concurrent.futures.as_completed(futs):
+                    rec = fut.result()
+                    completed[(rec["task"], rec["idx"])] = rec
+                    pending_buf.append(rec)
+                    done_cnt += 1
+                    if len(pending_buf) >= 32 or done_cnt == n_total:
+                        _flush_buf()
+                        dt = max(1e-3, time.time() - t_gen0)
+                        tot_ct = sum(v["completion_tokens"] for v in completed.values())
+                        print(
+                            f"[pooled-eval-v2] {done_cnt}/{n_total} done ({100.0*done_cnt/n_total:.1f}%) "
+                            f"tot_comp_tok={tot_ct:,} tok/s={tot_ct/dt:.1f} elapsed={dt:.1f}s",
+                            flush=True,
+                        )
+        gen_wall_s = round(time.time() - t_gen0, 2)
+
+        # Canonical order matching jobs list
+        ordered_recs = [completed[(t, i)] for t, i, _, _ in jobs]
+
+        # Parallel /tokenize loop detection across ALL 1,064 items (both legacy content-only & full reasoning+content)
+        t_tok0 = time.time()
+        legacy_texts = [r["content"] for r in ordered_recs]
+        full_texts = [
+            f"{r['reasoning_content']}\n{r['content']}" if r["reasoning_content"] else r["content"]
+            for r in ordered_recs
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            toks_legacy = list(ex.map(lambda s: _tokenize_server(port, s, add_special=False), legacy_texts))
+            toks_full = list(ex.map(lambda s: _tokenize_server(port, s, add_special=False), full_texts))
+        health_legacy = analyze_generation_health(toks_legacy)
+        health_full = analyze_generation_health(toks_full)
+        loop_rate_legacy_pct = round(100.0 * float(health_legacy.get("infinite_loop_rate", 0.0)), 3)
+        loop_rate_full_pct = round(100.0 * float(health_full.get("infinite_loop_rate", 0.0)), 3)
+        print(
+            f"[pooled-eval-v2] Parallel /tokenize loop audit done in {time.time()-t_tok0:.1f}s | "
+            f"legacy={loop_rate_legacy_pct}% full={loop_rate_full_pct}%",
+            flush=True,
+        )
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+
+    # Archive exact raw responses in gzipped JSONL
+    raw_gz_path = out_dir / "raw_responses.jsonl.gz"
+    with gzip.open(raw_gz_path, "wt", encoding="utf-8") as gf:
+        for rec in ordered_recs:
+            gf.write(json.dumps({
+                "task": rec["task"],
+                "idx": rec["idx"],
+                "prompt_tokens": rec["prompt_tokens"],
+                "completion_tokens": rec["completion_tokens"],
+                "reasoning_content": rec["reasoning_content"],
+                "content": rec["content"],
+            }, ensure_ascii=False) + "\n")
+
+    # Dual grading on the EXACT same 1,064 outputs
+    math_recs = [completed[("math", i)] for i in range(len(benches["math500"]))]
+    mmlu_recs = [completed[("mmlu", i)] for i in range(len(benches["mmlu_pro_stem"]))]
+    he_recs = [completed[("he", i)] for i in range(len(benches["humaneval"]))]
+    json_recs = [completed[("json", i)] for i in range(len(benches["json200"]))]
+
+    # 1. MATH-500
+    math_flags: List[bool] = []
+    for rec, row in zip(math_recs, benches["math500"]):
+        pred = extract_math_boxed(rec["content"]) or extract_math_boxed(rec["reasoning_content"])
+        gold = extract_math_boxed(f"\\boxed{{{row['answer']}}}")
+        math_flags.append(bool(pred == gold))
+    math_ok = sum(1 for f in math_flags if f)
+    math_pct = round(100.0 * math_ok / max(1, len(math_flags)), 2)
+
+    # 2. MMLU-Pro STEM 200 (legacy AND strict v2)
+    mmlu_leg_flags: List[bool] = []
+    mmlu_v2_flags: List[bool] = []
+    mmlu_flips: List[Dict[str, Any]] = []
+    for idx, (rec, row) in enumerate(zip(mmlu_recs, benches["mmlu_pro_stem"])):
+        gold = str(row["answer"]).strip().upper()
+        c, r = rec["content"], rec["reasoning_content"]
+        p_leg = _extract_mc_letter(c) or _extract_mc_letter(r)
+        p_v2 = _extract_mc_letter_v2(c) or _extract_mc_letter_v2(r)
+        ok_leg = bool(p_leg == gold)
+        ok_v2 = bool(p_v2 == gold)
+        mmlu_leg_flags.append(ok_leg)
+        mmlu_v2_flags.append(ok_v2)
+        if p_leg != p_v2 or ok_leg != ok_v2:
+            mmlu_flips.append({
+                "idx": idx,
+                "gold": gold,
+                "legacy_pred": p_leg,
+                "v2_pred": p_v2,
+                "legacy_ok": ok_leg,
+                "v2_ok": ok_v2,
+                "content_tail": c[-160:],
+            })
+    mmlu_leg_ok = sum(1 for f in mmlu_leg_flags if f)
+    mmlu_v2_ok = sum(1 for f in mmlu_v2_flags if f)
+    mmlu_leg_pct = round(100.0 * mmlu_leg_ok / max(1, len(mmlu_leg_flags)), 2)
+    mmlu_v2_pct = round(100.0 * mmlu_v2_ok / max(1, len(mmlu_v2_flags)), 2)
+
+    # 3. HumanEval 164
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        he_flags = list(ex.map(
+            lambda a: _grade_humaneval_one(*a),
+            [(row["prompt"], rec["content"], row["test"], row["entry_point"]) for row, rec in zip(benches["humaneval"], he_recs)],
+        ))
+    he_ok = sum(1 for f in he_flags if f)
+    he_pct = round(100.0 * he_ok / max(1, len(he_flags)), 2)
+
+    # 4. JSON-200
+    jres = evaluate_json_schema_compliance(
+        [rec["content"] for rec in json_recs],
+        [row["schema"] for row in benches["json200"]],
+    )
+    strict_json_pct = round(100.0 * float(jres["strict_pass_rate"]), 2)
+    fenced_json_pct = round(100.0 * float(jres["fenced_pass_rate"]), 2)
+
+    # Per-task token & truncation telemetry
+    per_task_stats: Dict[str, Any] = {}
+    total_crossed_2048 = 0
+    for tk, recs_t in (("math", math_recs), ("mmlu", mmlu_recs), ("he", he_recs), ("json", json_recs)):
+        cts = [int(r["completion_tokens"]) for r in recs_t]
+        pts = [int(r["prompt_tokens"]) for r in recs_t]
+        mx = task_max_tokens[tk]
+        n_trunc = sum(1 for c in cts if c >= mx - 4)
+        n_cross = sum(1 for p, c in zip(pts, cts) if (p + c) > 2048)
+        total_crossed_2048 += n_cross
+        per_task_stats[tk] = {
+            "n": len(recs_t),
+            "max_tokens": mx,
+            "n_truncated": n_trunc,
+            "n_crossed_2048_ctx": n_cross,
+            "mean_prompt_tokens": round(float(np.mean(pts)), 2) if pts else 0.0,
+            "mean_tokens": round(float(np.mean(cts)), 2) if cts else 0.0,
+            "p50_tokens": round(float(np.percentile(cts, 50)), 1) if cts else 0.0,
+            "p90_tokens": round(float(np.percentile(cts, 90)), 1) if cts else 0.0,
+            "p99_tokens": round(float(np.percentile(cts, 99)), 1) if cts else 0.0,
+        }
+
+    tot_comp_toks = sum(int(r["completion_tokens"]) for r in ordered_recs)
+    macro_legacy = round((mmlu_leg_pct + math_pct + he_pct) / 3.0, 2)
+    macro_v2 = round((mmlu_v2_pct + math_pct + he_pct) / 3.0, 2)
+
+    summary = {
+        "stage": "pooled_eval_v2",
+        "gguf": gguf_path.name,
+        "bytes": gguf_path.stat().st_size,
+        "gib": round(gguf_path.stat().st_size / (1024**3), 4),
+        "parallel": par,
+        "threads_http": threads_http,
+        "ctx_size": ctx_size,
+        "reasoning_effort": reasoning_effort,
+        "n_total": n_total,
+        "tot_completion_tokens": tot_comp_toks,
+        "gen_wall_s": gen_wall_s,
+        "tok_per_s": round(tot_comp_toks / max(1e-3, gen_wall_s), 1),
+        "raw_responses_path": str(raw_gz_path),
+        "legacy_comparable": {
+            "math500_ok": math_ok,
+            "math500_pct": math_pct,
+            "mmlu_pro_stem_ok": mmlu_leg_ok,
+            "mmlu_pro_stem_pct": mmlu_leg_pct,
+            "humaneval_ok": he_ok,
+            "humaneval_pct": he_pct,
+            "strict_json_pct": strict_json_pct,
+            "fenced_json_pct": fenced_json_pct,
+            "loop_rate_legacy_pct": loop_rate_legacy_pct,
+            "macro_3bench_pct": macro_legacy,
+        },
+        "strict_audit_v2": {
+            "math500_ok": math_ok,
+            "math500_pct": math_pct,
+            "mmlu_pro_stem_v2_ok": mmlu_v2_ok,
+            "mmlu_pro_stem_v2_pct": mmlu_v2_pct,
+            "mmlu_legacy_vs_v2_delta_ok": mmlu_v2_ok - mmlu_leg_ok,
+            "mmlu_legacy_vs_v2_flips": mmlu_flips,
+            "humaneval_ok": he_ok,
+            "humaneval_pct": he_pct,
+            "strict_json_pct": strict_json_pct,
+            "fenced_json_pct": fenced_json_pct,
+            "loop_rate_full_pct": loop_rate_full_pct,
+            "n_crossed_2048_ctx": total_crossed_2048,
+            "per_task_stats": per_task_stats,
+            "macro_3bench_v2_pct": macro_v2,
+        },
+        "flags": {
+            "math_flags": math_flags,
+            "mmlu_legacy_flags": mmlu_leg_flags,
+            "mmlu_v2_flags": mmlu_v2_flags,
+            "humaneval_flags": he_flags,
+        },
+        "wall_s": round(time.time() - t0, 2),
+    }
+    (out_dir / "pooled_eval_v2_summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"[pooled-eval-v2] COMPLETE in {summary['wall_s']}s (gen={gen_wall_s}s, {summary['tok_per_s']} tok/s) | "
+        f"LEGACY macro={macro_legacy}% (MATH={math_pct}%, MMLU={mmlu_leg_pct}%, HE={he_pct}%, JSON={strict_json_pct}%, loop={loop_rate_legacy_pct}%) | "
+        f"V2 macro={macro_v2}% (MMLU_v2={mmlu_v2_pct}%, flips={len(mmlu_flips)}, full_loop={loop_rate_full_pct}%, >2048={total_crossed_2048})",
+        flush=True,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nagi-Apex Wall-Clock Sprint Engine (Pillar 8)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2550,6 +2932,17 @@ def main() -> None:
     p8.add_argument("--nagi-gguf", default="/results/compile_cdq_xxs_v5/Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf")
     p8.add_argument("--skip-bf16", action="store_true")
     p8.set_defaults(func=cmd_probe_e18a)
+
+    p9 = sub.add_parser("pooled-eval-v2")
+    p9.add_argument("--out", required=True)
+    p9.add_argument("--cache", default="/results/cache")
+    p9.add_argument("--gguf", required=True)
+    p9.add_argument("--parallel", type=int, default=96)
+    p9.add_argument("--threads-http", type=int, default=16)
+    p9.add_argument("--ctx-size", type=int, default=3072)
+    p9.add_argument("--reasoning-effort", default="low")
+    p9.add_argument("--port", type=int, default=18980)
+    p9.set_defaults(func=cmd_pooled_eval_v2)
 
     args = ap.parse_args()
     args.func(args)

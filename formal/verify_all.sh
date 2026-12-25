@@ -20,6 +20,7 @@ PILLARS=(
   "Pillar10_CalibrationSupport_DonorTradeoff.lean:Pillar10_receipt.txt"
   "Pillar11_InversionFree_CDQuant_DualOracle.lean:Pillar11_receipt.txt"
   "Pillar12_MasterKL_Saturation_EIV.lean:Pillar12_receipt.txt"
+  "Pillar13_SchurCDQ_DeployedOracle_ZeroLeak.lean:Pillar13_receipt.txt"
 )
 
 mkdir -p "$ROOT/formal/receipts"
@@ -54,4 +55,4 @@ for entry in "${PILLARS[@]}"; do
   echo "PASS: formal/$src -> formal/receipts/$rcpt"
 done
 
-echo "ALL 12 PILLARS VERIFIED CLEANLY (0 sorry, 0 custom axioms)."
+echo "ALL 13 PILLARS VERIFIED CLEANLY (0 sorry, 0 custom axioms)."

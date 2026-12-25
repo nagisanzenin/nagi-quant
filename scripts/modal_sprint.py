@@ -67,7 +67,14 @@ def _build_bundle(repo_root: Path) -> bytes:
     return buf.getvalue()
 
 
-def _exec_bounded(job: str, bundle_b64: str, cmd: str, work_s: int, hw_label: str) -> Dict[str, object]:
+def _exec_bounded(
+    job: str,
+    bundle_b64: str,
+    cmd: str,
+    work_s: int,
+    hw_label: str,
+    omp_threads: int = 4,
+) -> Dict[str, object]:
     t0 = time.time()
     out = Path("/results") / job
     if out.exists():
@@ -79,13 +86,14 @@ def _exec_bounded(job: str, bundle_b64: str, cmd: str, work_s: int, hw_label: st
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(bundle_b64)), mode="r:gz") as tf:
         tf.extractall(root)
 
+    omp_s = str(int(omp_threads))
     env = {
         **os.environ,
         "PYTHONUNBUFFERED": "1",
         "HF_HUB_DISABLE_PROGRESS_BARS": "1",
-        "OMP_NUM_THREADS": "4",
-        "OPENBLAS_NUM_THREADS": "4",
-        "MKL_NUM_THREADS": "4",
+        "OMP_NUM_THREADS": omp_s,
+        "OPENBLAS_NUM_THREADS": omp_s,
+        "MKL_NUM_THREADS": omp_s,
         "LD_LIBRARY_PATH": "/app:" + os.environ.get("LD_LIBRARY_PATH", ""),
         "PYTHONPATH": str(root / "src"),
         "OUT": str(out),
@@ -720,6 +728,76 @@ def sprint_eval_v2_single_h200(
     return _exec_bounded(job, bundle_b64, cmd, work_s=1800, hw_label="H200-2c-24G-eval-v2-full")
 
 
+@app.function(
+    image=spin_image,
+    gpu="H100",
+    cpu=2.0,
+    memory=32768,
+    volumes={"/results": vol},
+    timeout=3660,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_compile_e18c_h100(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str = "prep_cdq_1m_v2",
+    stage2_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e18c.gguf",
+    n_cal: int = 512,
+    cdq_passes: int = 1,
+    cdq_alpha: float = 0.20,
+    alpha_qep: float = 0.15,
+    lambda_v: float = 0.15,
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_apex qep-ldlq --out $OUT --prep-dir /results/{prep_dir} "
+        f"--stage2-gguf '{stage2_gguf}' --dst-name '{dst_name}' --n-cal {n_cal} --fw-frac 0.55 "
+        f"--alpha-qep {alpha_qep} --e18c-plan --cdq-passes {cdq_passes} --cdq-alpha {cdq_alpha} "
+        f"--v2-balanced --lambda-v {lambda_v} --pareto-fw-tol 1.000 --probe-fd-awq "
+        f"--disjoint-guard-val --skip-baseline-val64 --full-tuple-ldlq --dual-oracle-guard "
+        f"--verify-logits --template-bf16 --skip-smoke --eval-math 0 --cache /results/cache"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=3300, hw_label="H100-2c-32G-compile-e18c", omp_threads=2)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=2.0,
+    memory=24576,
+    volumes={"/results": vol},
+    timeout=1260,
+    startup_timeout=45,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_pooled_eval_v2_h200(
+    job: str,
+    bundle_b64: str,
+    gguf: str,
+    parallel: int = 96,
+    threads_http: int = 16,
+    ctx_size: int = 3072,
+    reasoning_effort: str = "low",
+) -> Dict[str, object]:
+    cmd = (
+        f"python -m nagi_quant.run_sprint pooled-eval-v2 --out $OUT --cache /results/cache "
+        f"--gguf '{gguf}' --parallel {parallel} --threads-http {threads_http} "
+        f"--ctx-size {ctx_size} --reasoning-effort '{reasoning_effort}'"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=1140, hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
+
+
 @app.local_entrypoint()
 def main(
     action: str,
@@ -860,6 +938,20 @@ def main(
             parallel=(parallel or 64),
             math_max_tokens=(math_max_tokens or 2048),
             mmlu_max_tokens=(mmlu_max_tokens or 1024),
+        )
+    elif action == "compile_e18c_h100":
+        eff_dst = dst_name if (dst_name and "Apex-IQ2_XS" not in dst_name) else "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e18c.gguf"
+        eff_cal = cal_seqs if cal_seqs != 384 else 512
+        res = sprint_compile_e18c_h100.remote(
+            job=job, bundle_b64=b64, prep_dir=(prep_dir or "prep_cdq_1m_v2"),
+            stage2_gguf=(src_gguf or "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"),
+            dst_name=eff_dst,
+            n_cal=eff_cal,
+        )
+    elif action == "pooled_eval_v2_h200":
+        eff_par = parallel if parallel != 64 else 96
+        res = sprint_pooled_eval_v2_h200.remote(
+            job=job, bundle_b64=b64, gguf=gguf, parallel=eff_par, threads_http=16, ctx_size=3072,
         )
     else:
         raise ValueError(f"Unknown action: {action}")

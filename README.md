@@ -57,19 +57,17 @@ All benchmarks run identically on **unmodified stock `llama-server`** (`-ngl 999
 
 > **Crown-Jewel Monograph (3 pp., `0` warnings):** [`paper/crown_jewel_pillar12_master_kl_eiv.pdf`](paper/crown_jewel_pillar12_master_kl_eiv.pdf) · **Full Narrative:** [`theory/00_UNIFIED_THEORY.md`](theory/00_UNIFIED_THEORY.md)
 
-All 12 pillars unify into one constrained minimax multi-channel KL problem over stock `llama.cpp` GGUF space $\mathcal{G}_{\text{stock}}(\le B)$:
+All 12 pillars unify into one constrained minimax multi-channel KL problem over stock `llama.cpp` GGUF space $\mathcal{G}_{\mathrm{stock}}(\le B)$:
 
-$$
-\min_{Q \in \mathcal{G}_{\mathrm{stock}}(\le B)} \;\; \sup_{w \in \Delta^{C-1}} \sum_{c=1}^{C} w_c\, D_{\mathrm{KL}}(P_c \,\Vert\, Q_c)
-\quad \text{s.t.} \quad
-\begin{cases}
-D_{\mathrm{KL}}(P_c \Vert Q_c) \le D_{\mathrm{KL}}(P_c \Vert Q_c^{\mathrm{ref}}) & \forall c \in \mathcal{C}_{\mathrm{guard}}, \\
-\beta(Q) \ge 1 - \eta & (\text{no CoT length inflation}), \\
-\mathrm{Acc}_{\mathrm{exec}}(Q) \ge \mathrm{Acc}_{\mathrm{exec}}(Q^{\mathrm{ref}}) - \varepsilon_{\mathrm{stat}}.
-\end{cases}
-$$
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/figures/crown_jewel_pillar12_dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/figures/crown_jewel_pillar12_light.png">
+    <img alt="Pillar XII Crown-Jewel Master Constrained Multi-Channel KL Formulation, Exact EIV Optimum (T12c), and Finite-N Saturation Floor (T12f)" src="docs/figures/crown_jewel_pillar12_light.png" width="100%">
+  </picture>
+</p>
 
-In **`Pillar XII`** (`T12a–T12h`), we prove the **exact perfect-square EIV bias–variance optimum** $R(u)-R^\star = \frac{(Bvu-V)^2}{(Bv^2+V)(v+u)^2} \ge 0$ at $u^\star = V/(Bv)$ (`T12c`), zero-byte `output_norm` variance restoration (`T12d`), and the **finite-$N$ Cantelli benchmark saturation floor** $\Delta^2 N r < \sigma^2 \implies \mathrm{Fail}(\Delta, N) > 1 - p_{\text{req}}$ (`T12f`)—which `E18b` directly confirmed on live 30B hardware.
+In **`Pillar XII`** (`T12a–T12h`), we prove the exact perfect-square EIV bias–variance optimum (`T12c`), zero-byte `output_norm` variance restoration (`T12d`), and the finite-$N$ Cantelli saturation floor (`T12f`)—which `E18b` directly confirmed on live 30B hardware.
 
 Every module below is pure zero-dependency Lean 4.37.1 (`0` Mathlib, computable `QField` non-vacuity witnesses, verified `#print axioms` receipts):
 

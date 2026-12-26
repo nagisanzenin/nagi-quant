@@ -48,6 +48,7 @@ def upload_gguf_and_card(
     readme_text: str,
     figure_bytes: bytes = b"",
     figure_path_in_repo: str = "assets/benchmark_iq2_xxs.png",
+    commit_message: str = "",
 ) -> dict:
     t0 = time.time()
     out = Path("/results") / job
@@ -62,22 +63,29 @@ def upload_gguf_and_card(
     api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
     src = Path(gguf_vol_path)
     assert src.exists(), f"Missing {src}"
+    if figure_path_in_repo:
+        readme_text = readme_text.replace(
+            "(figures/e20_nagi_iq2_xxs_benchmark.png)",
+            f"({figure_path_in_repo})",
+        )
     ops = [
         CommitOperationAdd(path_in_repo=path_in_repo, path_or_fileobj=str(src)),
         CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme_text.encode("utf-8")),
     ]
     if figure_bytes:
         ops.append(CommitOperationAdd(path_in_repo=figure_path_in_repo, path_or_fileobj=figure_bytes))
+    msg = commit_message.strip() or f"Release {path_in_repo} + updated Model Card & benchmark chart"
     api.create_commit(
         repo_id=repo_id,
         repo_type="model",
         operations=ops,
-        commit_message=f"Release {path_in_repo} (E19 Option X+, 9.9983 GiB, -24.7% val_128 KL) + updated Model Card & classic blue-white benchmark chart",
+        commit_message=msg,
     )
     res = {
         "status": "ok",
         "repo_id": repo_id,
         "path_in_repo": path_in_repo,
+        "commit_message": msg,
         "uploaded_figure": bool(figure_bytes),
         "bytes": src.stat().st_size,
         "gib": round(src.stat().st_size / (1024**3), 4),
@@ -97,6 +105,7 @@ def main(
     readme_file: str,
     figure_file: str = "",
     figure_path_in_repo: str = "assets/benchmark_iq2_xxs.png",
+    commit_message: str = "",
 ) -> None:
     readme_text = Path(readme_file).read_text(encoding="utf-8")
     figure_bytes = Path(figure_file).read_bytes() if figure_file else b""
@@ -108,5 +117,6 @@ def main(
         readme_text=readme_text,
         figure_bytes=figure_bytes,
         figure_path_in_repo=figure_path_in_repo,
+        commit_message=commit_message,
     )
     print(json.dumps(res, indent=2), flush=True)

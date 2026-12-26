@@ -1,0 +1,23 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar16_HorizonAntiProxy_AttnQRouting_SaturationLimit.lean
+=== COMPILE & AXIOM AUDIT ===
+'Pillar16.theorem16a_truncated_horizon_premature_exit_cliff' depends on axioms: [propext]
+'Pillar16.theorem16a_oversharpening_exit_pressure' depends on axioms: [propext]
+'Pillar16.theorem16b_bounded_divergence_tail_saturation' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.theorem16b_stage2_stage3_kl_attribution' depends on axioms: [propext]
+'Pillar16.theorem16c_query_routing_horizon_tradeoff' depends on axioms: [propext]
+'Pillar16.theorem16d_short_horizon_kl_antiproxy_under_saturation' depends on axioms: [propext]
+'Pillar16.theorem16e_unbiased_bernoulli_variance_and_n3_exact' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'Pillar16.theorem16e_cantelli_saturation_win_ceiling' depends on axioms: [propext]
+'Pillar16.theorem16f_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.witness16a_e20_horizon_cliff_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.witness16b_bounded_jsd_and_kl_decomp_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.witness16c_attn_q_pareto_inversion_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.witness16d_e21_saturation_antiproxy_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.witness16e_bernoulli_var_and_cantelli_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar16.theorem16g_concrete_empirical_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

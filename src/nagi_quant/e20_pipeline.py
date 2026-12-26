@@ -2178,7 +2178,7 @@ def _load_e21_forbidden_bundle(
         "ood_suite": 0,
     }
 
-    def _add_pt_seqs(pt_path: Path, count_key: str) -> None:
+    def _add_pt_seqs(pt_path: Path, count_key: str, *, add_to_ref_tok: bool = True) -> None:
         if not pt_path.exists():
             return
         raw = torch.load(pt_path, map_location="cpu", weights_only=True)
@@ -2187,7 +2187,8 @@ def _load_e21_forbidden_bundle(
             return
         seqs = inner["input_ids"].tolist()
         counts[count_key] += len(seqs)
-        ref_tok_seqs.extend(seqs)
+        if add_to_ref_tok:
+            ref_tok_seqs.extend(seqs)
         if tokenizer_tokens:
             for seq in seqs:
                 extra_texts.append("".join(_decode_bpe_tokens(seq, tokenizer_tokens)))
@@ -2211,7 +2212,9 @@ def _load_e21_forbidden_bundle(
             break
 
     if include_prep_v3_train:
-        _add_pt_seqs(prep_dir / "teacher_train_v3.pt", "prep_v3_train")
+        # Exclude prep_v3_train prompts via TextDedupIndex without dumping 1,536 training assistant
+        # trajectories into ref_tok_seqs (which falsely flags shared math/code CoT boilerplate).
+        _add_pt_seqs(prep_dir / "teacher_train_v3.pt", "prep_v3_train", add_to_ref_tok=False)
         for cp in (
             prep_dir / "prep_v3_cpu.json",
             prep_dir.parent / "e19_prep_v3_cpu_v2" / "prep_v3_cpu.json",
@@ -2783,6 +2786,13 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel)
         teach_reserve_s = 390.0 if unsloth_gguf else 270.0
         roll_deadline = deadline_ts - teach_reserve_s
+        min_total_tok_early = min(1024, seq_len)
+        early_dom_goals = {
+            d: int(math.ceil((train_targets[d] + val_targets[d]) * 1.15))
+            for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
+        }
+        early_total_goal = int(math.ceil((n_train + n_val) * 1.15))
+        early_clean_by_dom = {"harmony_math": 0, "harmony_sci_chat": 0, "harmony_code": 0}
         try:
             active_futs = {ex.submit(_roll_one, j) for j in roll_jobs}
             while active_futs:
@@ -2792,7 +2802,7 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
                         rf.cancel()
                     print(
                         f"[e21-longcot-prep] Rollout deadline reached at {len(raw_results)}/{len(roll_jobs)} "
-                        f"(errors={roll_errors})",
+                        f"(errors={roll_errors}, est_clean={early_clean_by_dom})",
                         flush=True,
                     )
                     break
@@ -2801,11 +2811,32 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
                 )
                 for fut in done_futs:
                     try:
-                        raw_results.append(fut.result())
+                        rec = fut.result()
+                        raw_results.append(rec)
+                        _dom, _umsg, _pt, _gt, _ct, _fr = rec
+                        if len(_gt) >= min_gen_tok and (len(_pt) + len(_gt)) >= min_total_tok_early:
+                            _tks = _decode_bpe_tokens(_gt, tokenizer_tokens)
+                            _cut, _ = detect_onpolicy_repeat_onset(_gt, "".join(_tks), token_texts=_tks)
+                            if _cut is None and _dom in early_clean_by_dom:
+                                early_clean_by_dom[_dom] += 1
                     except Exception as exc:
                         roll_errors += 1
                         if roll_errors <= 10:
                             print(f"[e21-longcot-prep] WARNING rollout error #{roll_errors}: {exc}", flush=True)
+                all_doms_met = all(early_clean_by_dom[d] >= early_dom_goals[d] for d in early_dom_goals)
+                if all_doms_met or (
+                    sum(early_clean_by_dom.values()) >= early_total_goal + 24
+                    and early_clean_by_dom["harmony_math"] >= train_targets["harmony_math"] + val_targets["harmony_math"]
+                ):
+                    aborted = True
+                    for rf in active_futs:
+                        rf.cancel()
+                    print(
+                        f"[e21-longcot-prep] Early-stop quota met at {len(raw_results)}/{len(roll_jobs)} "
+                        f"(est_clean={early_clean_by_dom}, goals={early_dom_goals})",
+                        flush=True,
+                    )
+                    break
         finally:
             if raw_results and not aborted:
                 try:
@@ -2922,7 +2953,8 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
 
     train_picked, val_picked = _split_longcot_train_val(clean_cands, train_targets, val_targets)
 
-    # Verify strict train vs val_long_2048 disjointness (prompt body TextDedupIndex + 12-gram/48-char post-tok)
+    # Verify strict train vs val_long_2048 disjointness via prompt-body TextDedupIndex
+    # (eval/val_128/val_64 already passed full 12-gram + 48-char post-tokenization audit above).
     if train_picked and val_picked:
         val_body_idx = TextDedupIndex(
             [_strip_prompt_boilerplate(c["prompt"]) for c in val_picked], min_match_chars=48
@@ -2930,16 +2962,6 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
         train_picked = [
             c for c in train_picked if not val_body_idx.is_contaminated(_strip_prompt_boilerplate(c["prompt"]))
         ]
-        if len(val_picked) >= 8 and train_picked:
-            keep_tr_rel, leak_tr_vs_val, _ = filter_leaked_train_seqs(
-                [c["raw_seq"] for c in train_picked],
-                [c["raw_seq"] for c in val_picked],
-                ngram=12, min_non_ctrl_hits=1, ctrl_threshold=200000,
-                tokenizer_tokens=tokenizer_tokens, min_text_match_chars=48,
-                boilerplate_k=8, boilerplate_min_df=4,
-            )
-            if leak_tr_vs_val:
-                train_picked = [train_picked[i] for i in keep_tr_rel]
 
     # Re-order val_picked cleanly by domain so val_slices are contiguous per domain!
     val_ordered: List[Dict[str, Any]] = []

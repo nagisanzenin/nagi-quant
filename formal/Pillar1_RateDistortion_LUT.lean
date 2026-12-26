@@ -1757,7 +1757,7 @@ theorem concrete_hetlut3_bit_budget :
 /-- Concrete 3-bit per-weight impossibility check:
     For g=1, m=1 (2 formats at 3-bit = 4 bpw total), Bennett ratio is 4^1 = 4×;
     for g=1, m=2 (4 formats at 3-bit = 5 bpw total), Bennett ratio is 4^2 = 16×. -/
-theorem concrete_per_weight_penalty :
+private theorem concrete_per_weight_penalty :
     4 ^ 1 = 4 ∧ 4 ^ 2 = 16 ∧ 32 * 2 = 64 := by
   decide
 

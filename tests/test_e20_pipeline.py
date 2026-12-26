@@ -701,7 +701,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
 
     assert fn_specs["sprint_e20_onpolicy_prep_h200"]["cpu"] == 4.0
     assert fn_specs["sprint_e20_onpolicy_prep_h200"]["memory"] == 49152
-    assert fn_specs["sprint_e20_onpolicy_prep_h200"]["timeout"] == 720
+    assert fn_specs["sprint_e20_onpolicy_prep_h200"]["timeout"] == 1020
     assert fn_specs["sprint_e20_onpolicy_prep_h200"]["retries"] == 0
 
     assert fn_specs["sprint_e20_stage2_h200"]["timeout"] == 660
@@ -734,7 +734,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert "--ctx-size 10240" in recorded[-1]["cmd"] and "--parallel 64" in recorded[-1]["cmd"]
 
     mod.main(action="e20_onpolicy_prep_h200", job="e20_op", student_gguf="e19_stage23_v1/stage2_s1a/s1a.gguf")
-    assert recorded[-1]["work_s"] == 600
+    assert recorded[-1]["work_s"] == 900
     assert "e20-onpolicy-prep" in recorded[-1]["cmd"] and "--cpu-dir '/results/e19_prep_v3_cpu_v2'" in recorded[-1]["cmd"]
 
     mod.main(action="e20_stage2_h200", job="e20_s2", prep_dir="e19_prep_v3_gpu", plan="s2_zeronope")

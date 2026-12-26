@@ -1443,6 +1443,11 @@ def cmd_e20_onpolicy_prep(args: argparse.Namespace) -> None:
         f"({ {d: len(v) for d, v in prompt_pools.items()} }, sources={source_counts})",
         flush=True,
     )
+    for d, q in domain_targets.items():
+        assert len(prompt_pools[d]) >= q, (
+            f"Domain {d} sourced only {len(prompt_pools[d])} prompts < target {q} "
+            f"(sources={source_counts}); aborting fail-fast before llama-server boot!"
+        )
 
     # 2. Boot stock llama-server serving Stage 2 student GGUF and generate T=0.6 rollouts
     t_roll = time.time()
@@ -1483,7 +1488,7 @@ def cmd_e20_onpolicy_prep(args: argparse.Namespace) -> None:
         try:
             active_futs = {ex.submit(_roll_one, j) for j in roll_jobs}
             while active_futs:
-                if time.time() >= deadline_ts - 120:
+                if time.time() >= deadline_ts - 180:
                     aborted = True
                     for rem_f in active_futs:
                         rem_f.cancel()

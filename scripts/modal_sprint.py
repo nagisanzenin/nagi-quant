@@ -1163,7 +1163,7 @@ def sprint_e20_canary_h200(
     cpu=4.0,
     memory=49152,
     volumes={"/results": vol},
-    timeout=720,
+    timeout=1020,
     startup_timeout=60,
     retries=0,
     max_containers=1,
@@ -1182,11 +1182,11 @@ def sprint_e20_onpolicy_prep_h200(
     raw_prompts: int = 520,
     seq_len: int = 1024,
     n_predict: int = 1024,
-    parallel: int = 64,
+    parallel: int = 96,
     top_k: int = 40,
-    work_s: int = 600,
+    work_s: int = 900,
 ) -> Dict[str, object]:
-    eff_ws = min(int(work_s), 600)
+    eff_ws = min(int(work_s), 900)
     extra_cpu = f" --cpu-dir '{_results_path(cpu_dir)}'" if cpu_dir.strip() else ""
     cmd = (
         f"python -m nagi_quant.run_sprint e20-onpolicy-prep --out $OUT "
@@ -1728,9 +1728,9 @@ def main(
             prep_dir=(prep_dir or "e19_prep_v3_gpu"),
             cpu_dir=(cpu_dir or "e19_prep_v3_cpu_v2"),
             target_seqs=target_seqs, raw_prompts=raw_prompts, seq_len=seq_len,
-            n_predict=n_predict, parallel=(64 if parallel is None else parallel),
+            n_predict=n_predict, parallel=(96 if parallel is None else parallel),
             top_k=(40 if top_k is None else top_k),
-            work_s=(600 if work_s is None else work_s),
+            work_s=(900 if work_s is None else work_s),
         )
     elif action == "e20_stage2_h200":
         eff_prep = (prep_dir or "e19_prep_v3_gpu").strip()

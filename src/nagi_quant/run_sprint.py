@@ -3603,7 +3603,17 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
                     if stop_flag[0] or saw_abort_err or srv_dead_now:
                         sigterm_aborted = True
                         for rem_f in active_futs:
-                            rem_f.cancel()
+                            if rem_f.done():
+                                try:
+                                    rec = rem_f.result()
+                                except Exception:
+                                    continue
+                                completed[(rec["task"], rec["idx"], rec["sample_id"])] = rec
+                                with buf_lock:
+                                    pending_buf.append(rec)
+                                done_cnt += 1
+                            else:
+                                rem_f.cancel()
                         break
                     if first_fatal_exc is not None:
                         _flush_buf()

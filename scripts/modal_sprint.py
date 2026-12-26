@@ -14,7 +14,7 @@ import subprocess
 import tarfile
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import modal
 
@@ -112,6 +112,72 @@ def _exec_bounded(
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
         status = {"status": "deadline", "cmd": cmd}
+
+    (out / "compute.json").write_text(
+        json.dumps({"wall_s": round(time.time() - t0, 2), "hardware": hw_label, "work_s": work_s}),
+        encoding="utf-8",
+    )
+    (out / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    vol.commit()
+    return status
+
+
+def _exec_bounded_steps(
+    job: str,
+    bundle_b64: str,
+    step_cmds: List[Tuple[str, str]],
+    work_s: int,
+    hw_label: str,
+    omp_threads: int = 4,
+) -> Dict[str, object]:
+    """Run sequential shell steps inside one bounded container, calling vol.commit() after EVERY step."""
+    t0 = time.time()
+    out = Path("/results") / job
+    if out.exists():
+        return {"status": "refused", "why": f"/results/{job} exists (replay guard)"}
+    out.mkdir(parents=True)
+
+    root = Path("/root/proj")
+    root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(bundle_b64)), mode="r:gz") as tf:
+        tf.extractall(root)
+
+    omp_s = str(int(omp_threads))
+    env = {
+        **os.environ,
+        "PYTHONUNBUFFERED": "1",
+        "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+        "OMP_NUM_THREADS": omp_s,
+        "OPENBLAS_NUM_THREADS": omp_s,
+        "MKL_NUM_THREADS": omp_s,
+        "LD_LIBRARY_PATH": "/app:" + os.environ.get("LD_LIBRARY_PATH", ""),
+        "PYTHONPATH": str(root / "src"),
+        "OUT": str(out),
+    }
+    status: Dict[str, object] = {"status": "ok", "steps": []}
+    for step_name, cmd in step_cmds:
+        rem = max(10.0, float(work_s) - (time.time() - t0))
+        t_st = time.time()
+        print(f"+ [{step_name}] {cmd}", flush=True)
+        p = subprocess.Popen(cmd, shell=True, cwd=root, env=env, start_new_session=True)
+        try:
+            rc = p.wait(timeout=rem)
+            dt_st = round(time.time() - t_st, 2)
+            if rc != 0:
+                status = {"status": "failed", "step": step_name, "cmd": cmd, "rc": rc, "wall_s": dt_st}
+                vol.commit()
+                break
+            status["steps"].append({"step": step_name, "status": "ok", "wall_s": dt_st})
+            vol.commit()
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+            status = {"status": "deadline", "step": step_name, "cmd": cmd}
+            vol.commit()
+            break
 
     (out / "compute.json").write_text(
         json.dumps({"wall_s": round(time.time() - t0, 2), "hardware": hw_label, "work_s": work_s}),
@@ -775,7 +841,7 @@ def sprint_compile_e18c_h100(
     timeout=3000,
     startup_timeout=45,
     retries=0,
-    max_containers=1,
+    max_containers=4,
     min_containers=0,
     buffer_containers=0,
     scaledown_window=2,
@@ -793,6 +859,8 @@ def sprint_pooled_eval_v2_h200(
     he_max_tokens: int = 8192,
     json_max_tokens: int = 8192,
     tasks: str = "math,mmlu,he,json",
+    math_start: int = 0,
+    math_end: int = 0,
     n_samples: int = 1,
     temperature: float = 0.0,
     top_p: float = 1.0,
@@ -805,7 +873,8 @@ def sprint_pooled_eval_v2_h200(
         f"--gguf '{gguf}' --parallel {parallel} --threads-http {threads_http} "
         f"--ctx-size {ctx_size} --math-max-tokens {math_max_tokens} --mmlu-max-tokens {mmlu_max_tokens} "
         f"--he-max-tokens {he_max_tokens} --json-max-tokens {json_max_tokens} "
-        f"--tasks '{tasks}' --n-samples {n_samples} --temperature {temperature} --top-p {top_p} --top-k {top_k} "
+        f"--tasks '{tasks}' --math-start {math_start} --math-end {math_end} "
+        f"--n-samples {n_samples} --temperature {temperature} --top-p {top_p} --top-k {top_k} "
         f"--reasoning-effort '{reasoning_effort}'"
     )
     return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 2820), hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
@@ -968,6 +1037,81 @@ def sprint_e19_stage3_h200(
         f"--ctrl-weight {ctrl_weight} --eval-every {eval_every} --sweep-seqs {sweep_seqs}{extra}"
     )
     return _exec_bounded(job, bundle_b64, cmd, work_s=min(work_s, 2880), hw_label="H200-4c-48G-e19-stage3", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=3000,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e19_stage23_h200(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    stage2_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    s1a_name: str = "Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf",
+    val64_dir: str = "sprint_jinja_prep_v2",
+    n_cal: int = 1024,
+    shrinkage_eta: float = 0.28,
+    cdq_passes: int = 2,
+    fw_frac: float = 0.55,
+    steps: int = 92,
+    grad_accum: int = 8,
+    micro_bs: int = 2,
+    lr_scale: float = 1.5e-4,
+    lr_norm: float = 4.0e-5,
+    alpha_skew: float = 0.10,
+    rkl_weight: float = 0.35,
+    tau0: float = 0.25,
+    huber_delta: float = 1.0,
+    beta_tail: float = 0.50,
+    lambda_margin: float = 0.20,
+    lambda_beta: float = 0.50,
+    ctrl_weight: float = 2.5,
+    eval_every: int = 23,
+    sweep_seqs: int = 32,
+    skip_smoke: bool = False,
+    work_s: int = 2800,
+) -> Dict[str, object]:
+    """Chained Stage 2 (Plan S1a + vol.commit()) -> Stage 3 (Tail-OPKL + 8 Kill Gates) in one H200-4c-48G container."""
+    cmd_s2 = (
+        f"python -m nagi_quant.run_apex e19-surgical-s1a --out $OUT/stage2_s1a "
+        f"--prep-dir '{_results_path(prep_dir)}' --stage2-gguf '{stage2_gguf}' "
+        f"--dst-name '{s1a_name}' --n-cal {n_cal} --shrinkage-eta {shrinkage_eta} "
+        f"--cdq-passes {cdq_passes} --fw-frac {fw_frac} --skip-verify --cache /results/cache"
+    )
+    extra = " --skip-smoke" if skip_smoke else ""
+    cmd_s3 = (
+        f"python -m nagi_quant.run_sprint e19-tail-opkl --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}' --src-gguf $OUT/stage2_s1a/'{s1a_name}' "
+        f"--dst-name '{dst_name}' --cache /results/cache "
+        f"--val64-dir '{_results_path(val64_dir)}' --unsloth-gguf '{stage2_gguf}' "
+        f"--steps {steps} --grad-accum {grad_accum} --micro-bs {micro_bs} "
+        f"--lr-scale {lr_scale} --lr-norm {lr_norm} --grad-clip 1.0 "
+        f"--alpha-skew {alpha_skew} --rkl-weight {rkl_weight} --tau0 {tau0} "
+        f"--huber-delta {huber_delta} --beta-tail {beta_tail} "
+        f"--lambda-margin {lambda_margin} --margin-cap 2.0 --lambda-beta {lambda_beta} "
+        f"--ctrl-weight {ctrl_weight} --eval-every {eval_every} --sweep-seqs {sweep_seqs}{extra}"
+    )
+    return _exec_bounded_steps(
+        job,
+        bundle_b64,
+        [("stage2_s1a", cmd_s2), ("stage3_tail_opkl", cmd_s3)],
+        work_s=min(work_s, 2880),
+        hw_label="H200-4c-48G-e19-stage23",
+        omp_threads=4,
+    )
 
 
 @app.local_entrypoint()
@@ -1162,7 +1306,8 @@ def main(
             job=job, bundle_b64=b64, gguf=gguf, parallel=eff_par, threads_http=16,
             ctx_size=ctx_size, math_max_tokens=eff_math_tok, mmlu_max_tokens=eff_mmlu_tok,
             he_max_tokens=he_max_tokens, json_max_tokens=json_max_tokens,
-            tasks=eff_tasks, n_samples=n_samples, temperature=temperature, top_p=top_p, top_k=eff_top_k,
+            tasks=eff_tasks, math_start=math_start, math_end=math_end,
+            n_samples=n_samples, temperature=temperature, top_p=top_p, top_k=eff_top_k,
             work_s=(2600 if work_s is None else work_s),
         )
     elif action == "prep_v3_cpu":
@@ -1202,6 +1347,30 @@ def main(
             unsloth_gguf=(default_unsloth_xxs if unsloth_gguf is None else unsloth_gguf),
             dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf"),
             val64_dir=val64_dir,
+            steps=(92 if steps is None else steps),
+            grad_accum=grad_accum, micro_bs=micro_bs,
+            lr_scale=(1.5e-4 if lr_scale is None else lr_scale),
+            lr_norm=(4.0e-5 if lr_norm is None else lr_norm),
+            alpha_skew=alpha_skew,
+            rkl_weight=(0.35 if rkl_weight is None else rkl_weight),
+            tau0=tau0, huber_delta=huber_delta, beta_tail=beta_tail,
+            lambda_margin=lambda_margin, lambda_beta=lambda_beta,
+            ctrl_weight=ctrl_weight,
+            eval_every=(23 if eval_every is None else eval_every),
+            sweep_seqs=sweep_seqs, skip_smoke=skip_smoke,
+            work_s=(2800 if work_s is None else work_s),
+        )
+    elif action == "e19_stage23_h200":
+        eff_prep = prep_dir.strip()
+        if not eff_prep:
+            raise ValueError("--prep-dir must be non-empty for action='e19_stage23_h200'")
+        res = sprint_e19_stage23_h200.remote(
+            job=job, bundle_b64=b64, prep_dir=eff_prep,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf"),
+            val64_dir=val64_dir,
+            n_cal=(1024 if cal_seqs is None else cal_seqs),
+            shrinkage_eta=shrinkage_eta, cdq_passes=cdq_passes, fw_frac=fw_frac,
             steps=(92 if steps is None else steps),
             grad_accum=grad_accum, micro_bs=micro_bs,
             lr_scale=(1.5e-4 if lr_scale is None else lr_scale),

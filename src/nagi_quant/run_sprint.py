@@ -3406,8 +3406,12 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         "json": int(uni_max if uni_max is not None else getattr(args, "json_max_tokens", 8192)),
     }
     base_jobs: List[Tuple[str, int, str, int]] = []
+    math_start = max(0, int(getattr(args, "math_start", 0)))
+    math_end = int(getattr(args, "math_end", 0))
     if "math" in selected_tasks:
         for idx, r in enumerate(benches["math500"]):
+            if idx < math_start or (math_end > 0 and idx >= math_end):
+                continue
             base_jobs.append((
                 "math", idx,
                 f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{r['problem']}",
@@ -3569,9 +3573,13 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
     math_v2_flags: List[bool] = []
     math_maj_flags: List[bool] = []
     if "math" in selected_tasks:
-        n_m = len(benches["math500"])
+        math_rows = [
+            (idx, row) for idx, row in enumerate(benches["math500"])
+            if idx >= math_start and (math_end <= 0 or idx < math_end)
+        ]
+        n_m = len(math_rows)
         per_sample_ok = [0] * n_samples
-        for idx, row in enumerate(benches["math500"]):
+        for idx, row in math_rows:
             gold_raw = str(row["answer"])
             gold_box = extract_math_boxed(f"\\boxed{{{gold_raw}}}")
             preds_k: List[str] = []
@@ -5602,6 +5610,8 @@ def main() -> None:
     p9.add_argument("--he-max-tokens", type=int, default=8192)
     p9.add_argument("--json-max-tokens", type=int, default=8192)
     p9.add_argument("--tasks", default="math,mmlu,he,json")
+    p9.add_argument("--math-start", type=int, default=0)
+    p9.add_argument("--math-end", type=int, default=0)
     p9.add_argument("--n-samples", type=int, default=1)
     p9.add_argument("--temperature", type=float, default=0.0)
     p9.add_argument("--top-p", type=float, default=1.0)

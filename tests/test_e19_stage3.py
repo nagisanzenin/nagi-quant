@@ -848,3 +848,93 @@ def test_disjoint_json_templates_zero_cross_contamination() -> None:
     idx = TextDedupIndex(val_p, min_match_chars=48)
     assert all(not idx.is_contaminated(p) for p in tr_p)
 
+
+def test_e19_stage23_and_sharded_pooled_eval_cli_parity() -> None:
+    import importlib.util
+    import types
+    from unittest.mock import patch
+
+    fn_specs: Dict[str, Dict[str, Any]] = {}
+
+    class _FakeImage:
+        @staticmethod
+        def from_registry(*a, **k):
+            return _FakeImage()
+
+        def pip_install(self, *a, **k):
+            return self
+
+        def entrypoint(self, *a, **k):
+            return self
+
+        def env(self, *a, **k):
+            return self
+
+        def run_commands(self, *a, **k):
+            return self
+
+    class _FakeApp:
+        def __init__(self, *a, **k):
+            pass
+
+        def function(self, **kwargs):
+            def _dec(fn):
+                fn_specs[fn.__name__] = kwargs
+                fn.remote = fn
+                return fn
+
+            return _dec
+
+        def local_entrypoint(self):
+            return lambda fn: fn
+
+    fake_modal = types.SimpleNamespace(
+        Image=_FakeImage,
+        App=_FakeApp,
+        Volume=types.SimpleNamespace(from_name=lambda *a, **k: object()),
+    )
+    ms_path = Path(__file__).resolve().parents[1] / "scripts" / "modal_sprint.py"
+    spec = importlib.util.spec_from_file_location("modal_sprint_e19_s23_test", ms_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"modal": fake_modal}):
+        spec.loader.exec_module(mod)
+
+    assert fn_specs["sprint_e19_stage23_h200"]["gpu"] == "H200"
+    assert fn_specs["sprint_e19_stage23_h200"]["cpu"] == 4.0
+    assert fn_specs["sprint_e19_stage23_h200"]["memory"] == 49152
+    assert fn_specs["sprint_e19_stage23_h200"]["timeout"] == 3000
+    assert fn_specs["sprint_pooled_eval_v2_h200"]["max_containers"] == 4
+
+    recorded_steps: List[Any] = []
+    recorded_eval: List[Any] = []
+    mod._exec_bounded_steps = lambda job, b64, steps_cmds, work_s, hw_label, omp_threads=4: (
+        recorded_steps.append({"steps": steps_cmds, "work_s": work_s, "hw": hw_label}) or {"status": "ok"}
+    )
+    mod._exec_bounded = lambda job, b64, cmd, work_s, hw_label, omp_threads=4: (
+        recorded_eval.append({"cmd": cmd, "work_s": work_s, "hw": hw_label}) or {"status": "ok"}
+    )
+    mod.main(action="e19_stage23_h200", job="e19_s23", prep_dir="e19_prep_v3_gpu")
+    assert len(recorded_steps) == 1 and len(recorded_steps[0]["steps"]) == 2
+    s2_cmd = recorded_steps[0]["steps"][0][1]
+    s3_cmd = recorded_steps[0]["steps"][1][1]
+    assert "--skip-verify" in s2_cmd and "--enable-vo-gauge" not in s2_cmd
+    assert "$OUT/stage2_s1a/'Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf'" in s3_cmd
+    assert "--steps 92" in s3_cmd
+
+    mod.main(
+        action="pooled_eval_v2_h200",
+        job="e19_sh1",
+        gguf="/results/x.gguf",
+        tasks="math",
+        math_start=250,
+        math_end=500,
+        n_samples=3,
+        temperature=0.6,
+        top_p=0.95,
+    )
+    assert "--math-start 250 --math-end 500" in recorded_eval[0]["cmd"]
+    assert "--top-k 40" in recorded_eval[0]["cmd"]
+
+
+

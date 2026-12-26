@@ -24,11 +24,14 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -3369,13 +3372,37 @@ def _chat_one_full(
     )
 
 
-def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
-    """Single-pool 1,064-prompt longest-first (MATH-500 -> MMLU-200 -> HE-164 -> JSON-200) greedy evaluator.
+def _sort_pooled_eval_jobs(
+    base_jobs: Sequence[Tuple[str, int, str, int]],
+) -> List[Tuple[str, int, str, int]]:
+    """Sort prompts longest-first WITHIN every task (preserving task order; MMLU engineering [170..199] first)."""
+    task_order: List[str] = []
+    by_task: Dict[str, List[Tuple[str, int, str, int]]] = {}
+    for item in base_jobs:
+        tk = item[0]
+        if tk not in by_task:
+            task_order.append(tk)
+            by_task[tk] = []
+        by_task[tk].append(item)
 
-    - FP16 KV cache untouched; single llama-server with --ctx-size 3072 --parallel 96 --threads-http 16.
-    - Incremental JSONL checkpointing every 32 completions (fault-resumable) + raw_responses.jsonl.gz archive.
-    - Parallel /tokenize loop audit (content-only legacy + full reasoning+content) and dual-column grading
-      (`legacy_comparable` vs `strict_audit_v2`) saved to `pooled_eval_v2_summary.json`.
+    ordered: List[Tuple[str, int, str, int]] = []
+    for tk in task_order:
+        items = by_task[tk]
+        if tk == "mmlu":
+            items.sort(key=lambda x: (0 if (170 <= int(x[1]) <= 199) else 1, -len(x[2]), int(x[1])))
+        else:
+            items.sort(key=lambda x: (-len(x[2]), int(x[1])))
+        ordered.extend(items)
+    return ordered
+
+
+def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
+    """Single-pool 1,064-prompt longest-first (MATH-500 -> MMLU-200 -> HE-164 -> JSON-200) evaluator.
+
+    - FP16 KV cache untouched; single llama-server with --ctx-size --parallel --threads-http.
+    - Incremental JSONL checkpointing every 4 completions OR >= 15s with fsync + SIGTERM flush (0 lost gens).
+    - Longest-first prompt sorting within every task (MMLU engineering [170..199] first).
+    - 3-channel loop audit (16-gram, short-motif spiral, arithmetic spiral) + dual-column grading.
     """
     t0 = time.time()
     out_dir = Path(args.out)
@@ -3396,7 +3423,7 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
     seed_base = int(getattr(args, "seed_base", 42))
     selected_tasks = [t.strip().lower() for t in str(getattr(args, "tasks", "math,mmlu,he,json")).split(",") if t.strip()]
 
-    # Build selected prompts ordered longest-first: MATH-500 -> MMLU-200 -> HE-164 -> JSON-200
+    # Build selected prompts ordered longest-first WITHIN every task
     letters = "ABCDEFGHIJ"
     uni_max = getattr(args, "max_tokens", None)
     task_max_tokens = {
@@ -3436,6 +3463,8 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         for idx, r in enumerate(benches["json200"]):
             base_jobs.append(("json", idx, str(r["prompt"]), task_max_tokens["json"]))
 
+    base_jobs = _sort_pooled_eval_jobs(base_jobs)
+
     jobs: List[Tuple[str, int, int, str, int]] = []
     for task, idx, prompt, max_tok in base_jobs:
         k_task = 1 if task == "json" else n_samples
@@ -3466,23 +3495,49 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         flush=True,
     )
 
+    flush_every = 4
+    flush_interval_s = 15.0
+    buf_lock = threading.Lock()
+    stop_flag: List[bool] = [False]
+    pending_buf: List[Dict[str, Any]] = []
+    last_flush_ts = time.monotonic()
+
+    def _flush_buf() -> int:
+        nonlocal last_flush_ts
+        with buf_lock:
+            if not pending_buf:
+                last_flush_ts = time.monotonic()
+                return 0
+            to_write = list(pending_buf)
+            pending_buf.clear()
+        with open(ckpt_path, "a", encoding="utf-8") as cf:
+            for item in to_write:
+                cf.write(json.dumps(item, ensure_ascii=False) + "\n")
+            cf.flush()
+            os.fsync(cf.fileno())
+        with buf_lock:
+            last_flush_ts = time.monotonic()
+        return len(to_write)
+
+    prev_sigterm: Any = None
+    registered_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            stop_flag[0] = True
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        registered_sigterm = True
+
     t_gen0 = time.time()
     srv, log_path = _start_llama_server_v2(
         gguf_path, port=port, ctx_size=ctx_size, parallel=par,
         threads_http=threads_http, reasoning_effort=reasoning_effort, ngl=99,
     )
+    server_err = False
+    sigterm_aborted = False
     try:
-        pending_buf: List[Dict[str, Any]] = []
         done_cnt = len(completed)
-
-        def _flush_buf() -> None:
-            if not pending_buf:
-                return
-            with open(ckpt_path, "a", encoding="utf-8") as cf:
-                for item in pending_buf:
-                    cf.write(json.dumps(item, ensure_ascii=False) + "\n")
-                cf.flush()
-            pending_buf.clear()
+        last_log_cnt = done_cnt
 
         if pending:
             def _run_one(item: Tuple[str, int, int, str, int]) -> Dict[str, Any]:
@@ -3502,52 +3557,135 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
                     "content": c,
                 }
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=par) as ex:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=par)
+            try:
                 # Submit in strict longest-first order so tail drain overlaps!
-                futs = [ex.submit(_run_one, j) for j in pending]
-                for fut in concurrent.futures.as_completed(futs):
-                    rec = fut.result()
-                    completed[(rec["task"], rec["idx"], rec["sample_id"])] = rec
-                    pending_buf.append(rec)
-                    done_cnt += 1
-                    if len(pending_buf) >= 32 or done_cnt == n_total:
+                active_futs = {ex.submit(_run_one, j) for j in pending}
+                while active_futs:
+                    if stop_flag[0]:
+                        sigterm_aborted = True
+                        for rem_f in active_futs:
+                            rem_f.cancel()
+                        break
+                    done_futs, active_futs = concurrent.futures.wait(
+                        active_futs, timeout=1.0, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    first_fatal_exc: Optional[BaseException] = None
+                    saw_abort_err = False
+                    for fut in done_futs:
+                        try:
+                            rec = fut.result()
+                        except Exception as exc:
+                            srv_dead = callable(getattr(srv, "poll", None)) and (srv.poll() is not None)
+                            is_sock_err = isinstance(
+                                exc,
+                                (
+                                    ConnectionError,
+                                    OSError,
+                                    urllib.error.URLError,
+                                    http.client.HTTPException,
+                                ),
+                            )
+                            if stop_flag[0] or srv_dead:
+                                saw_abort_err = True
+                                continue
+                            if is_sock_err and stop_flag[0]:
+                                saw_abort_err = True
+                                continue
+                            if first_fatal_exc is None:
+                                first_fatal_exc = exc
+                            continue
+                        completed[(rec["task"], rec["idx"], rec["sample_id"])] = rec
+                        with buf_lock:
+                            pending_buf.append(rec)
+                        done_cnt += 1
+                    srv_dead_now = callable(getattr(srv, "poll", None)) and (srv.poll() is not None)
+                    if stop_flag[0] or saw_abort_err or srv_dead_now:
+                        sigterm_aborted = True
+                        for rem_f in active_futs:
+                            rem_f.cancel()
+                        break
+                    if first_fatal_exc is not None:
                         _flush_buf()
-                        dt = max(1e-3, time.time() - t_gen0)
-                        tot_ct = sum(v["completion_tokens"] for v in completed.values())
-                        print(
-                            f"[pooled-eval-v2] {done_cnt}/{n_total} done ({100.0*done_cnt/n_total:.1f}%) "
-                            f"tot_comp_tok={tot_ct:,} tok/s={tot_ct/dt:.1f} elapsed={dt:.1f}s",
-                            flush=True,
+                        raise first_fatal_exc
+                    now_m = time.monotonic()
+                    with buf_lock:
+                        need_flush = bool(pending_buf) and (
+                            len(pending_buf) >= flush_every
+                            or (now_m - last_flush_ts) >= flush_interval_s
+                            or done_cnt == n_total
                         )
+                    if need_flush:
+                        _flush_buf()
+                        if (done_cnt - last_log_cnt) >= 32 or done_cnt == n_total:
+                            last_log_cnt = done_cnt
+                            dt = max(1e-3, time.time() - t_gen0)
+                            tot_ct = sum(v["completion_tokens"] for v in completed.values())
+                            print(
+                                f"[pooled-eval-v2] {done_cnt}/{n_total} done ({100.0*done_cnt/n_total:.1f}%) "
+                                f"tot_comp_tok={tot_ct:,} tok/s={tot_ct/dt:.1f} elapsed={dt:.1f}s",
+                                flush=True,
+                            )
+            finally:
+                _flush_buf()
+                ex.shutdown(wait=(not sigterm_aborted), cancel_futures=True)
+
+        if sigterm_aborted:
+            print(
+                f"[pooled-eval-v2] SIGTERM received: flushed {len(completed)}/{n_total} completed items cleanly to {ckpt_path.name}",
+                flush=True,
+            )
+            sys.exit(143)
+
         gen_wall_s = round(time.time() - t_gen0, 2)
 
         # Canonical order matching jobs list
         ordered_recs = [completed[(t, i, s)] for t, i, s, _, _ in jobs]
 
-        # Parallel /tokenize loop detection across ALL items (both legacy content-only & full reasoning+content)
+        # Parallel /tokenize 3-channel loop detection across ALL items (legacy content-only & full reasoning+content)
         t_tok0 = time.time()
         legacy_texts = [r["content"] for r in ordered_recs]
         full_texts = [
             f"{r['reasoning_content']}\n{r['content']}" if r["reasoning_content"] else r["content"]
             for r in ordered_recs
         ]
+        comp_tok_list = [int(r["completion_tokens"]) for r in ordered_recs]
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
             toks_legacy = list(ex.map(lambda s: _tokenize_server(port, s, add_special=False), legacy_texts))
             toks_full = list(ex.map(lambda s: _tokenize_server(port, s, add_special=False), full_texts))
-        health_legacy = analyze_generation_health(toks_legacy)
-        health_full = analyze_generation_health(toks_full)
+        health_legacy = analyze_generation_health(
+            toks_legacy, texts=legacy_texts, completion_tokens_list=[len(t) for t in toks_legacy],
+        )
+        health_full = analyze_generation_health(
+            toks_full, texts=full_texts, completion_tokens_list=comp_tok_list,
+        )
         loop_rate_legacy_pct = round(100.0 * float(health_legacy.get("infinite_loop_rate", 0.0)), 3)
         loop_rate_full_pct = round(100.0 * float(health_full.get("infinite_loop_rate", 0.0)), 3)
+        loop_reasons_full = dict(health_full.get("loop_reasons", {}))
+        flagged_loops: List[Dict[str, Any]] = []
+        for rec, rs in zip(ordered_recs, health_full.get("per_item_reasons", [])):
+            if rs:
+                flagged_loops.append({
+                    "task": rec["task"],
+                    "idx": rec["idx"],
+                    "sample_id": rec.get("sample_id", 0),
+                    "completion_tokens": int(rec["completion_tokens"]),
+                    "loop_reason": str(rs),
+                })
         print(
-            f"[pooled-eval-v2] Parallel /tokenize loop audit done in {time.time()-t_tok0:.1f}s | "
-            f"legacy={loop_rate_legacy_pct}% full={loop_rate_full_pct}%",
+            f"[pooled-eval-v2] Parallel /tokenize 3-channel loop audit done in {time.time()-t_tok0:.1f}s | "
+            f"legacy={loop_rate_legacy_pct}% full={loop_rate_full_pct}% reasons={loop_reasons_full} "
+            f"flagged={[(x['task'], x['idx'], x['sample_id'], x['loop_reason']) for x in flagged_loops]}",
             flush=True,
         )
     except Exception:
-        _stop_llama_server(srv, log_path, dump_tail=True)
+        server_err = True
         raise
-    else:
-        _stop_llama_server(srv, log_path, dump_tail=False)
+    finally:
+        _flush_buf()
+        _stop_llama_server(srv, log_path, dump_tail=server_err)
+        if registered_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     # Archive exact raw responses in gzipped JSONL
     raw_gz_path = out_dir / "raw_responses.jsonl.gz"
@@ -3761,6 +3899,8 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
             "strict_json_pct": strict_json_pct,
             "fenced_json_pct": fenced_json_pct,
             "loop_rate_full_pct": loop_rate_full_pct,
+            "loop_reasons_full": loop_reasons_full,
+            "flagged_loops": flagged_loops,
             "n_crossed_2048_ctx": total_crossed_2048,
             "per_task_stats": per_task_stats,
             "macro_3bench_v2_pct": macro_v2,
@@ -5666,6 +5806,62 @@ def main() -> None:
     p12.add_argument("--sweep-seqs", type=int, default=32)
     p12.add_argument("--skip-smoke", action="store_true")
     p12.set_defaults(func=cmd_e19_tail_opkl)
+
+    def _dispatch_e20_tail_opkl(a: argparse.Namespace) -> None:
+        from nagi_quant.e20_core import cmd_e20_tail_opkl
+        cmd_e20_tail_opkl(a)
+
+    def _dispatch_e20_canary(a: argparse.Namespace) -> None:
+        from nagi_quant.e20_pipeline import cmd_e20_canary
+        cmd_e20_canary(a)
+
+    def _dispatch_e20_onpolicy_prep(a: argparse.Namespace) -> None:
+        from nagi_quant.e20_pipeline import cmd_e20_onpolicy_prep
+        cmd_e20_onpolicy_prep(a)
+
+    from nagi_quant.e20_core import register_e20_tail_opkl_parser
+
+    p13 = register_e20_tail_opkl_parser(sub)
+    p13.set_defaults(func=_dispatch_e20_tail_opkl)
+
+    p14 = sub.add_parser("e20-canary")
+    p14.add_argument("--out", "--out-dir", dest="out", required=True)
+    p14.add_argument("--cache", default="/results/cache")
+    p14.add_argument("--s1a-gguf", default="/results/e19_stage23_v1/stage2_s1a/Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf")
+    p14.add_argument("--e19-gguf", default="/results/e19_stage23_v1/Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf")
+    p14.add_argument("--norm-scale", type=float, default=1.015)
+    p14.add_argument("--max-tokens", type=int, default=2560)
+    p14.add_argument("--ctx-size", type=int, default=3584)
+    p14.add_argument("--parallel", type=int, default=32)
+    p14.add_argument("--temperature", type=float, default=0.6)
+    p14.add_argument("--top-p", type=float, default=0.95)
+    p14.add_argument("--top-k", type=int, default=40)
+    p14.add_argument("--seed-base", type=int, default=202620)
+    p14.add_argument("--port", type=int, default=18960)
+    p14.add_argument("--work-s", type=int, default=600)
+    p14.add_argument("--skip-step0b", action="store_true")
+    p14.set_defaults(func=_dispatch_e20_canary)
+
+    p15 = sub.add_parser("e20-onpolicy-prep")
+    p15.add_argument("--out", "--out-dir", dest="out", required=True)
+    p15.add_argument("--prep-dir", default="/results/e19_prep_v3_gpu")
+    p15.add_argument("--cpu-dir", default="")
+    p15.add_argument("--student-gguf", required=True)
+    p15.add_argument("--bf16-gguf", default="")
+    p15.add_argument("--cache", default="/results/cache")
+    p15.add_argument("--target-seqs", type=int, default=384)
+    p15.add_argument("--raw-prompts", type=int, default=520)
+    p15.add_argument("--seq-len", type=int, default=1024)
+    p15.add_argument("--n-predict", type=int, default=1024)
+    p15.add_argument("--parallel", type=int, default=64)
+    p15.add_argument("--temperature", type=float, default=0.6)
+    p15.add_argument("--top-p", type=float, default=0.95)
+    p15.add_argument("--top-k", type=int, default=40)
+    p15.add_argument("--max-trunc-frac", type=float, default=0.20)
+    p15.add_argument("--min-gen-tokens", type=int, default=128)
+    p15.add_argument("--port", type=int, default=18962)
+    p15.add_argument("--work-s", type=int, default=600)
+    p15.set_defaults(func=_dispatch_e20_onpolicy_prep)
 
     args = ap.parse_args()
     args.func(args)

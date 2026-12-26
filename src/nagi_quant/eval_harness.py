@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import jsonschema
 import torch
@@ -538,32 +538,212 @@ def evaluate_json_schema_compliance(
     }
 
 
-def analyze_generation_health(
-    token_sequences: Sequence[Sequence[int]],
+_QMARK_SPIRAL_RE = re.compile(r"(?:\?+\s+){7,}\?+|\?{16,}")
+_PARENS_QQ_SPIRAL_RE = re.compile(r"(?:\(\?\?\)\s*){6,}")
+_ARITH_INT_RE = re.compile(r"(?<![A-Za-z0-9_.])-?\d+(?![A-Za-z0-9_.])")
+_CONSEC_MOTIF_RES: Tuple[re.Pattern[str], ...] = tuple(
+    re.compile(rf"([^\s]{{{m}}})(?:\s*\1){{12,}}") for m in range(1, 9)
+)
+
+
+def _check_channel1_16gram(
+    seq: Sequence[Any],
     ngram: int = 16,
     repeat_threshold: int = 5,
-) -> Dict[str, float]:
-    """Track token length distribution and degenerate n-gram repetition loops."""
-    if not token_sequences:
-        return {"mean_tokens": 0.0, "p95_tokens": 0.0, "infinite_loop_rate": 0.0}
+) -> bool:
+    if len(seq) < ngram * repeat_threshold:
+        return False
+    grams = [tuple(seq[i : i + ngram]) for i in range(len(seq) - ngram + 1)]
+    return Counter(grams).most_common(1)[0][1] >= repeat_threshold
 
-    lengths = sorted(len(seq) for seq in token_sequences)
+
+def _check_channel2_motif(
+    text: str,
+    completion_tokens: Optional[int] = None,
+) -> bool:
+    if not text:
+        return False
+    long_enough = (completion_tokens >= 512) if (completion_tokens is not None) else (len(text) >= 1500)
+    if not long_enough:
+        return False
+    if _QMARK_SPIRAL_RE.search(text) or _PARENS_QQ_SPIRAL_RE.search(text):
+        return True
+    tail = text[-512:]
+    if len(tail) >= 128:
+        wtoks = tail.split()
+        if wtoks:
+            tok_counts = Counter(t for t in wtoks if 1 <= len(t) <= 8)
+            for tok, cnt in tok_counts.most_common(5):
+                if (cnt * len(tok)) / len(tail) > 0.30:
+                    return True
+        for pat in _CONSEC_MOTIF_RES:
+            if max((len(m.group(0)) for m in pat.finditer(tail)), default=0) / len(tail) > 0.30:
+                return True
+    return False
+
+
+def _check_channel3_arithmetic_spiral(
+    text: str,
+    completion_tokens: Optional[int] = None,
+) -> bool:
+    if not text:
+        return False
+    long_enough = (completion_tokens >= 1024) if (completion_tokens is not None) else (len(text) >= 3000)
+    if not long_enough:
+        return False
+    tail3 = text[-3000:]
+    nums: List[int] = []
+    for m in _ARITH_INT_RE.finditer(tail3):
+        raw = m.group(0)
+        if len(raw) <= 12:
+            nums.append(int(raw))
+    if len(nums) < 25:
+        return False
+    run_len = 1
+    prev_d: Optional[int] = None
+    for i in range(1, len(nums)):
+        d = nums[i] - nums[i - 1]
+        if d != 0 and abs(d) <= 100 and d == prev_d:
+            run_len += 1
+            if run_len >= 25:
+                return True
+        elif d != 0 and abs(d) <= 100:
+            prev_d = d
+            run_len = 2
+        else:
+            prev_d = None
+            run_len = 1
+    return False
+
+
+def _detect_single_generation_health(
+    text: str,
+    *,
+    token_ids: Optional[Sequence[int]] = None,
+    completion_tokens: Optional[int] = None,
+    max_tokens: Optional[int] = None,
+    ngram: int = 16,
+    repeat_threshold: int = 5,
+) -> Dict[str, Any]:
+    seq_for_ch1: Sequence[Any] = token_ids if token_ids is not None else text.split()
+    ch1 = _check_channel1_16gram(seq_for_ch1, ngram=ngram, repeat_threshold=repeat_threshold)
+    ch3 = _check_channel3_arithmetic_spiral(text, completion_tokens=completion_tokens)
+    ch2 = _check_channel2_motif(text, completion_tokens=completion_tokens)
+    if ch3:
+        reason = "arithmetic_spiral"
+    elif ch2:
+        reason = "motif"
+    elif ch1:
+        reason = "16gram"
+    else:
+        reason = ""
+    is_loop = bool(reason)
+    is_truncated = bool(
+        completion_tokens is not None
+        and max_tokens is not None
+        and int(completion_tokens) >= int(max_tokens) - 4
+    )
+    return {
+        "is_loop": is_loop,
+        "loop_reason": reason,
+        "is_truncated": is_truncated,
+        "completion_tokens": completion_tokens,
+        "char_len": len(text),
+        "infinite_loop_rate": 1.0 if is_loop else 0.0,
+        "channels": {
+            "16gram": ch1,
+            "motif": ch2,
+            "arithmetic_spiral": ch3,
+        },
+    }
+
+
+def analyze_generation_health(
+    token_sequences: Union[str, Sequence[Sequence[int]], None] = None,
+    ngram: int = 16,
+    repeat_threshold: int = 5,
+    *,
+    text: Optional[str] = None,
+    token_ids: Optional[Sequence[int]] = None,
+    completion_tokens: Optional[int] = None,
+    max_tokens: Optional[int] = None,
+    texts: Optional[Sequence[str]] = None,
+    completion_tokens_list: Optional[Sequence[Optional[int]]] = None,
+) -> Dict[str, Any]:
+    """3-channel generation health & loop detector (16-gram, short-motif spiral, arithmetic spiral).
+
+    Supports BOTH:
+      1. Single-generation mode: `analyze_generation_health(text, completion_tokens=..., max_tokens=..., token_ids=...)`
+         returning `is_loop`, `is_truncated`, `loop_reason`, `channels`, etc.
+      2. Legacy batch mode: `analyze_generation_health(token_sequences, ngram=16, repeat_threshold=5, texts=..., ...)`
+         returning `mean_tokens`, `p95_tokens`, `infinite_loop_rate`, plus `n_loops`, `loop_reasons`, `per_item_reasons`.
+    """
+    if isinstance(token_sequences, str) or text is not None:
+        raw_text = token_sequences if isinstance(token_sequences, str) else (text or "")
+        return _detect_single_generation_health(
+            raw_text,
+            token_ids=token_ids,
+            completion_tokens=completion_tokens,
+            max_tokens=max_tokens,
+            ngram=ngram,
+            repeat_threshold=repeat_threshold,
+        )
+
+    seqs = list(token_sequences) if token_sequences is not None else []
+    if not seqs:
+        return {
+            "mean_tokens": 0.0,
+            "p95_tokens": 0.0,
+            "infinite_loop_rate": 0.0,
+            "n_loops": 0,
+            "is_loop": False,
+            "loop_reason": "",
+            "loop_reasons": {"16gram": 0, "motif": 0, "arithmetic_spiral": 0},
+            "per_item_reasons": [],
+        }
+
+    lengths = sorted(len(seq) for seq in seqs)
     n = len(lengths)
     mean_len = sum(lengths) / n
     p95_idx = min(n - 1, int(0.95 * (n - 1)))
     p95_len = float(lengths[p95_idx])
 
+    reason_counts = {"16gram": 0, "motif": 0, "arithmetic_spiral": 0}
+    per_item_reasons: List[str] = []
     loop_count = 0
-    for seq in token_sequences:
-        if len(seq) >= ngram * repeat_threshold:
-            grams = [tuple(seq[i : i + ngram]) for i in range(len(seq) - ngram + 1)]
-            if Counter(grams).most_common(1)[0][1] >= repeat_threshold:
-                loop_count += 1
+    for i, seq in enumerate(seqs):
+        ch1 = _check_channel1_16gram(seq, ngram=ngram, repeat_threshold=repeat_threshold)
+        item_text = texts[i] if (texts is not None and i < len(texts)) else ""
+        item_ct: Optional[int] = None
+        if completion_tokens_list is not None and i < len(completion_tokens_list):
+            item_ct = completion_tokens_list[i]
+        elif item_text:
+            item_ct = len(seq)
+        ch3 = _check_channel3_arithmetic_spiral(item_text, completion_tokens=item_ct) if item_text else False
+        ch2 = _check_channel2_motif(item_text, completion_tokens=item_ct) if item_text else False
+        if ch3:
+            reason = "arithmetic_spiral"
+        elif ch2:
+            reason = "motif"
+        elif ch1:
+            reason = "16gram"
+        else:
+            reason = ""
+        per_item_reasons.append(reason)
+        if reason:
+            loop_count += 1
+            reason_counts[reason] += 1
 
+    first_reason = next((r for r in per_item_reasons if r), "")
     return {
         "mean_tokens": mean_len,
         "p95_tokens": p95_len,
         "infinite_loop_rate": loop_count / n,
+        "n_loops": loop_count,
+        "is_loop": loop_count > 0,
+        "loop_reason": first_reason,
+        "loop_reasons": reason_counts,
+        "per_item_reasons": per_item_reasons,
     }
 
 

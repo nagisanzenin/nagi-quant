@@ -30,6 +30,8 @@ PROJECT_ITEMS = [
     "src/nagi_quant/apex_ldlq.py",
     "src/nagi_quant/run_apex.py",
     "src/nagi_quant/run_sprint.py",
+    "src/nagi_quant/e20_core.py",
+    "src/nagi_quant/e20_pipeline.py",
 ]
 
 app = modal.App(APP_NAME)
@@ -63,6 +65,8 @@ def _build_bundle(repo_root: Path) -> bytes:
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for item in PROJECT_ITEMS:
             p = repo_root / item
+            if not p.exists():
+                raise FileNotFoundError(f"Missing required bundle item: {p}")
             tf.add(p, arcname=str(p.relative_to(repo_root)))
     return buf.getvalue()
 
@@ -1114,6 +1118,287 @@ def sprint_e19_stage23_h200(
     )
 
 
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=2.0,
+    memory=32768,
+    volumes={"/results": vol},
+    timeout=840,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e20_canary_h200(
+    job: str,
+    bundle_b64: str,
+    s1a_gguf: str = "/results/e19_stage23_v1/stage2_s1a/Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf",
+    e19_gguf: str = "/results/e19_stage23_v1/Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf",
+    norm_scale: float = 1.015,
+    max_tokens: int = 2560,
+    ctx_size: int = 3584,
+    parallel: int = 32,
+    top_k: int = 40,
+    skip_step0b: bool = False,
+    work_s: int = 720,
+) -> Dict[str, object]:
+    eff_ws = min(int(work_s), 720)
+    extra = " --skip-step0b" if skip_step0b else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint e20-canary --out $OUT --cache /results/cache "
+        f"--s1a-gguf '{_results_path(s1a_gguf)}' --e19-gguf '{_results_path(e19_gguf)}' "
+        f"--norm-scale {norm_scale} --max-tokens {max_tokens} --ctx-size {ctx_size} "
+        f"--parallel {parallel} --top-k {top_k} --work-s {eff_ws}{extra}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=eff_ws, hw_label="H200-2c-32G-e20-canary", omp_threads=2)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=720,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e20_onpolicy_prep_h200(
+    job: str,
+    bundle_b64: str,
+    student_gguf: str,
+    prep_dir: str = "e19_prep_v3_gpu",
+    cpu_dir: str = "e19_prep_v3_cpu_v2",
+    target_seqs: int = 384,
+    raw_prompts: int = 520,
+    seq_len: int = 1024,
+    n_predict: int = 1024,
+    parallel: int = 64,
+    top_k: int = 40,
+    work_s: int = 600,
+) -> Dict[str, object]:
+    eff_ws = min(int(work_s), 600)
+    extra_cpu = f" --cpu-dir '{_results_path(cpu_dir)}'" if cpu_dir.strip() else ""
+    cmd = (
+        f"python -m nagi_quant.run_sprint e20-onpolicy-prep --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}'{extra_cpu} "
+        f"--student-gguf '{_results_path(student_gguf)}' --cache /results/cache "
+        f"--target-seqs {target_seqs} --raw-prompts {raw_prompts} --seq-len {seq_len} "
+        f"--n-predict {n_predict} --parallel {parallel} --top-k {top_k} --work-s {eff_ws}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=eff_ws, hw_label="H200-4c-48G-e20-onpolicy-prep", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=660,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e20_stage2_h200(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str = "e19_prep_v3_gpu",
+    stage2_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-E20-S2.gguf",
+    plan: str = "s2_zeronope",
+    n_cal: int = 1024,
+    shrinkage_eta: float = 0.28,
+    cdq_passes: int = 2,
+    fw_frac: float = 0.55,
+    work_s: int = 540,
+) -> Dict[str, object]:
+    eff_ws = min(int(work_s), 540)
+    cmd = (
+        f"python -m nagi_quant.run_apex e20-surgical-s2 --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}' --stage2-gguf '{_results_path(stage2_gguf)}' "
+        f"--plan '{plan}' --dst-name '{dst_name}' --n-cal {n_cal} --shrinkage-eta {shrinkage_eta} "
+        f"--cdq-passes {cdq_passes} --fw-frac {fw_frac} --skip-verify --cache /results/cache"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=eff_ws, hw_label="H200-4c-48G-e20-stage2", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=3120,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e20_stage3_h200(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    s1a_gguf: str,
+    onpolicy_dir: str = "",
+    unsloth_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-E20-IQ2_XXS.gguf",
+    val64_dir: str = "sprint_jinja_prep_v2",
+    steps: int = 120,
+    grad_accum: int = 8,
+    micro_bs: int = 2,
+    lr_scale: float = 1.5e-4,
+    lr_norm: float = 1.5e-5,
+    wd_prox: float = 50.0,
+    max_rel_drift: float = 0.02,
+    fkl_off_weight: float = 0.30,
+    jsd4_off_weight: float = 0.70,
+    fkl_on_weight: float = 0.25,
+    srkl_on_weight: float = 0.75,
+    alpha_skew: float = 0.10,
+    tau0: float = 0.25,
+    huber_delta: float = 1.0,
+    beta_tail: float = 0.35,
+    lambda_margin: float = 0.20,
+    margin_cap: float = 6.0,
+    lambda_beta_tgt: float = 6.0,
+    lambda_beta_floor: float = 16.0,
+    delta_beta: float = 0.025,
+    ctrl_weight: float = 2.5,
+    eval_every: int = 30,
+    sweep_seqs: int = 32,
+    skip_polyak: bool = False,
+    skip_smoke: bool = False,
+    work_s: int = 2940,
+) -> Dict[str, object]:
+    eff_ws = min(int(work_s), 2940)
+    extra_op = f" --onpolicy-dir '{_results_path(onpolicy_dir)}'" if onpolicy_dir.strip() else ""
+    extra_flags = (" --skip-polyak" if skip_polyak else "") + (" --skip-smoke" if skip_smoke else "")
+    cmd = (
+        f"python -m nagi_quant.run_sprint e20-tail-opkl --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}'{extra_op} --src-gguf '{_results_path(s1a_gguf)}' "
+        f"--dst-name '{dst_name}' --cache /results/cache "
+        f"--val64-dir '{_results_path(val64_dir)}' --unsloth-gguf '{_results_path(unsloth_gguf)}' "
+        f"--steps {steps} --grad-accum {grad_accum} --micro-bs {micro_bs} "
+        f"--lr-scale {lr_scale} --lr-norm {lr_norm} --wd-prox {wd_prox} --max-rel-drift {max_rel_drift} "
+        f"--grad-clip 1.0 --fkl-off-weight {fkl_off_weight} --jsd4-off-weight {jsd4_off_weight} "
+        f"--fkl-on-weight {fkl_on_weight} --srkl-on-weight {srkl_on_weight} "
+        f"--alpha-skew {alpha_skew} --tau0 {tau0} --huber-delta {huber_delta} --beta-tail {beta_tail} "
+        f"--lambda-margin {lambda_margin} --margin-cap {margin_cap} "
+        f"--lambda-beta-tgt {lambda_beta_tgt} --lambda-beta-floor {lambda_beta_floor} --delta-beta {delta_beta} "
+        f"--ctrl-weight {ctrl_weight} --eval-every {eval_every} --sweep-seqs {sweep_seqs} "
+        f"--work-s {eff_ws}{extra_flags}"
+    )
+    return _exec_bounded(job, bundle_b64, cmd, work_s=eff_ws, hw_label="H200-4c-48G-e20-stage3", omp_threads=4)
+
+
+@app.function(
+    image=spin_image,
+    gpu="H200",
+    cpu=4.0,
+    memory=49152,
+    volumes={"/results": vol},
+    timeout=3600,
+    startup_timeout=60,
+    retries=0,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def sprint_e20_stage23_h200(
+    job: str,
+    bundle_b64: str,
+    prep_dir: str,
+    onpolicy_dir: str = "",
+    stage2_gguf: str = "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+    s2_name: str = "Muse-Glimmer-1.5-30B-Nagi-E20-S2.gguf",
+    dst_name: str = "Muse-Glimmer-1.5-30B-Nagi-E20-IQ2_XXS.gguf",
+    plan: str = "s2_zeronope",
+    val64_dir: str = "sprint_jinja_prep_v2",
+    n_cal: int = 1024,
+    shrinkage_eta: float = 0.28,
+    cdq_passes: int = 2,
+    fw_frac: float = 0.55,
+    steps: int = 120,
+    grad_accum: int = 8,
+    micro_bs: int = 2,
+    lr_scale: float = 1.5e-4,
+    lr_norm: float = 1.5e-5,
+    wd_prox: float = 50.0,
+    max_rel_drift: float = 0.02,
+    fkl_off_weight: float = 0.30,
+    jsd4_off_weight: float = 0.70,
+    fkl_on_weight: float = 0.25,
+    srkl_on_weight: float = 0.75,
+    alpha_skew: float = 0.10,
+    tau0: float = 0.25,
+    huber_delta: float = 1.0,
+    beta_tail: float = 0.35,
+    lambda_margin: float = 0.20,
+    margin_cap: float = 6.0,
+    lambda_beta_tgt: float = 6.0,
+    lambda_beta_floor: float = 16.0,
+    delta_beta: float = 0.025,
+    ctrl_weight: float = 2.5,
+    eval_every: int = 30,
+    sweep_seqs: int = 32,
+    skip_polyak: bool = False,
+    skip_smoke: bool = False,
+    work_s: int = 3420,
+) -> Dict[str, object]:
+    """Chained E20 Stage 2 + vol.commit() -> Stage 3 (E20 Tail-OPKL + 132-gen Hard Smoke) in one H200 container."""
+    eff_ws = min(int(work_s), 3420)
+    cmd_s2 = (
+        f"python -m nagi_quant.run_apex e20-surgical-s2 --out $OUT/stage2_e20 "
+        f"--prep-dir '{_results_path(prep_dir)}' --stage2-gguf '{_results_path(stage2_gguf)}' "
+        f"--plan '{plan}' --dst-name '{s2_name}' --n-cal {n_cal} --shrinkage-eta {shrinkage_eta} "
+        f"--cdq-passes {cdq_passes} --fw-frac {fw_frac} --skip-verify --cache /results/cache"
+    )
+    extra_op = f" --onpolicy-dir '{_results_path(onpolicy_dir)}'" if onpolicy_dir.strip() else ""
+    extra_flags = (" --skip-polyak" if skip_polyak else "") + (" --skip-smoke" if skip_smoke else "")
+    cmd_s3 = (
+        f"python -m nagi_quant.run_sprint e20-tail-opkl --out $OUT "
+        f"--prep-dir '{_results_path(prep_dir)}'{extra_op} --src-gguf $OUT/stage2_e20/'{s2_name}' "
+        f"--dst-name '{dst_name}' --cache /results/cache "
+        f"--val64-dir '{_results_path(val64_dir)}' --unsloth-gguf '{_results_path(stage2_gguf)}' "
+        f"--steps {steps} --grad-accum {grad_accum} --micro-bs {micro_bs} "
+        f"--lr-scale {lr_scale} --lr-norm {lr_norm} --wd-prox {wd_prox} --max-rel-drift {max_rel_drift} "
+        f"--grad-clip 1.0 --fkl-off-weight {fkl_off_weight} --jsd4-off-weight {jsd4_off_weight} "
+        f"--fkl-on-weight {fkl_on_weight} --srkl-on-weight {srkl_on_weight} "
+        f"--alpha-skew {alpha_skew} --tau0 {tau0} --huber-delta {huber_delta} --beta-tail {beta_tail} "
+        f"--lambda-margin {lambda_margin} --margin-cap {margin_cap} "
+        f"--lambda-beta-tgt {lambda_beta_tgt} --lambda-beta-floor {lambda_beta_floor} --delta-beta {delta_beta} "
+        f"--ctrl-weight {ctrl_weight} --eval-every {eval_every} --sweep-seqs {sweep_seqs} "
+        f"--work-s {min(2880, max(600, eff_ws - 540))}{extra_flags}"
+    )
+    return _exec_bounded_steps(
+        job,
+        bundle_b64,
+        [("stage2_e20", cmd_s2), ("stage3_e20_tail_opkl", cmd_s3)],
+        work_s=eff_ws,
+        hw_label="H200-4c-48G-e20-stage23",
+        omp_threads=4,
+    )
+
+
 @app.local_entrypoint()
 def main(
     action: str,
@@ -1137,9 +1422,9 @@ def main(
     shard: str = "math_a",
     tasks: str = "math,json",
     unsloth_tasks: str = "",
-    math_max_tokens: int = 2048,
-    mmlu_max_tokens: int = 1024,
-    parallel: int = 64,
+    math_max_tokens: Optional[int] = None,
+    mmlu_max_tokens: Optional[int] = None,
+    parallel: Optional[int] = None,
     unsloth_math: int = 0,
     work_s: Optional[int] = None,
     math_start: int = 0,
@@ -1148,7 +1433,8 @@ def main(
     n_samples: int = 1,
     temperature: float = 0.0,
     top_p: float = 1.0,
-    ctx_size: int = 10240,
+    top_k: Optional[int] = None,
+    ctx_size: Optional[int] = None,
     he_max_tokens: int = 8192,
     json_max_tokens: int = 8192,
     cpu_dir: str = "",
@@ -1165,12 +1451,32 @@ def main(
     alpha_skew: float = 0.10,
     tau0: float = 0.25,
     huber_delta: float = 1.0,
-    beta_tail: float = 0.50,
+    beta_tail: Optional[float] = None,
     lambda_margin: float = 0.20,
     lambda_beta: float = 0.50,
     eval_every: Optional[int] = None,
     sweep_seqs: int = 32,
+    skip_polyak: bool = False,
     skip_smoke: bool = False,
+    e19_gguf: str = "/results/e19_stage23_v1/Muse-Glimmer-1.5-30B-Nagi-E19-IQ2_XXS.gguf",
+    norm_scale: float = 1.015,
+    skip_step0b: bool = False,
+    student_gguf: str = "",
+    onpolicy_dir: str = "",
+    target_seqs: int = 384,
+    raw_prompts: int = 520,
+    n_predict: int = 1024,
+    plan: str = "s2_zeronope",
+    wd_prox: float = 50.0,
+    max_rel_drift: float = 0.02,
+    fkl_off_weight: float = 0.30,
+    jsd4_off_weight: float = 0.70,
+    fkl_on_weight: float = 0.25,
+    srkl_on_weight: float = 0.75,
+    margin_cap: float = 6.0,
+    lambda_beta_tgt: float = 6.0,
+    lambda_beta_floor: float = 16.0,
+    delta_beta: float = 0.025,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(_build_bundle(repo_root)).decode("ascii")
@@ -1209,47 +1515,61 @@ def main(
         res = sprint_eval_a100.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
             n_math=n_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
-            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
         )
     elif action == "eval_a80":
         u_path = "" if eff_unsloth_xs == "none" else eff_unsloth_xs
         res = sprint_eval_a80.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path,
             n_math=n_math, unsloth_math=unsloth_math, tasks=tasks, unsloth_tasks=unsloth_tasks,
-            parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
             work_s=eff_work_default,
         )
     elif action == "eval_a80_fast":
         res = sprint_eval_a80_fast.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
-            parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
             work_s=min(eff_work_default, 540),
         )
     elif action == "eval_a80_950":
         res = sprint_eval_a80_950.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, n_math=n_math, tasks=tasks,
-            parallel=parallel, math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
             work_s=min(eff_work_default, 900),
         )
     elif action == "eval_h200_600":
         u_path = "" if eff_unsloth_xs == "none" else eff_unsloth_xs
         res = sprint_eval_h200_600.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, unsloth_gguf=u_path, tasks=tasks, unsloth_tasks=unsloth_tasks,
-            math_start=math_start, math_end=math_end, math_ranges=math_ranges, parallel=parallel,
-            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens, work_s=min(eff_work_default, 540),
+            math_start=math_start, math_end=math_end, math_ranges=math_ranges,
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
+            work_s=min(eff_work_default, 540),
         )
     elif action == "eval_h200_660":
         res = sprint_eval_h200_660.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, tasks=tasks,
-            math_start=math_start, math_end=(math_end or n_math), math_ranges=math_ranges, parallel=parallel,
-            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            math_start=math_start, math_end=(math_end or n_math), math_ranges=math_ranges,
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
             work_s=min(eff_work_default, 600),
         )
     elif action == "eval_h200_720":
         res = sprint_eval_h200_720.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf, tasks=tasks,
-            math_start=math_start, math_end=math_end, parallel=parallel,
-            math_max_tokens=math_max_tokens, mmlu_max_tokens=mmlu_max_tokens,
+            math_start=math_start, math_end=math_end,
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
             work_s=min(eff_work_default, 660),
         )
     elif action == "probe_xxs":
@@ -1285,9 +1605,9 @@ def main(
         res = sprint_eval_v2_single_h200.remote(
             job=job, bundle_b64=b64, nagi_gguf=gguf,
             tasks=eff_tasks,
-            parallel=(parallel or 64),
-            math_max_tokens=(math_max_tokens or 2048),
-            mmlu_max_tokens=(mmlu_max_tokens or 1024),
+            parallel=(64 if parallel is None else parallel),
+            math_max_tokens=(2048 if math_max_tokens is None else math_max_tokens),
+            mmlu_max_tokens=(1024 if mmlu_max_tokens is None else mmlu_max_tokens),
         )
     elif action == "compile_e18c_h100":
         res = sprint_compile_e18c_h100.remote(
@@ -1296,19 +1616,21 @@ def main(
             dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e18c.gguf"),
             n_cal=(512 if cal_seqs is None else cal_seqs),
         )
-    elif action == "pooled_eval_v2_h200":
+    elif action in ("pooled_eval_v2_h200", "pooled_eval_v2_full_h200"):
         eff_tasks = tasks if (tasks and tasks != "math,json") else "math,mmlu,he,json"
-        eff_par = parallel if parallel != 64 else 96
-        eff_math_tok = math_max_tokens if math_max_tokens != 2048 else 8192
-        eff_mmlu_tok = mmlu_max_tokens if mmlu_max_tokens != 1024 else 8192
-        eff_top_k = 1 if temperature == 0.0 else 40
+        eff_par = 96 if parallel is None else parallel
+        eff_ctx = 10240 if ctx_size is None else ctx_size
+        eff_math_tok = 8192 if math_max_tokens is None else math_max_tokens
+        eff_mmlu_tok = 8192 if mmlu_max_tokens is None else mmlu_max_tokens
+        eff_top_k = (1 if temperature == 0.0 else 40) if top_k is None else top_k
+        default_ws = 2800 if action == "pooled_eval_v2_full_h200" else 2600
         res = sprint_pooled_eval_v2_h200.remote(
             job=job, bundle_b64=b64, gguf=gguf, parallel=eff_par, threads_http=16,
-            ctx_size=ctx_size, math_max_tokens=eff_math_tok, mmlu_max_tokens=eff_mmlu_tok,
+            ctx_size=eff_ctx, math_max_tokens=eff_math_tok, mmlu_max_tokens=eff_mmlu_tok,
             he_max_tokens=he_max_tokens, json_max_tokens=json_max_tokens,
             tasks=eff_tasks, math_start=math_start, math_end=math_end,
             n_samples=n_samples, temperature=temperature, top_p=top_p, top_k=eff_top_k,
-            work_s=(2600 if work_s is None else work_s),
+            work_s=(default_ws if work_s is None else work_s),
         )
     elif action == "prep_v3_cpu":
         res = sprint_prep_v3_cpu.remote(
@@ -1321,7 +1643,7 @@ def main(
         res = sprint_prep_v3_gpu_h200.remote(
             job=job, bundle_b64=b64, cpu_dir=eff_cpu_dir,
             cal_seqs=(1536 if cal_seqs is None else cal_seqs),
-            seq_len=seq_len, val64_dir=val64_dir, parallel=(parallel or 64),
+            seq_len=seq_len, val64_dir=val64_dir, parallel=(64 if parallel is None else parallel),
         )
     elif action == "e19_stage2_h100":
         eff_prep = prep_dir.strip()
@@ -1353,7 +1675,7 @@ def main(
             lr_norm=(4.0e-5 if lr_norm is None else lr_norm),
             alpha_skew=alpha_skew,
             rkl_weight=(0.35 if rkl_weight is None else rkl_weight),
-            tau0=tau0, huber_delta=huber_delta, beta_tail=beta_tail,
+            tau0=tau0, huber_delta=huber_delta, beta_tail=(0.50 if beta_tail is None else beta_tail),
             lambda_margin=lambda_margin, lambda_beta=lambda_beta,
             ctrl_weight=ctrl_weight,
             eval_every=(23 if eval_every is None else eval_every),
@@ -1377,12 +1699,105 @@ def main(
             lr_norm=(4.0e-5 if lr_norm is None else lr_norm),
             alpha_skew=alpha_skew,
             rkl_weight=(0.35 if rkl_weight is None else rkl_weight),
-            tau0=tau0, huber_delta=huber_delta, beta_tail=beta_tail,
+            tau0=tau0, huber_delta=huber_delta, beta_tail=(0.50 if beta_tail is None else beta_tail),
             lambda_margin=lambda_margin, lambda_beta=lambda_beta,
             ctrl_weight=ctrl_weight,
             eval_every=(23 if eval_every is None else eval_every),
             sweep_seqs=sweep_seqs, skip_smoke=skip_smoke,
             work_s=(2800 if work_s is None else work_s),
+        )
+    elif action == "e20_canary_h200":
+        eff_s1a = (s1a_gguf or src_gguf).strip() or "/results/e19_stage23_v1/stage2_s1a/Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf"
+        eff_e19 = (gguf or e19_gguf).strip()
+        eff_par = 32 if parallel is None else parallel
+        eff_ctx = 3584 if ctx_size is None else ctx_size
+        eff_max = 2560 if math_max_tokens is None else math_max_tokens
+        eff_top_k = 40 if top_k is None else top_k
+        res = sprint_e20_canary_h200.remote(
+            job=job, bundle_b64=b64, s1a_gguf=eff_s1a, e19_gguf=eff_e19,
+            norm_scale=norm_scale, max_tokens=eff_max, ctx_size=eff_ctx,
+            parallel=eff_par, top_k=eff_top_k, skip_step0b=skip_step0b,
+            work_s=(720 if work_s is None else work_s),
+        )
+    elif action == "e20_onpolicy_prep_h200":
+        eff_student = (student_gguf or src_gguf or gguf).strip()
+        if not eff_student:
+            raise ValueError("--student-gguf (or --src-gguf/--gguf) must be non-empty for action='e20_onpolicy_prep_h200'")
+        res = sprint_e20_onpolicy_prep_h200.remote(
+            job=job, bundle_b64=b64, student_gguf=eff_student,
+            prep_dir=(prep_dir or "e19_prep_v3_gpu"),
+            cpu_dir=(cpu_dir or "e19_prep_v3_cpu_v2"),
+            target_seqs=target_seqs, raw_prompts=raw_prompts, seq_len=seq_len,
+            n_predict=n_predict, parallel=(64 if parallel is None else parallel),
+            top_k=(40 if top_k is None else top_k),
+            work_s=(600 if work_s is None else work_s),
+        )
+    elif action == "e20_stage2_h200":
+        eff_prep = (prep_dir or "e19_prep_v3_gpu").strip()
+        res = sprint_e20_stage2_h200.remote(
+            job=job, bundle_b64=b64, prep_dir=eff_prep,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E20-S2.gguf"),
+            plan=plan,
+            n_cal=(1024 if cal_seqs is None else cal_seqs),
+            shrinkage_eta=shrinkage_eta, cdq_passes=cdq_passes, fw_frac=fw_frac,
+            work_s=(540 if work_s is None else work_s),
+        )
+    elif action == "e20_stage3_h200":
+        eff_prep = prep_dir.strip()
+        eff_s1a = (s1a_gguf or src_gguf).strip()
+        if not eff_prep:
+            raise ValueError("--prep-dir must be non-empty for action='e20_stage3_h200'")
+        if not eff_s1a:
+            raise ValueError("--s1a-gguf (or --src-gguf) must be non-empty for action='e20_stage3_h200'")
+        res = sprint_e20_stage3_h200.remote(
+            job=job, bundle_b64=b64, prep_dir=eff_prep, s1a_gguf=eff_s1a,
+            onpolicy_dir=onpolicy_dir,
+            unsloth_gguf=(default_unsloth_xxs if unsloth_gguf is None else unsloth_gguf),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E20-IQ2_XXS.gguf"),
+            val64_dir=val64_dir,
+            steps=(120 if steps is None else steps),
+            grad_accum=grad_accum, micro_bs=micro_bs,
+            lr_scale=(1.5e-4 if lr_scale is None else lr_scale),
+            lr_norm=(1.5e-5 if lr_norm is None else lr_norm),
+            wd_prox=wd_prox, max_rel_drift=max_rel_drift,
+            fkl_off_weight=fkl_off_weight, jsd4_off_weight=jsd4_off_weight,
+            fkl_on_weight=fkl_on_weight, srkl_on_weight=srkl_on_weight,
+            alpha_skew=alpha_skew, tau0=tau0, huber_delta=huber_delta,
+            beta_tail=(0.35 if beta_tail is None else beta_tail),
+            lambda_margin=lambda_margin, margin_cap=margin_cap,
+            lambda_beta_tgt=lambda_beta_tgt, lambda_beta_floor=lambda_beta_floor,
+            delta_beta=delta_beta, ctrl_weight=ctrl_weight,
+            eval_every=(30 if eval_every is None else eval_every),
+            sweep_seqs=sweep_seqs, skip_polyak=skip_polyak, skip_smoke=skip_smoke,
+            work_s=(2940 if work_s is None else work_s),
+        )
+    elif action == "e20_stage23_h200":
+        eff_prep = prep_dir.strip()
+        if not eff_prep:
+            raise ValueError("--prep-dir must be non-empty for action='e20_stage23_h200'")
+        res = sprint_e20_stage23_h200.remote(
+            job=job, bundle_b64=b64, prep_dir=eff_prep, onpolicy_dir=onpolicy_dir,
+            stage2_gguf=(src_gguf or default_unsloth_xxs),
+            dst_name=(dst_name or "Muse-Glimmer-1.5-30B-Nagi-E20-IQ2_XXS.gguf"),
+            plan=plan, val64_dir=val64_dir,
+            n_cal=(1024 if cal_seqs is None else cal_seqs),
+            shrinkage_eta=shrinkage_eta, cdq_passes=cdq_passes, fw_frac=fw_frac,
+            steps=(120 if steps is None else steps),
+            grad_accum=grad_accum, micro_bs=micro_bs,
+            lr_scale=(1.5e-4 if lr_scale is None else lr_scale),
+            lr_norm=(1.5e-5 if lr_norm is None else lr_norm),
+            wd_prox=wd_prox, max_rel_drift=max_rel_drift,
+            fkl_off_weight=fkl_off_weight, jsd4_off_weight=jsd4_off_weight,
+            fkl_on_weight=fkl_on_weight, srkl_on_weight=srkl_on_weight,
+            alpha_skew=alpha_skew, tau0=tau0, huber_delta=huber_delta,
+            beta_tail=(0.35 if beta_tail is None else beta_tail),
+            lambda_margin=lambda_margin, margin_cap=margin_cap,
+            lambda_beta_tgt=lambda_beta_tgt, lambda_beta_floor=lambda_beta_floor,
+            delta_beta=delta_beta, ctrl_weight=ctrl_weight,
+            eval_every=(30 if eval_every is None else eval_every),
+            sweep_seqs=sweep_seqs, skip_polyak=skip_polyak, skip_smoke=skip_smoke,
+            work_s=(3420 if work_s is None else work_s),
         )
     else:
         raise ValueError(f"Unknown action: {action}")

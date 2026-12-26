@@ -1,0 +1,21 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar15_ScaleBypass_ExposureBifurcation_Censoring.lean
+=== COMPILE & AXIOM AUDIT ===
+'Pillar15.theorem15a_rmsnorm_directional_contraction_bypass' depends on axioms: [propext]
+'Pillar15.theorem15b_asymmetric_huber_vs_symmetric_invariance' depends on axioms: [propext]
+'Pillar15.theorem15b_flipped_margin_collapse_vs_scale_invariance' depends on axioms: [propext]
+'Pillar15.theorem15c_dc_bias_pythagoras' depends on axioms: [propext]
+'Pillar15.theorem15c_empirical_mean_pythagoras' depends on axioms: [propext]
+'Pillar15.theorem15c_nope_repeated_key_amplification' depends on axioms: [propext]
+'Pillar15.theorem15d_attractor_trap_amplification' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.theorem15e_censored_straggler_survivorship_bias' depends on axioms: [propext]
+'Pillar15.theorem15f_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.witness15a_harmony_code_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.witness15b_huber_and_margin_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.witness15c_pythagoras_and_nope_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.witness15d_attractor_trap_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.witness15e_unsloth_mmlu_censoring_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar15.theorem15g_concrete_empirical_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

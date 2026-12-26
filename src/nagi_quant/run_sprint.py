@@ -3417,11 +3417,15 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
     reasoning_effort = str(args.reasoning_effort)
     port = int(args.port)
     n_samples = max(1, int(getattr(args, "n_samples", 1)))
+    seed_start = max(0, int(getattr(args, "seed_start", 0)))
+    skip_json = bool(getattr(args, "skip_json", False))
     temperature = float(getattr(args, "temperature", 0.0))
     top_p = float(getattr(args, "top_p", 1.0))
     top_k = int(getattr(args, "top_k", 1 if temperature == 0.0 else 40))
     seed_base = int(getattr(args, "seed_base", 42))
     selected_tasks = [t.strip().lower() for t in str(getattr(args, "tasks", "math,mmlu,he,json")).split(",") if t.strip()]
+    if skip_json:
+        selected_tasks = [t for t in selected_tasks if t != "json"]
 
     # Build selected prompts ordered longest-first WITHIN every task
     letters = "ABCDEFGHIJ"
@@ -3465,11 +3469,14 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
 
     base_jobs = _sort_pooled_eval_jobs(base_jobs)
 
+    sample_ids = list(range(seed_start, seed_start + n_samples))
     jobs: List[Tuple[str, int, int, str, int]] = []
     for task, idx, prompt, max_tok in base_jobs:
-        k_task = 1 if task == "json" else n_samples
-        for sid in range(k_task):
-            jobs.append((task, idx, sid, prompt, max_tok))
+        if task == "json":
+            jobs.append((task, idx, 0, prompt, max_tok))
+        else:
+            for sid in sample_ids:
+                jobs.append((task, idx, sid, prompt, max_tok))
 
     n_total = len(jobs)
     ckpt_path = out_dir / "pooled_ckpt.jsonl"
@@ -3490,8 +3497,8 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
     pending = [j for j in jobs if (j[0], j[1], j[2]) not in completed]
     print(
         f"[pooled-eval-v2] Launching llama-server ({gguf_path.name}, par={par}, threads_http={threads_http}, "
-        f"ctx_per_slot={ctx_size}, max_tok={task_max_tokens}, n_samples={n_samples}, temp={temperature}, "
-        f"pending={len(pending)}/{n_total})...",
+        f"ctx_per_slot={ctx_size}, max_tok={task_max_tokens}, n_samples={n_samples}, seed_start={seed_start}, "
+        f"skip_json={skip_json}, temp={temperature}, pending={len(pending)}/{n_total})...",
         flush=True,
     )
 
@@ -3542,7 +3549,7 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         if pending:
             def _run_one(item: Tuple[str, int, int, str, int]) -> Dict[str, Any]:
                 task, idx, sid, prompt, max_tok = item
-                req_seed = (seed_base + sid * 10007 + idx) if (n_samples > 1 or temperature > 0.0) else None
+                req_seed = (seed_base + sid * 10007 + idx) if (n_samples > 1 or seed_start > 0 or temperature > 0.0) else None
                 c, r, pt, ct = _chat_one_full(
                     port, prompt, max_tokens=max_tok,
                     temperature=temperature, top_p=top_p, top_k=top_k, seed=req_seed,
@@ -3731,16 +3738,16 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
             gold_raw = str(row["answer"])
             gold_box = extract_math_boxed(f"\\boxed{{{gold_raw}}}")
             preds_k: List[str] = []
-            for sid in range(n_samples):
+            for sid in sample_ids:
                 rec = completed[("math", idx, sid)]
                 pred = extract_math_boxed(rec["content"]) or extract_math_boxed(rec["reasoning_content"])
                 ok_l = bool(pred == gold_box)
                 ok_v2 = ok_l or math_answers_equiv_v2(pred, gold_raw)
-                if sid == 0:
+                if sid == seed_start:
                     math_flags.append(ok_l)
                     math_v2_flags.append(ok_v2)
                 if ok_v2:
-                    per_sample_ok[sid] += 1
+                    per_sample_ok[sid - seed_start] += 1
                 if pred:
                     preds_k.append(pred)
             if preds_k:
@@ -3769,14 +3776,14 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         for idx, row in enumerate(benches["mmlu_pro_stem"]):
             gold = str(row["answer"]).strip().upper()
             preds_k_mm: List[str] = []
-            for sid in range(n_samples):
+            for sid in sample_ids:
                 rec = completed[("mmlu", idx, sid)]
                 c, r = rec["content"], rec["reasoning_content"]
                 p_leg = _extract_mc_letter(c) or _extract_mc_letter(r)
                 p_v2 = _extract_mc_letter_v2(c) or _extract_mc_letter_v2(r)
                 ok_leg = bool(p_leg == gold)
                 ok_v2 = bool(p_v2 == gold)
-                if sid == 0:
+                if sid == seed_start:
                     mmlu_leg_flags.append(ok_leg)
                     mmlu_v2_flags.append(ok_v2)
                     if p_leg != p_v2 or ok_leg != ok_v2:
@@ -3790,7 +3797,7 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
                             "content_tail": c[-160:],
                         })
                 if ok_v2:
-                    per_sample_mm[sid] += 1
+                    per_sample_mm[sid - seed_start] += 1
                 if p_v2:
                     preds_k_mm.append(p_v2)
             if preds_k_mm:
@@ -3812,7 +3819,7 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         he_all_jobs = [
             (row["prompt"], completed[("he", idx, sid)]["content"], row["test"], row["entry_point"])
             for idx, row in enumerate(benches["humaneval"])
-            for sid in range(n_samples)
+            for sid in sample_ids
         ]
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             he_all_flags = list(ex.map(lambda a: _grade_humaneval_one(*a), he_all_jobs))
@@ -3871,6 +3878,9 @@ def cmd_pooled_eval_v2(args: argparse.Namespace) -> None:
         "task_max_tokens": task_max_tokens,
         "tasks": selected_tasks,
         "n_samples": n_samples,
+        "seed_start": seed_start,
+        "sample_ids": sample_ids,
+        "skip_json": skip_json,
         "temperature": temperature,
         "top_p": top_p,
         "reasoning_effort": reasoning_effort,
@@ -5763,6 +5773,8 @@ def main() -> None:
     p9.add_argument("--math-start", type=int, default=0)
     p9.add_argument("--math-end", type=int, default=0)
     p9.add_argument("--n-samples", type=int, default=1)
+    p9.add_argument("--seed-start", type=int, default=0)
+    p9.add_argument("--skip-json", action="store_true")
     p9.add_argument("--temperature", type=float, default=0.0)
     p9.add_argument("--top-p", type=float, default=1.0)
     p9.add_argument("--top-k", type=int, default=1)
@@ -5829,6 +5841,14 @@ def main() -> None:
         from nagi_quant.e20_pipeline import cmd_e20_onpolicy_prep
         cmd_e20_onpolicy_prep(a)
 
+    def _dispatch_e21_longcot_prep(a: argparse.Namespace) -> None:
+        from nagi_quant.e20_pipeline import cmd_e21_longcot_prep
+        cmd_e21_longcot_prep(a)
+
+    def _dispatch_e21_ood_gate(a: argparse.Namespace) -> None:
+        from nagi_quant.e20_pipeline import cmd_e21_ood_gate
+        cmd_e21_ood_gate(a)
+
     from nagi_quant.e20_core import register_e20_tail_opkl_parser
 
     p13 = register_e20_tail_opkl_parser(sub)
@@ -5872,6 +5892,49 @@ def main() -> None:
     p15.add_argument("--port", type=int, default=18962)
     p15.add_argument("--work-s", type=int, default=600)
     p15.set_defaults(func=_dispatch_e20_onpolicy_prep)
+
+    p16 = sub.add_parser("e21-longcot-prep")
+    p16.add_argument("--gguf", required=True)
+    p16.add_argument("--bf16-dir", default="/results/cache/glimmer_ggufs")
+    p16.add_argument("--prep-dir", default="/results/e19_prep_v3_gpu")
+    p16.add_argument("--out-dir", "--out", dest="out_dir", required=True)
+    p16.add_argument("--cache", default="/results/cache")
+    p16.add_argument("--val64-dir", default="/results/sprint_jinja_prep_v2")
+    p16.add_argument("--n-train", type=int, default=192)
+    p16.add_argument("--n-val", type=int, default=64)
+    p16.add_argument("--seq-len", type=int, default=2048)
+    p16.add_argument("--min-gen-tok", type=int, default=700)
+    p16.add_argument("--temperature", type=float, default=0.2)
+    p16.add_argument("--top-p", type=float, default=0.95)
+    p16.add_argument("--top-k", type=int, default=40)
+    p16.add_argument("--parallel", type=int, default=64)
+    p16.add_argument("--port", type=int, default=18966)
+    p16.add_argument("--reasoning-effort", default="low")
+    p16.add_argument("--ood-suite", default="")
+    p16.add_argument("--work-s", type=int, default=1620)
+    p16.add_argument("--unsloth-gguf", default="")
+    p16.set_defaults(func=_dispatch_e21_longcot_prep)
+
+    p17 = sub.add_parser("e21-ood-gate")
+    p17.add_argument("--gguf", required=True)
+    p17.add_argument("--prep-dir", default="/results/e19_prep_v3_gpu")
+    p17.add_argument("--val-long-dir", default="")
+    p17.add_argument("--out-dir", "--out", dest="out_dir", required=True)
+    p17.add_argument("--cache", default="/results/cache")
+    p17.add_argument("--val64-dir", default="/results/sprint_jinja_prep_v2")
+    p17.add_argument("--unsloth-ood-summary", default="")
+    p17.add_argument("--s3-summary", default="")
+    p17.add_argument("--suite-cache", default="/results/e21_ood_suite_v1/suite.json")
+    p17.add_argument("--longcot-prompts", default="")
+    p17.add_argument("--bf16-dir", default="")
+    p17.add_argument("--skip-val-eval", action="store_true")
+    p17.add_argument("--beta-upper", type=float, default=0.994)
+    p17.add_argument("--parallel", type=int, default=48)
+    p17.add_argument("--max-tokens", type=int, default=4096)
+    p17.add_argument("--seed-base", type=int, default=202621)
+    p17.add_argument("--port", type=int, default=18968)
+    p17.add_argument("--work-s", type=int, default=1050)
+    p17.set_defaults(func=_dispatch_e21_ood_gate)
 
     args = ap.parse_args()
     args.func(args)

@@ -14,12 +14,14 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -53,13 +55,17 @@ from nagi_quant.run_post_rco import (
 )
 from nagi_quant.run_sprint import (
     E19_DOMAIN_IDS,
+    E19_DOMAIN_NAMES,
     TextDedupIndex,
     _KeepAliveClient,
     _apply_template_server,
+    _build_ctrl_boundary_mask,
     _chat_one_full,
     _complete_tokens_one,
+    _discover_ctrl_token_ids,
     _get_bos_id,
     _map_stem_subject,
+    _tokenize_special,
 )
 
 _R4_INT_RE = re.compile(r"(?<![A-Za-z0-9_.])-?\d+(?![A-Za-z0-9_.])")
@@ -559,6 +565,24 @@ def _build_canary_stress_jobs(benches: Dict[str, Any]) -> List[Tuple[str, int, i
     return jobs
 
 
+class _HealthBatchRecords(list):
+    """List of completed generation records carrying anti-censoring batch stats on `.stats`."""
+
+    def __init__(self, items: Sequence[Dict[str, Any]], stats: Dict[str, Any]) -> None:
+        super().__init__(items)
+        self.stats: Dict[str, Any] = stats
+
+
+_TASK_SEED_OFFSETS: Dict[str, int] = {
+    "he": 0,
+    "mmlu": 100000,
+    "math": 200000,
+    "ood_math": 300000,
+    "ood_code": 400000,
+    "ood_probe": 500000,
+}
+
+
 def _run_chat_and_health_batch(
     port: int,
     jobs: Sequence[Tuple[str, int, int, str]],
@@ -572,10 +596,13 @@ def _run_chat_and_health_batch(
     parallel: int,
     deadline_ts: Optional[float] = None,
     stop_flag: Optional[List[bool]] = None,
-) -> List[Dict[str, Any]]:
+    require_complete: bool = False,
+    return_stats: bool = False,
+) -> Any:
     def _one(pos_item: Tuple[int, Tuple[str, int, int, str]]) -> Tuple[int, Dict[str, Any]]:
         pos, (task, idx, sid, prompt) = pos_item
-        req_seed = seed_base + (0 if task == "he" else (100000 if task == "mmlu" else 200000)) + idx * 1009 + sid
+        task_off = _TASK_SEED_OFFSETS.get(task, 200000)
+        req_seed = seed_base + task_off + idx * 1009 + sid
         c, r, pt, ct = _chat_one_full(
             port, prompt, max_tokens=max_tokens,
             temperature=temperature, top_p=top_p, top_k=top_k, seed=req_seed,
@@ -594,14 +621,22 @@ def _run_chat_and_health_batch(
             "_full_text": full_txt,
         }
 
-    if not jobs:
-        return []
-    workers = max(1, min(int(parallel), len(jobs)))
+    n_expected = len(jobs)
+    if n_expected == 0:
+        empty_stats = _summarize_arm_recs(
+            [], n_expected=0, require_complete=require_complete, missing_jobs=[]
+        )
+        res_empty = _HealthBatchRecords([], stats=empty_stats)
+        return (res_empty, empty_stats) if return_stats else res_empty
+
+    workers = max(1, min(int(parallel), n_expected))
     results_by_pos: Dict[int, Dict[str, Any]] = {}
+    slot_errors: Dict[int, str] = {}
     aborted = False
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        active = {ex.submit(_one, (pos, item)) for pos, item in enumerate(jobs)}
+        fut_to_pos = {ex.submit(_one, (pos, item)): pos for pos, item in enumerate(jobs)}
+        active = set(fut_to_pos.keys())
         while active:
             if (stop_flag is not None and stop_flag[0]) or (deadline_ts is not None and time.time() >= deadline_ts):
                 aborted = True
@@ -612,70 +647,125 @@ def _run_chat_and_health_batch(
                 active, timeout=1.0, return_when=concurrent.futures.FIRST_COMPLETED
             )
             for fut in done_f:
+                pos_f = fut_to_pos[fut]
                 try:
                     pos, rec = fut.result()
                     results_by_pos[pos] = rec
-                except Exception:
+                except Exception as exc:
                     if (stop_flag is not None and stop_flag[0]) or (deadline_ts is not None and time.time() >= deadline_ts):
                         aborted = True
+                        continue
+                    if require_complete:
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        slot_errors[pos_f] = err_msg
+                        tk_e, idx_e, sid_e, _ = jobs[pos_f]
+                        print(
+                            f"[{arm_name}] WARNING slot error ({tk_e}, idx={idx_e}, sid={sid_e}): {err_msg}",
+                            flush=True,
+                        )
                         continue
                     raise
     finally:
         ex.shutdown(wait=(not aborted), cancel_futures=True)
 
     recs = [results_by_pos[pos] for pos in sorted(results_by_pos)]
-    if not recs:
-        return []
+    missing_jobs: List[Dict[str, Any]] = [
+        {
+            "arm": arm_name,
+            "task": jobs[pos][0],
+            "idx": int(jobs[pos][1]),
+            "sample_id": int(jobs[pos][2]),
+            **({"error": slot_errors[pos]} if pos in slot_errors else {}),
+        }
+        for pos in range(n_expected)
+        if pos not in results_by_pos
+    ]
 
-    tok_seqs: List[Optional[List[int]]] = [None] * len(recs)
-    if not (stop_flag is not None and stop_flag[0]):
-        tok_ex = concurrent.futures.ThreadPoolExecutor(max_workers=16)
-        tok_aborted = False
-        try:
-            tok_futs = {
-                tok_ex.submit(_tokenize_server, port, rec["_full_text"], False): idx
-                for idx, rec in enumerate(recs)
-            }
-            active_t = set(tok_futs.keys())
-            while active_t:
-                if (stop_flag is not None and stop_flag[0]) or (deadline_ts is not None and time.time() >= deadline_ts + 20.0):
-                    tok_aborted = True
-                    for rf in active_t:
-                        rf.cancel()
-                    break
-                done_t, active_t = concurrent.futures.wait(
-                    active_t, timeout=1.0, return_when=concurrent.futures.FIRST_COMPLETED
-                )
-                for tf in done_t:
-                    try:
-                        tok_seqs[tok_futs[tf]] = tf.result()
-                    except Exception:
+    if recs:
+        tok_seqs: List[Optional[List[int]]] = [None] * len(recs)
+        if not (stop_flag is not None and stop_flag[0]):
+            tok_ex = concurrent.futures.ThreadPoolExecutor(max_workers=16)
+            tok_aborted = False
+            try:
+                tok_futs = {
+                    tok_ex.submit(_tokenize_server, port, rec["_full_text"], False): idx
+                    for idx, rec in enumerate(recs)
+                }
+                active_t = set(tok_futs.keys())
+                while active_t:
+                    if (stop_flag is not None and stop_flag[0]) or (
+                        deadline_ts is not None and time.time() >= deadline_ts + 20.0
+                    ):
                         tok_aborted = True
-        finally:
-            tok_ex.shutdown(wait=(not tok_aborted), cancel_futures=True)
+                        for rf in active_t:
+                            rf.cancel()
+                        break
+                    done_t, active_t = concurrent.futures.wait(
+                        active_t, timeout=1.0, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for tf in done_t:
+                        try:
+                            tok_seqs[tok_futs[tf]] = tf.result()
+                        except Exception:
+                            tok_aborted = True
+            finally:
+                tok_ex.shutdown(wait=(not tok_aborted), cancel_futures=True)
 
-    for rec, tids in zip(recs, tok_seqs):
-        h = analyze_generation_health(
-            rec["_full_text"],
-            token_ids=tids,
-            completion_tokens=rec["completion_tokens"],
-            max_tokens=max_tokens,
-        )
-        rec["is_loop"] = bool(h["is_loop"])
-        rec["loop_reason"] = str(h["loop_reason"])
-        rec["is_truncated"] = bool(h["is_truncated"])
-        rec["channels"] = h["channels"]
-        del rec["_full_text"]
-    return recs
+        for rec, tids in zip(recs, tok_seqs):
+            h = analyze_generation_health(
+                rec["_full_text"],
+                token_ids=tids,
+                completion_tokens=rec["completion_tokens"],
+                max_tokens=max_tokens,
+            )
+            rec["is_loop"] = bool(h["is_loop"])
+            rec["loop_reason"] = str(h["loop_reason"])
+            rec["is_truncated"] = bool(h["is_truncated"])
+            rec["channels"] = h["channels"]
+            del rec["_full_text"]
+
+    stats = _summarize_arm_recs(
+        recs,
+        n_expected=n_expected,
+        require_complete=require_complete,
+        missing_jobs=missing_jobs,
+    )
+    res_obj = _HealthBatchRecords(recs, stats=stats)
+    return (res_obj, stats) if return_stats else res_obj
 
 
-def _summarize_arm_recs(recs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    n = len(recs)
-    n_loops = sum(1 for r in recs if r["is_loop"])
-    n_truncs = sum(1 for r in recs if r["is_truncated"])
+def _summarize_arm_recs(
+    recs: Sequence[Dict[str, Any]],
+    *,
+    n_expected: Optional[int] = None,
+    require_complete: bool = False,
+    missing_jobs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    prev_stats = getattr(recs, "stats", None)
+    n_completed = len(recs)
+    if n_expected is None:
+        if isinstance(prev_stats, Mapping) and "n_expected" in prev_stats:
+            n_exp = int(prev_stats["n_expected"])
+        else:
+            n_exp = n_completed
+    else:
+        n_exp = max(n_completed, int(n_expected))
+
+    if missing_jobs is None and isinstance(prev_stats, Mapping):
+        miss_list = list(prev_stats.get("missing_jobs") or [])
+    else:
+        miss_list = list(missing_jobs or [])
+
+    req_comp = bool(require_complete or (isinstance(prev_stats, Mapping) and prev_stats.get("require_complete", False)))
+    n_missing = max(0, n_exp - n_completed)
+    missing_runaways = n_missing
+    complete_ok = (n_missing == 0)
+
+    n_loops_completed = sum(1 for r in recs if r["is_loop"])
+    n_truncs_completed = sum(1 for r in recs if r["is_truncated"])
     cts = [int(r["completion_tokens"]) for r in recs]
     by_item: Dict[str, Dict[str, Any]] = {}
-    reason_counts = {"16gram": 0, "motif": 0, "arithmetic_spiral": 0}
+    reason_counts: Dict[str, int] = {"16gram": 0, "motif": 0, "arithmetic_spiral": 0}
     for r in recs:
         key = f"{r['task']}_{r['idx']}"
         ent = by_item.setdefault(key, {"n": 0, "loops": 0, "truncs": 0, "reasons": {}})
@@ -688,12 +778,36 @@ def _summarize_arm_recs(recs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             ent["reasons"][rs] = ent["reasons"].get(rs, 0) + 1
         if r["is_truncated"]:
             ent["truncs"] += 1
+
+    if missing_runaways > 0:
+        reason_counts["missing_runaway"] = missing_runaways
+        for mj in miss_list:
+            key = f"{mj['task']}_{mj['idx']}"
+            ent = by_item.setdefault(key, {"n": 0, "loops": 0, "truncs": 0, "reasons": {}})
+            ent["missing"] = ent.get("missing", 0) + 1
+            if req_comp:
+                ent["loops"] += 1
+                ent["truncs"] += 1
+                ent["reasons"]["missing_runaway"] = ent["reasons"].get("missing_runaway", 0) + 1
+
+    n_loops = n_loops_completed + (missing_runaways if req_comp else 0)
+    n_truncs = n_truncs_completed + (missing_runaways if req_comp else 0)
+
     return {
-        "n": n,
+        "n": n_completed,
+        "n_expected": n_exp,
+        "n_completed": n_completed,
+        "n_missing": n_missing,
+        "missing_runaways": missing_runaways,
+        "complete_ok": complete_ok,
+        "require_complete": req_comp,
         "n_loops": n_loops,
+        "n_loops_completed": n_loops_completed,
         "n_truncs": n_truncs,
+        "n_truncs_completed": n_truncs_completed,
         "loop_reasons": reason_counts,
         "by_item": by_item,
+        "missing_jobs": miss_list,
         "mean_tokens": round(float(np.mean(cts)), 2) if cts else 0.0,
         "p90_tokens": round(float(np.percentile(cts, 90)), 1) if cts else 0.0,
         "max_tokens_seen": int(max(cts)) if cts else 0,
@@ -1092,6 +1206,9 @@ def _load_all_eval_forbidden_texts(cache_dir: Path) -> List[str]:
 _BOILERPLATE_PREFIXES = (
     "Solve the following math problem step by step and put your final answer in \\boxed{}.\n\n",
     "Solve the following math problem step by step and put your final answer in \\boxed{}.",
+    "Solve the following challenging math problem with full step-by-step derivation, checking all cases carefully, and put your final answer in \\boxed{}.\n\n",
+    "Solve the following university-level STEM problem step by step, showing all equations, derivations, units, and boundary checks clearly.\n\n",
+    "Design and implement a complete Python solution with complexity analysis, edge-case reasoning, and clean well-structured code.\n\n",
     "Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n",
     "Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n",
 )
@@ -1451,8 +1568,9 @@ def cmd_e20_onpolicy_prep(args: argparse.Namespace) -> None:
 
     # 2. Boot stock llama-server serving Stage 2 student GGUF and generate T=0.6 rollouts
     t_roll = time.time()
+    ctx_size = max(3584, int(seq_len) + 1536)
     srv, log_path = _start_llama_server_e20(
-        student_gguf, port=port, ctx_size=3072, parallel=parallel, threads_http=16, reasoning_effort="low", ngl=99,
+        student_gguf, port=port, ctx_size=ctx_size, parallel=parallel, threads_http=16, reasoning_effort="low", ngl=99,
     )
     raw_results: List[Tuple[str, List[int], List[int], str]] = []
     eval_tok_seqs: List[List[int]] = []
@@ -1482,7 +1600,11 @@ def cmd_e20_onpolicy_prep(args: argparse.Namespace) -> None:
             )
             return dom, pt, gt, content
 
-        print(f"[e20-onpolicy-prep] Rolling out {len(roll_jobs)} student T={temperature} trajectories (par={parallel}, ctx=3072)...", flush=True)
+        print(
+            f"[e20-onpolicy-prep] Rolling out {len(roll_jobs)} student T={temperature} trajectories "
+            f"(par={parallel}, ctx={ctx_size})...",
+            flush=True,
+        )
         aborted = False
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel)
         try:
@@ -1712,7 +1834,7 @@ def cmd_e20_onpolicy_prep(args: argparse.Namespace) -> None:
             "vs_val128_val64": info_vs_val,
             "vs_eval_14215": info_vs_eval,
         },
-        "sampling": {"temperature": temperature, "top_p": top_p, "top_k": top_k, "n_predict": n_predict},
+        "sampling": {"temperature": temperature, "top_p": top_p, "top_k": top_k, "n_predict": n_predict, "ctx_size": ctx_size, "parallel": parallel},
         "timings_s": {
             "rollouts_and_tok": roll_s,
             "teacher_extract": teach_s,
@@ -1798,6 +1920,7 @@ def run_e20_hard_smoke(
     )
     recs_a: List[Dict[str, Any]] = []
     recs_b: List[Dict[str, Any]] = []
+    sum_b: Optional[Dict[str, Any]] = None
     aborted_stage_a = False
     deadline_hit = False
     try:
@@ -1806,17 +1929,17 @@ def run_e20_hard_smoke(
         recs_a = _run_chat_and_health_batch(
             int(port), stage_a_jobs, arm_name="stage_a", max_tokens=4096,
             temperature=0.6, top_p=0.95, top_k=40, seed_base=seed, parallel=min(36, eff_par),
-            deadline_ts=deadline_ts,
+            deadline_ts=deadline_ts, require_complete=True,
         )
-        sum_a = _summarize_arm_recs(recs_a)
+        sum_a = _summarize_arm_recs(recs_a, n_expected=len(stage_a_jobs), require_complete=True)
         sum_a["wall_s"] = round(time.time() - t_a, 2)
         print(
-            f"[e20-hard-smoke] Stage A done in {sum_a['wall_s']}s | loops={sum_a['n_loops']} "
-            f"truncs={sum_a['n_truncs']} reasons={sum_a['loop_reasons']}",
+            f"[e20-hard-smoke] Stage A done in {sum_a['wall_s']}s | completed={sum_a['n_completed']}/{sum_a['n_expected']} "
+            f"loops={sum_a['n_loops']} truncs={sum_a['n_truncs']} missing={sum_a['n_missing']} reasons={sum_a['loop_reasons']}",
             flush=True,
         )
 
-        if sum_a["n_loops"] > 0 or sum_a["n_truncs"] > 0:
+        if sum_a["n_loops"] > 0 or sum_a["n_truncs"] > 0 or not sum_a["complete_ok"]:
             aborted_stage_a = True
             print("[e20-hard-smoke] Stage A FAILED — aborting Stage B immediately!", flush=True)
         elif deadline_ts is not None and (deadline_ts - time.time()) < 240.0:
@@ -1831,15 +1954,15 @@ def run_e20_hard_smoke(
             recs_b = _run_chat_and_health_batch(
                 int(port), stage_b_jobs, arm_name="stage_b", max_tokens=8192,
                 temperature=0.6, top_p=0.95, top_k=40, seed_base=seed + 30000, parallel=eff_par,
-                deadline_ts=deadline_ts,
+                deadline_ts=deadline_ts, require_complete=True,
             )
-            if len(recs_b) < len(stage_b_jobs):
+            sum_b = _summarize_arm_recs(recs_b, n_expected=len(stage_b_jobs), require_complete=True)
+            if not sum_b["complete_ok"]:
                 deadline_hit = True
-            sum_b = _summarize_arm_recs(recs_b)
             sum_b["wall_s"] = round(time.time() - t_b, 2)
             print(
-                f"[e20-hard-smoke] Stage B done in {sum_b['wall_s']}s | completed={len(recs_b)}/{len(stage_b_jobs)} "
-                f"loops={sum_b['n_loops']} truncs={sum_b['n_truncs']} reasons={sum_b['loop_reasons']}",
+                f"[e20-hard-smoke] Stage B done in {sum_b['wall_s']}s | completed={sum_b['n_completed']}/{sum_b['n_expected']} "
+                f"loops={sum_b['n_loops']} truncs={sum_b['n_truncs']} missing={sum_b['n_missing']} reasons={sum_b['loop_reasons']}",
                 flush=True,
             )
     except Exception:
@@ -1891,10 +2014,18 @@ def run_e20_hard_smoke(
             "he32_pct": round(100.0 * he_ok / max(1, len(he_recs_b)), 2),
         }
 
-    all_recs = recs_a + recs_b
-    total_loops = sum(1 for r in all_recs if r["is_loop"])
-    total_truncs = sum(1 for r in all_recs if r["is_truncated"])
-    passed = (not aborted_stage_a) and (not deadline_hit) and len(all_recs) == 132 and total_loops == 0 and total_truncs == 0
+    all_recs = list(recs_a) + list(recs_b)
+    missing_runaways = int(sum_a["missing_runaways"]) + (int(sum_b["missing_runaways"]) if sum_b is not None else 0)
+    total_loops = int(sum_a["n_loops"]) + (int(sum_b["n_loops"]) if sum_b is not None else 0)
+    total_truncs = int(sum_a["n_truncs"]) + (int(sum_b["n_truncs"]) if sum_b is not None else 0)
+    passed = (
+        (not aborted_stage_a)
+        and (not deadline_hit)
+        and missing_runaways == 0
+        and len(all_recs) == 132
+        and total_loops == 0
+        and total_truncs == 0
+    )
 
     resp_gz = out_p / "e20_smoke_responses.jsonl.gz"
     with gzip.open(resp_gz, "wt", encoding="utf-8") as gf:
@@ -1910,10 +2041,13 @@ def run_e20_hard_smoke(
         "deadline_hit": deadline_hit,
         "n_completed": len(all_recs),
         "n_expected": 132,
+        "n_missing": 132 - len(all_recs) if (not aborted_stage_a) else int(sum_a["n_missing"]),
+        "missing_runaways": missing_runaways,
+        "complete_ok": (not aborted_stage_a) and (not deadline_hit) and len(all_recs) == 132,
         "total_loops": total_loops,
         "total_truncs": total_truncs,
         "stage_a": sum_a,
-        "stage_b": _summarize_arm_recs(recs_b) if recs_b else None,
+        "stage_b": sum_b,
         "stage_b_scores": stage_b_scores,
         "responses_path": str(resp_gz),
         "wall_s": round(time.time() - t0, 2),
@@ -1921,7 +2055,2252 @@ def run_e20_hard_smoke(
     (out_p / "e20_smoke_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(
         f"[e20-hard-smoke] {'PASS' if passed else 'FAIL'} in {summary['wall_s']}s | "
-        f"completed={len(all_recs)}/132 total_loops={total_loops} total_truncs={total_truncs}",
+        f"completed={len(all_recs)}/132 total_loops={total_loops} total_truncs={total_truncs} "
+        f"missing_runaways={missing_runaways}",
         flush=True,
     )
     return summary
+
+
+# ---------------------------------------------------------------------------
+# E21: Zero-Leak Long-CoT 2048 Prep & 192-Gen OOD Selection Gate (J_OOD)
+# ---------------------------------------------------------------------------
+
+_E21_MAX_GGUF_BYTES = 10_737_418_240
+_E21_FW_MAX_CAP = 8.6342
+_E21_DOMAIN_ORDER: Tuple[str, ...] = (
+    "fineweb",
+    "college_stem",
+    "harmony_math",
+    "harmony_code",
+    "harmony_sci_chat",
+)
+_E21_UNSLOTH_BETA_FALLBACK: Dict[str, float] = {
+    "fineweb": 0.97367,
+    "college_stem": 0.98318,
+    "harmony_math": 0.96768,
+    "harmony_code": 0.97514,
+    "harmony_sci_chat": 0.95309,
+}
+_E21_DOMAIN_BETA_FLAT_KEYS: Dict[str, Tuple[str, ...]] = {
+    "fineweb": ("beta_top10_fw", "beta_top10_fineweb"),
+    "college_stem": ("beta_top10_stem", "beta_top10_college_stem"),
+    "harmony_math": ("beta_top10_math", "beta_top10_harmony_math"),
+    "harmony_code": ("beta_top10_code", "beta_top10_harmony_code"),
+    "harmony_sci_chat": ("beta_top10_sci", "beta_top10_harmony_sci_chat"),
+}
+
+
+def _resolve_bf16_gguf(bf16_dir_or_file: str, cache_dir: Path) -> Path:
+    raw = str(bf16_dir_or_file or "").strip()
+    if raw:
+        p = Path(raw)
+        if p.is_file():
+            return p
+        if p.is_dir():
+            for cand in (p / BF16_FILE, p / "glimmer_ggufs" / BF16_FILE):
+                if cand.exists():
+                    return cand
+            matches = sorted(p.glob("*BF16*.gguf"))
+            if matches:
+                return matches[0]
+    return _download_cached(BF16_REPO, BF16_FILE, cache_dir)
+
+
+def _complete_tokens_one_detailed(
+    port: int,
+    prompt_str: str,
+    *,
+    n_predict: int = 2048,
+    temperature: float = 0.2,
+    top_p: float = 0.95,
+    top_k: int = 40,
+    bos_id: Optional[int] = None,
+) -> Tuple[List[int], List[int], str, str]:
+    """Run `/completion` returning exact `(prompt_toks, gen_toks, content, finish_reason)`."""
+    p_toks = _tokenize_special(port, prompt_str, add_special=False, parse_special=True)
+    if bos_id is not None and (not p_toks or p_toks[0] != bos_id):
+        p_toks = [bos_id] + p_toks
+    payload = json.dumps({
+        "prompt": p_toks,
+        "n_predict": int(n_predict),
+        "temperature": float(temperature),
+        "top_p": float(top_p),
+        "top_k": int(top_k),
+        "return_tokens": True,
+        "special": True,
+        "cache_prompt": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/completion", data=payload, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=360) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    raw_toks = data.get("tokens") or []
+    gen_toks = [int(t["id"] if isinstance(t, dict) else t) for t in raw_toks]
+    content = str(data.get("content") or "")
+    if not gen_toks and content:
+        gen_toks = _tokenize_special(port, content, add_special=False, parse_special=True)
+    if data.get("stopped_eos") and data.get("stopping_word"):
+        sw_toks = _tokenize_special(port, str(data["stopping_word"]), add_special=False, parse_special=True)
+        if sw_toks and (not gen_toks or gen_toks[-len(sw_toks):] != sw_toks):
+            gen_toks.extend(sw_toks)
+    stop_type = str(data.get("stop_type") or "").strip().lower()
+    if data.get("stopped_limit") or stop_type == "limit":
+        finish_reason = "length"
+    elif data.get("stopped_eos") or stop_type in ("eos", "word"):
+        finish_reason = "stop"
+    else:
+        finish_reason = "length" if len(gen_toks) >= int(n_predict) else "stop"
+    return p_toks, gen_toks, content, finish_reason
+
+
+def _load_e21_forbidden_bundle(
+    prep_dir: Path,
+    cache_dir: Path,
+    tokenizer_tokens: Optional[Sequence[str]] = None,
+    *,
+    val64_dir: str = "",
+    include_prep_v3_train: bool = True,
+    longcot_prompts_path: str = "",
+    ood_suite_path: str = "",
+) -> Tuple[TextDedupIndex, List[str], List[List[int]], Dict[str, int]]:
+    """Build zero-leak dedup index & reference token seqs across ALL 14,215 eval items + val_128 + val_64 + prep_v3 + longcot + ood."""
+    eval_forbidden_texts = _load_all_eval_forbidden_texts(cache_dir)
+    extra_texts: List[str] = []
+    ref_tok_seqs: List[List[int]] = []
+    counts: Dict[str, int] = {
+        "eval_items": len(eval_forbidden_texts),
+        "val128": 0,
+        "val64": 0,
+        "prep_v3_train": 0,
+        "longcot_prompts": 0,
+        "ood_suite": 0,
+    }
+
+    def _add_pt_seqs(pt_path: Path, count_key: str) -> None:
+        if not pt_path.exists():
+            return
+        raw = torch.load(pt_path, map_location="cpu", weights_only=True)
+        inner = raw["val"] if (isinstance(raw, dict) and "val" in raw and isinstance(raw["val"], dict)) else raw
+        if not isinstance(inner, dict) or "input_ids" not in inner:
+            return
+        seqs = inner["input_ids"].tolist()
+        counts[count_key] += len(seqs)
+        ref_tok_seqs.extend(seqs)
+        if tokenizer_tokens:
+            for seq in seqs:
+                extra_texts.append("".join(_decode_bpe_tokens(seq, tokenizer_tokens)))
+
+    _add_pt_seqs(prep_dir / "teacher_val_128.pt", "val128")
+
+    val64_cands: List[Path] = []
+    if str(val64_dir or "").strip():
+        vd = Path(val64_dir)
+        val64_cands.extend([vd / "teacher_val_jinja_64.pt", vd / "teacher_val_64.pt"])
+    val64_cands.extend([
+        prep_dir / "teacher_val_jinja_64.pt",
+        prep_dir / "teacher_val_64.pt",
+        prep_dir.parent / "sprint_jinja_prep_v2" / "teacher_val_jinja_64.pt",
+        prep_dir.parent / "teacher_val_jinja_64.pt",
+        prep_dir.parent / "teacher_val_64.pt",
+    ])
+    for v64_pt in val64_cands:
+        if v64_pt.exists():
+            _add_pt_seqs(v64_pt, "val64")
+            break
+
+    if include_prep_v3_train:
+        _add_pt_seqs(prep_dir / "teacher_train_v3.pt", "prep_v3_train")
+        for cp in (
+            prep_dir / "prep_v3_cpu.json",
+            prep_dir.parent / "e19_prep_v3_cpu_v2" / "prep_v3_cpu.json",
+            prep_dir.parent / "e19_prep_v3_cpu" / "prep_v3_cpu.json",
+        ):
+            if cp.exists():
+                try:
+                    cdata = json.loads(cp.read_text(encoding="utf-8"))
+                    for grp in ("train_harmony_prompts", "val_harmony_prompts"):
+                        mp = cdata.get(grp) or {}
+                        if isinstance(mp, dict):
+                            for lst in mp.values():
+                                if isinstance(lst, list):
+                                    extra_texts.extend(str(x) for x in lst)
+                except Exception:
+                    pass
+                break
+
+    if str(longcot_prompts_path or "").strip():
+        lp = Path(longcot_prompts_path)
+        if lp.is_dir():
+            lp = lp / "longcot_prompts.json"
+        if lp.exists():
+            try:
+                ldata = json.loads(lp.read_text(encoding="utf-8"))
+                if isinstance(ldata, list):
+                    l_items = [str(x) for x in ldata]
+                elif isinstance(ldata, dict):
+                    l_items = []
+                    for k in ("all_prompts", "train_prompts", "val_prompts"):
+                        v = ldata.get(k)
+                        if isinstance(v, list):
+                            l_items.extend(str(x) for x in v)
+                else:
+                    l_items = []
+                counts["longcot_prompts"] = len(l_items)
+                extra_texts.extend(l_items)
+            except Exception:
+                pass
+
+    if str(ood_suite_path or "").strip():
+        op = Path(ood_suite_path)
+        if op.is_dir():
+            op = op / "suite.json"
+        if op.exists():
+            try:
+                odata = json.loads(op.read_text(encoding="utf-8"))
+                o_items: List[str] = []
+                if isinstance(odata, dict):
+                    for gk in ("bucket1_math", "bucket2_code", "bucket3_probes"):
+                        grp = odata.get(gk)
+                        if isinstance(grp, list):
+                            for it in grp:
+                                if isinstance(it, dict):
+                                    for fk in ("problem", "desc", "prompt"):
+                                        val = str(it.get(fk) or "").strip()
+                                        if val:
+                                            o_items.append(val)
+                                elif isinstance(it, str) and it.strip():
+                                    o_items.append(it.strip())
+                counts["ood_suite"] = len(o_items)
+                extra_texts.extend(o_items)
+                eval_forbidden_texts.extend(o_items)
+            except Exception:
+                pass
+
+    all_clean_forbidden = [_strip_prompt_boilerplate(t) for t in eval_forbidden_texts] + [
+        _strip_prompt_boilerplate(t) for t in extra_texts
+    ]
+    forbidden_idx = TextDedupIndex(all_clean_forbidden, min_match_chars=48)
+    return forbidden_idx, eval_forbidden_texts, ref_tok_seqs, counts
+
+
+@torch.no_grad()
+def _extract_bf16_teacher_targets(
+    teacher: Any,
+    picked: Sequence[Dict[str, Any]],
+    seq_len: int,
+    ctrl_ids: Sequence[int],
+    device: torch.device,
+    *,
+    topk: int = 128,
+    k10: int = 10,
+    bs: Optional[int] = None,
+    is_on_policy_val: int = 0,
+    is_longcot: bool = True,
+) -> Dict[str, torch.Tensor]:
+    """Batched BF16 teacher Top-128 + Tail + centered top10_logits extractor with full prep_v3/onpolicy/E21 keys."""
+    n = len(picked)
+    t_len = seq_len - 1
+    eff_bs = int(bs) if bs is not None else (4 if seq_len >= 2048 else 8)
+    clean_ctrl = sorted({int(t) for t in ctrl_ids if int(t) >= 200000})
+    ctrl_t = torch.tensor(clean_ctrl, dtype=torch.long, device=device) if clean_ctrl else None
+
+    ids_all = torch.tensor([c["padded_seq"] for c in picked], dtype=torch.long)
+    dom_all = torch.tensor([int(c["domain_id"]) for c in picked], dtype=torch.long)
+    valid_lens = torch.tensor([int(c["valid_len"]) for c in picked], dtype=torch.int32)
+    prompt_lens = torch.tensor([int(c["prompt_len"]) for c in picked], dtype=torch.int32)
+    valid_mask = torch.zeros((n, t_len), dtype=torch.bool)
+    for i, c in enumerate(picked):
+        v_trans = max(0, min(t_len, int(c["valid_len"]) - 1))
+        valid_mask[i, :v_trans] = True
+
+    t_idx = torch.empty((n, t_len, topk), dtype=torch.int32)
+    t_prob = torch.empty((n, t_len, topk), dtype=torch.float16)
+    t_logp = torch.empty((n, t_len, topk), dtype=torch.float16)
+    t_tail = torch.empty((n, t_len), dtype=torch.float16)
+    t_top10 = torch.empty((n, t_len, k10), dtype=torch.float16)
+    ctrl_mask = torch.zeros((n, t_len), dtype=torch.bool)
+
+    for i in range(0, n, eff_bs):
+        x_b = ids_all[i : i + eff_bs].to(device)
+        z_teacher = teacher(x_b)[:, :-1, :]
+        probs = F.softmax(z_teacher.float(), dim=-1)
+        tv, ti = torch.topk(probs, k=topk, dim=-1)
+        z_t10 = z_teacher.gather(-1, ti[..., :k10]).float()
+        top10_c = (z_t10 - z_t10.mean(dim=-1, keepdim=True)).to(torch.float16)
+
+        if ctrl_t is not None and ctrl_t.numel() > 0:
+            _, cm_b = _build_ctrl_boundary_mask(x_b[:, 1:], ti, ctrl_t)
+            if cm_b is not None:
+                ctrl_mask[i : i + eff_bs] = cm_b.cpu()
+        else:
+            cm_fallback = (x_b[:, 1:] >= 200000) | (ti[..., : min(4, topk)] >= 200000).any(dim=-1)
+            ctrl_mask[i : i + eff_bs] = cm_fallback.cpu()
+
+        t_idx[i : i + eff_bs] = ti.to(torch.int32).cpu()
+        t_prob[i : i + eff_bs] = tv.to(torch.float16).cpu()
+        t_logp[i : i + eff_bs] = torch.log(tv.clamp_min(1e-12)).to(torch.float16).cpu()
+        t_tail[i : i + eff_bs] = (1.0 - tv.sum(dim=-1)).clamp_min(1e-7).to(torch.float16).cpu()
+        t_top10[i : i + eff_bs] = top10_c.cpu()
+
+    ctrl_mask &= valid_mask
+    is_on_policy = torch.full((n,), int(is_on_policy_val), dtype=torch.uint8)
+    was_trunc_t = torch.tensor([1 if c.get("was_truncated_onset") else 0 for c in picked], dtype=torch.uint8)
+    payload: Dict[str, torch.Tensor] = {
+        "input_ids": ids_all,
+        "valid_mask": valid_mask,
+        "ctrl_mask": ctrl_mask,
+        "domain_ids": dom_all,
+        "domain_id": dom_all,
+        "top_idx": t_idx,
+        "top_prob": t_prob,
+        "top_logp": t_logp,
+        "tail_prob": t_tail,
+        "tail_mass": t_tail,
+        "top10_logits": t_top10,
+        "valid_len": valid_lens,
+        "prompt_len": prompt_lens,
+        "is_on_policy": is_on_policy,
+        "was_truncated_onset": was_trunc_t,
+    }
+    if is_longcot:
+        payload["is_longcot"] = torch.ones((n,), dtype=torch.uint8)
+    return payload
+
+
+def _source_e21_longcot_prompts(
+    forbidden_idx: TextDedupIndex,
+    raw_quotas: Dict[str, int],
+) -> Tuple[Dict[str, List[str]], Dict[str, int]]:
+    """Source zero-leak long-reasoning prompts from the exact proven HF datasets in `run_sprint.py`."""
+    from datasets import load_dataset
+
+    pools: Dict[str, List[str]] = {"harmony_math": [], "harmony_sci_chat": [], "harmony_code": []}
+    src_counts: Dict[str, int] = {}
+    seen_norm: set[str] = set()
+
+    def _add(dom: str, txt: str) -> bool:
+        if len(pools[dom]) >= raw_quotas[dom]:
+            return False
+        body = _strip_prompt_boilerplate(txt)
+        nt = _norm_text(body)
+        if not nt or nt in seen_norm or forbidden_idx.is_contaminated(body):
+            return False
+        seen_norm.add(nt)
+        pools[dom].append(txt)
+        return True
+
+    math_wrap = (
+        "Solve the following challenging math problem with full step-by-step derivation, "
+        "checking all cases carefully, and put your final answer in \\boxed{}.\n\n"
+    )
+    sci_wrap = (
+        "Solve the following university-level STEM problem step by step, showing all equations, "
+        "derivations, units, and boundary checks clearly.\n\n"
+    )
+    code_wrap = (
+        "Design and implement a complete Python solution with complexity analysis, "
+        "edge-case reasoning, and clean well-structured code.\n\n"
+    )
+
+    # 1. Hard Math: AI-MO/NuminaMath-CoT (longer Olympiad/AMC/AIME-style solutions, skipping prep_v3/onpolicy rows)
+    for min_sol_len in (1400, 800):
+        if len(pools["harmony_math"]) >= raw_quotas["harmony_math"]:
+            break
+        try:
+            ds_nm = load_dataset("AI-MO/NuminaMath-CoT", split="train", streaming=True)
+            kept = 0
+            for i_r, r in enumerate(ds_nm):
+                if i_r < 24_000:
+                    continue
+                if i_r >= 110_000:
+                    break
+                src = str(r.get("source") or "").lower()
+                if any(bad in src for bad in ("math_500", "test", "eval")):
+                    continue
+                if min_sol_len >= 1400 and not any(
+                    ok_s in src for ok_s in ("olympiad", "amc", "aime", "aops", "math", "cn_k12")
+                ):
+                    continue
+                prob = str(r.get("problem") or "").strip()
+                sol = str(r.get("solution") or "").strip()
+                if not (40 <= len(prob) <= 2000) or len(sol) < min_sol_len:
+                    continue
+                if _add("harmony_math", math_wrap + prob):
+                    kept += 1
+                if len(pools["harmony_math"]) >= raw_quotas["harmony_math"]:
+                    break
+            src_counts[f"numinamath_cot_sol{min_sol_len}"] = kept
+        except Exception as exc:
+            print(f"[e21-longcot-prep] WARNING NuminaMath-CoT failed: {exc}", flush=True)
+            break
+
+    # Math fallback: EleutherAI/hendrycks_math train Level 4-5 (skipping first 60 per subject)
+    if len(pools["harmony_math"]) < raw_quotas["harmony_math"]:
+        hm_k = 0
+        for sub_name in (
+            "number_theory", "counting_and_probability", "intermediate_algebra",
+            "geometry", "precalculus", "algebra", "prealgebra",
+        ):
+            if len(pools["harmony_math"]) >= raw_quotas["harmony_math"]:
+                break
+            try:
+                ds_hm = load_dataset("EleutherAI/hendrycks_math", sub_name, split="train")
+                for i_r, r in enumerate(ds_hm):
+                    if i_r < 60:
+                        continue
+                    lvl = str(r.get("level") or "")
+                    if "4" not in lvl and "5" not in lvl:
+                        continue
+                    prob = str(r.get("problem") or "").strip()
+                    sol = str(r.get("solution") or "").strip()
+                    if 35 <= len(prob) <= 2000 and len(sol) >= 700 and _add("harmony_math", math_wrap + prob):
+                        hm_k += 1
+                    if len(pools["harmony_math"]) >= raw_quotas["harmony_math"]:
+                        break
+            except Exception as exc:
+                print(f"[e21-longcot-prep] WARNING hendrycks_math/{sub_name} failed: {exc}", flush=True)
+        src_counts["hendrycks_math_L45"] = hm_k
+
+    # 2. Univ/PhD Eng-STEM: MegaScience/MegaScience FIRST (long textbook_reasoning), then WebInstruct-verified
+    try:
+        ds_ms = load_dataset("MegaScience/MegaScience", split="train", streaming=True)
+        ms_k = 0
+        for i_r, r in enumerate(ds_ms):
+            if i_r < 110_000:
+                continue
+            if i_r >= 240_000:
+                break
+            src = str(r.get("source") or "").strip().lower()
+            if src != "textbook_reasoning" or any(bad in src for bad in ("exam", "mmlu", "test", "bench")):
+                continue
+            subj = _map_stem_subject(str(r.get("subject") or r.get("category") or ""))
+            if subj not in ("engineering", "physics", "chemistry", "biology"):
+                continue
+            q = str(r.get("question") or "").strip()
+            a = str(r.get("answer") or r.get("solution") or r.get("reference_answer") or "").strip()
+            if 45 <= len(q) <= 1800 and len(a) >= 800 and _add("harmony_sci_chat", sci_wrap + q):
+                ms_k += 1
+            if len(pools["harmony_sci_chat"]) >= raw_quotas["harmony_sci_chat"]:
+                break
+        src_counts["megascience_long"] = ms_k
+    except Exception as exc:
+        print(f"[e21-longcot-prep] WARNING MegaScience failed: {exc}", flush=True)
+
+    if (
+        len(pools["harmony_sci_chat"]) < raw_quotas["harmony_sci_chat"]
+        or len(pools["harmony_math"]) < raw_quotas["harmony_math"]
+    ):
+        try:
+            ds_wi = load_dataset("TIGER-Lab/WebInstruct-verified", split="train", streaming=True)
+            wi_sci = wi_math = 0
+            for i_r, r in enumerate(ds_wi):
+                if i_r < 60_000:
+                    continue
+                if i_r >= 170_000:
+                    break
+                diff = str(r.get("difficulty") or "").strip().lower()
+                if diff not in {"university", "phd", "graduate", "college"}:
+                    continue
+                subj = _map_stem_subject(str(r.get("category") or r.get("subject") or ""))
+                if subj is None:
+                    continue
+                q = str(r.get("question") or "").strip()
+                if not (120 <= len(q) <= 1800):
+                    continue
+                if subj in ("engineering", "physics", "chemistry", "biology"):
+                    if _add("harmony_sci_chat", sci_wrap + q):
+                        wi_sci += 1
+                elif subj == "math" and len(pools["harmony_math"]) < raw_quotas["harmony_math"]:
+                    if _add("harmony_math", math_wrap + q):
+                        wi_math += 1
+                if len(pools["harmony_sci_chat"]) >= raw_quotas["harmony_sci_chat"] and (
+                    len(pools["harmony_math"]) >= raw_quotas["harmony_math"]
+                ):
+                    break
+            src_counts["webinstruct_verified_sci"] = wi_sci
+            if wi_math:
+                src_counts["webinstruct_verified_math"] = wi_math
+        except Exception as exc:
+            print(f"[e21-longcot-prep] WARNING WebInstruct-verified failed: {exc}", flush=True)
+
+    if len(pools["harmony_sci_chat"]) < raw_quotas["harmony_sci_chat"]:
+        try:
+            ds_nem = load_dataset("nvidia/Nemotron-Post-Training-Dataset-v1", split="stem", streaming=True)
+            nk = 0
+            for i_r, r in enumerate(ds_nem):
+                if i_r < 14_000:
+                    continue
+                if i_r >= 30_000:
+                    break
+                msgs = r.get("messages") or r.get("input") or []
+                u_txt = ""
+                if isinstance(msgs, list):
+                    for m in msgs:
+                        if isinstance(m, dict) and str(m.get("role", "")).lower() == "user":
+                            u_txt = str(m.get("content") or "").strip()
+                            break
+                elif isinstance(msgs, str):
+                    u_txt = msgs.strip()
+                if 45 <= len(u_txt) <= 1800 and _add("harmony_sci_chat", sci_wrap + u_txt):
+                    nk += 1
+                if len(pools["harmony_sci_chat"]) >= raw_quotas["harmony_sci_chat"]:
+                    break
+            src_counts["nemotron_stem_long"] = nk
+        except Exception as exc:
+            print(f"[e21-longcot-prep] WARNING Nemotron-stem failed: {exc}", flush=True)
+
+    # 3. Hard Long Code: CodeFeedback-Filtered-Instruction + Magicoder-OSS-Instruct-75K
+    for repo, q_field, a_field, skip_n in (
+        ("m-a-p/CodeFeedback-Filtered-Instruction", "query", "answer", 18_000),
+        ("ise-uiuc/Magicoder-OSS-Instruct-75K", "problem", "solution", 18_000),
+    ):
+        if len(pools["harmony_code"]) >= raw_quotas["harmony_code"]:
+            break
+        try:
+            ds_c = load_dataset(repo, split="train", streaming=True)
+            ck = 0
+            for i_r, r in enumerate(ds_c):
+                if i_r < skip_n:
+                    continue
+                if i_r >= skip_n + 28_000:
+                    break
+                if str(r.get("lang") or r.get("language") or "").strip().lower() not in ("", "python", "py"):
+                    continue
+                q = str(r.get(q_field) or r.get("instruction") or "").strip()
+                ans = str(r.get(a_field) or r.get("response") or "").strip()
+                if not (60 <= len(q) <= 1800):
+                    continue
+                if ans and len(ans) < 1200:
+                    continue
+                if _add("harmony_code", code_wrap + q):
+                    ck += 1
+                if len(pools["harmony_code"]) >= raw_quotas["harmony_code"]:
+                    break
+            src_counts[repo] = ck
+        except Exception as exc:
+            print(f"[e21-longcot-prep] WARNING {repo} failed: {exc}", flush=True)
+
+    return pools, src_counts
+
+
+def _split_longcot_train_val(
+    clean_cands: Sequence[Dict[str, Any]],
+    train_targets: Dict[str, int],
+    val_targets: Dict[str, int],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Carve strictly disjoint `val_long_2048` and `train` pools preferring clean non-length finishes first."""
+    dom_order = ("harmony_math", "harmony_sci_chat", "harmony_code")
+    by_dom: Dict[str, List[Dict[str, Any]]] = {d: [] for d in dom_order}
+    for c in clean_cands:
+        d = str(c["domain"])
+        if d in by_dom:
+            by_dom[d].append(c)
+
+    # Sort each domain: clean non-length finish FIRST, then longer valid_len descending
+    for d in dom_order:
+        by_dom[d].sort(key=lambda x: (0 if x.get("finish_reason") != "length" else 1, -int(x["valid_len"])))
+
+    val_picked: List[Dict[str, Any]] = []
+    train_picked: List[Dict[str, Any]] = []
+    leftovers: List[Dict[str, Any]] = []
+
+    for d in dom_order:
+        lst = by_dom[d]
+        nv = min(int(val_targets[d]), len(lst))
+        # Ensure we leave room for train when a domain is tight, preserving val quota first if >= val+train
+        if len(lst) < int(val_targets[d]) + int(train_targets[d]) and len(lst) > 0:
+            prop_v = max(1, int(round(len(lst) * int(val_targets[d]) / max(1, int(val_targets[d]) + int(train_targets[d])))))
+            nv = min(int(val_targets[d]), prop_v)
+        val_picked.extend(lst[:nv])
+        rem = lst[nv:]
+        nt = min(int(train_targets[d]), len(rem))
+        train_picked.extend(rem[:nt])
+        leftovers.extend(rem[nt:])
+
+    # Graceful fill from surplus clean long domains if any domain fell short
+    leftovers.sort(key=lambda x: (0 if x.get("finish_reason") != "length" else 1, -int(x["valid_len"])))
+    val_total_tgt = sum(int(v) for v in val_targets.values())
+    tr_total_tgt = sum(int(v) for v in train_targets.values())
+
+    val_short = max(0, val_total_tgt - len(val_picked))
+    if val_short > 0 and leftovers:
+        val_picked.extend(leftovers[:val_short])
+        leftovers = leftovers[val_short:]
+
+    tr_short = max(0, tr_total_tgt - len(train_picked))
+    if tr_short > 0 and leftovers:
+        train_picked.extend(leftovers[:tr_short])
+        leftovers = leftovers[tr_short:]
+
+    return train_picked, val_picked
+
+
+def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
+    """E21 Zero-Leak Long-CoT 2048 Prep: source long-reasoning prompts, zero-leak dedup, generate clean
+    `[1024..2048]` trajectories via llama-server, quarantine R1-R4 loops, extract BF16 teacher targets,
+    and optionally evaluate Unsloth on `val_long_2048.pt`.
+    """
+    from nagi_quant.run_apex import _read_gguf_tokenizer_tokens, filter_leaked_train_seqs
+
+    t0 = time.time()
+    out_dir = Path(getattr(args, "out_dir", None) or getattr(args, "out", ""))
+    prep_dir = Path(args.prep_dir)
+    cache_dir = Path(getattr(args, "cache", "/results/cache"))
+    val64_dir = str(getattr(args, "val64_dir", "/results/sprint_jinja_prep_v2") or "")
+    gguf_path = Path(args.gguf)
+    bf16_dir_arg = str(getattr(args, "bf16_dir", "") or "").strip()
+    bf16_path = _resolve_bf16_gguf(bf16_dir_arg, cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    n_train = int(getattr(args, "n_train", 192))
+    n_val = int(getattr(args, "n_val", 64))
+    seq_len = int(getattr(args, "seq_len", 2048))
+    min_gen_tok = int(getattr(args, "min_gen_tok", 700))
+    temperature = float(getattr(args, "temperature", 0.2))
+    top_p = float(getattr(args, "top_p", 0.95))
+    top_k = int(getattr(args, "top_k", 40))
+    parallel = int(getattr(args, "parallel", 64))
+    port = int(getattr(args, "port", 18966))
+    reasoning_effort = str(getattr(args, "reasoning_effort", "low"))
+    ood_suite = str(getattr(args, "ood_suite", "") or "").strip()
+    work_s = int(getattr(args, "work_s", 1620))
+    unsloth_gguf = str(getattr(args, "unsloth_gguf", "") or "").strip()
+    deadline_ts = t0 + max(180, work_s - 60)
+
+    tokenizer_tokens = _read_gguf_tokenizer_tokens(bf16_path)
+    assert tokenizer_tokens is not None and len(tokenizer_tokens) > 0, (
+        f"Failed to read GGUF tokenizer tokens from {bf16_path}"
+    )
+    _exit_tok_names = {"<|channel|>", "<|end|>", "<|return|>"}
+    exit_token_ids = sorted(i for i, s in enumerate(tokenizer_tokens) if s in _exit_tok_names)
+
+    # 1. Zero-leak forbidden index over ALL 14,215 eval items + val_128 + val_64 + prep_v3_gpu (+ optional OOD suite)
+    forbidden_idx, eval_forbidden_texts, ref_tok_seqs, forbid_counts = _load_e21_forbidden_bundle(
+        prep_dir,
+        cache_dir,
+        tokenizer_tokens,
+        val64_dir=val64_dir,
+        include_prep_v3_train=True,
+        ood_suite_path=ood_suite,
+    )
+    print(
+        f"[e21-longcot-prep] Forbidden index: {forbid_counts}, anchors={len(forbidden_idx.anchors)}",
+        flush=True,
+    )
+
+    # Domain targets: train (96 math / 64 sci / 32 code = 192), val (32 math / 24 sci / 8 code = 64)
+    tr_math = int(round(n_train * (96.0 / 192.0)))
+    tr_sci = int(round(n_train * (64.0 / 192.0)))
+    tr_code = max(0, n_train - tr_math - tr_sci)
+    train_targets = {"harmony_math": tr_math, "harmony_sci_chat": tr_sci, "harmony_code": tr_code}
+
+    vl_math = int(round(n_val * (32.0 / 64.0)))
+    vl_sci = int(round(n_val * (24.0 / 64.0)))
+    vl_code = max(0, n_val - vl_math - vl_sci)
+    val_targets = {"harmony_math": vl_math, "harmony_sci_chat": vl_sci, "harmony_code": vl_code}
+
+    # Oversample ~2.8x so >= min_gen_tok & zero-loop filter comfortably clears exact domain mix
+    raw_quotas = {
+        d: max(12, int(math.ceil((train_targets[d] + val_targets[d]) * 2.8)))
+        for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
+    }
+    prompt_pools, source_counts = _source_e21_longcot_prompts(forbidden_idx, raw_quotas)
+    need_by_dom = {
+        d: int(train_targets[d]) + int(val_targets[d])
+        for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
+    }
+    short_doms = {
+        d: (len(prompt_pools[d]), need_by_dom[d])
+        for d in need_by_dom
+        if len(prompt_pools[d]) < need_by_dom[d]
+    }
+    total_needed = sum(need_by_dom.values())
+    total_sourced = sum(len(v) for v in prompt_pools.values())
+    if short_doms or total_sourced < total_needed:
+        raise RuntimeError(
+            f"[e21-longcot-prep] Insufficient zero-leak prompt pool BEFORE booting llama-server: "
+            f"total={total_sourced}/{total_needed}, short_domains={short_doms}, sources={source_counts}"
+        )
+    roll_jobs: List[Tuple[str, str]] = []
+    # Interleave domains so even under tight deadline all 3 domains progress proportionally
+    max_q = max((len(v) for v in prompt_pools.values()), default=0)
+    for i in range(max_q):
+        for dom in ("harmony_math", "harmony_sci_chat", "harmony_code"):
+            if i < len(prompt_pools[dom]):
+                roll_jobs.append((dom, prompt_pools[dom][i]))
+    print(
+        f"[e21-longcot-prep] Sourced {len(roll_jobs)} zero-leak prompts "
+        f"({ {d: len(v) for d, v in prompt_pools.items()} }, sources={source_counts})",
+        flush=True,
+    )
+
+    # 2. Boot local llama-server on --gguf (max_tokens=2048, ctx_size=3840) and generate trajectories
+    t_roll = time.time()
+    ctx_size = max(3840, int(seq_len) + 1792)
+    srv, log_path = _start_llama_server_e20(
+        gguf_path, port=port, ctx_size=ctx_size, parallel=parallel, threads_http=16,
+        reasoning_effort=reasoning_effort, ngl=99,
+    )
+    raw_results: List[Tuple[str, str, List[int], List[int], str, str]] = []
+    eval_tok_seqs: List[List[int]] = []
+    bos_id: Optional[int] = None
+    ctrl_ids: List[int] = []
+    roll_errors = 0
+    server_stopped = False
+    try:
+        bos_id = _get_bos_id(port)
+        tok_client = _KeepAliveClient(port=port, timeout=120.0)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as tok_ex:
+                eval_tok_seqs = [
+                    toks
+                    for toks in tok_ex.map(
+                        lambda s: tok_client.tokenize(s, add_special=True, parse_special=False),
+                        eval_forbidden_texts,
+                    )
+                    if len(toks) >= 12
+                ]
+        finally:
+            tok_client.close_all()
+
+        def _roll_one(item: Tuple[str, str]) -> Tuple[str, str, List[int], List[int], str, str]:
+            dom, user_msg = item
+            p_str = _apply_template_server(port, user_msg, reasoning_effort=reasoning_effort)
+            pt, gt, content, finish_reason = _complete_tokens_one_detailed(
+                port, p_str, n_predict=seq_len,
+                temperature=temperature, top_p=top_p, top_k=top_k, bos_id=bos_id,
+            )
+            return dom, user_msg, pt, gt, content, finish_reason
+
+        print(
+            f"[e21-longcot-prep] Rolling out {len(roll_jobs)} trajectories on {gguf_path.name} "
+            f"(max_tok={seq_len}, ctx={ctx_size}, par={parallel}, T={temperature})...",
+            flush=True,
+        )
+        aborted = False
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel)
+        teach_reserve_s = 390.0 if unsloth_gguf else 270.0
+        roll_deadline = deadline_ts - teach_reserve_s
+        try:
+            active_futs = {ex.submit(_roll_one, j) for j in roll_jobs}
+            while active_futs:
+                if time.time() >= roll_deadline:
+                    aborted = True
+                    for rf in active_futs:
+                        rf.cancel()
+                    print(
+                        f"[e21-longcot-prep] Rollout deadline reached at {len(raw_results)}/{len(roll_jobs)} "
+                        f"(errors={roll_errors})",
+                        flush=True,
+                    )
+                    break
+                done_futs, active_futs = concurrent.futures.wait(
+                    active_futs, timeout=2.0, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done_futs:
+                    try:
+                        raw_results.append(fut.result())
+                    except Exception as exc:
+                        roll_errors += 1
+                        if roll_errors <= 10:
+                            print(f"[e21-longcot-prep] WARNING rollout error #{roll_errors}: {exc}", flush=True)
+        finally:
+            if raw_results and not aborted:
+                try:
+                    sample_p = _apply_template_server(port, raw_results[0][1], reasoning_effort=reasoning_effort)
+                    ctrl_ids = _discover_ctrl_token_ids(
+                        port, sample_p, raw_results[0][3], gguf_path=bf16_path
+                    )
+                except Exception:
+                    ctrl_ids = []
+            if aborted and not server_stopped:
+                _stop_llama_server(srv, log_path, dump_tail=False)
+                server_stopped = True
+            ex.shutdown(wait=(not aborted), cancel_futures=True)
+    except Exception:
+        if not server_stopped:
+            _stop_llama_server(srv, log_path, dump_tail=True)
+            server_stopped = True
+        raise
+    else:
+        if not server_stopped:
+            _stop_llama_server(srv, log_path, dump_tail=False)
+            server_stopped = True
+
+    roll_s = round(time.time() - t_roll, 2)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # Fallback ctrl_ids from prep_dir teacher_val_128.pt if not discovered live
+    if not ctrl_ids:
+        v128_p = prep_dir / "teacher_val_128.pt"
+        if v128_p.exists():
+            try:
+                vb = torch.load(v128_p, map_location="cpu", weights_only=True)
+                ctrl_ids = [int(x) for x in (vb.get("ctrl_ids") or [])]
+            except Exception:
+                ctrl_ids = []
+
+    # 3. Apply R1-R4 + 3-channel zero-loop quarantine filter, gen_tok >= min_gen_tok, total_tok >= 1024
+    pad_id = int(bos_id if bos_id is not None else 0)
+    min_total_tok = min(1024, seq_len)
+    filter_stats = {
+        "raw_completed": len(raw_results),
+        "dropped_r1_r4_loop": 0,
+        "dropped_3ch_loop": 0,
+        "dropped_short_gen": 0,
+        "dropped_short_total": 0,
+        "kept_stop": 0,
+        "kept_clean_len_cap": 0,
+    }
+    candidates: List[Dict[str, Any]] = []
+    for dom, user_msg, pt, gt, _content, finish_reason in raw_results:
+        tok_texts = _decode_bpe_tokens(gt, tokenizer_tokens)
+        gen_text = "".join(tok_texts)
+        cut_idx, _reason = detect_onpolicy_repeat_onset(gt, gen_text, token_texts=tok_texts)
+        if cut_idx is not None:
+            filter_stats["dropped_r1_r4_loop"] += 1
+            continue
+        h = analyze_generation_health(gen_text, token_ids=gt, completion_tokens=len(gt), max_tokens=seq_len)
+        if h["is_loop"]:
+            filter_stats["dropped_3ch_loop"] += 1
+            continue
+        if len(gt) < min_gen_tok:
+            filter_stats["dropped_short_gen"] += 1
+            continue
+        full_raw = list(pt) + list(gt)
+        if len(full_raw) < min_total_tok:
+            filter_stats["dropped_short_total"] += 1
+            continue
+        full_seq = full_raw[:seq_len]
+        eff_prompt_len = min(len(pt), seq_len)
+        if len(full_seq) - eff_prompt_len < min_gen_tok or len(full_seq) < min_total_tok:
+            filter_stats["dropped_short_gen"] += 1
+            continue
+
+        if finish_reason != "length":
+            filter_stats["kept_stop"] += 1
+        else:
+            filter_stats["kept_clean_len_cap"] += 1
+
+        valid_len = len(full_seq)
+        padded = full_seq + [pad_id] * (seq_len - valid_len)
+        candidates.append({
+            "domain": dom,
+            "domain_id": E19_DOMAIN_IDS[dom],
+            "prompt": user_msg,
+            "raw_seq": full_seq,
+            "padded_seq": padded,
+            "valid_len": valid_len,
+            "prompt_len": eff_prompt_len,
+            "gen_len": valid_len - eff_prompt_len,
+            "finish_reason": finish_reason,
+            "was_truncated_onset": False,
+        })
+
+    # 4. Strict post-tokenization 12-gram + 48-char zero-leak check vs val_128 + val_64 + prep_v3 + ALL 14,215 eval items
+    cand_raw_seqs = [c["raw_seq"] for c in candidates]
+    surv_idx_1, leak_vs_ref, info_vs_ref = filter_leaked_train_seqs(
+        cand_raw_seqs, ref_tok_seqs, ngram=12, min_non_ctrl_hits=1,
+        ctrl_threshold=200000, tokenizer_tokens=tokenizer_tokens, min_text_match_chars=48,
+        boilerplate_k=8, boilerplate_min_df=4,
+    ) if (cand_raw_seqs and ref_tok_seqs) else (list(range(len(candidates))), [], {"n_dropped": 0})
+    surv_cands_1 = [candidates[i] for i in surv_idx_1]
+    surv_seqs_1 = [c["raw_seq"] for c in surv_cands_1]
+
+    surv_idx_2, leak_vs_eval, info_vs_eval = filter_leaked_train_seqs(
+        surv_seqs_1, eval_tok_seqs, ngram=12, min_non_ctrl_hits=1,
+        ctrl_threshold=200000, tokenizer_tokens=tokenizer_tokens, min_text_match_chars=48,
+        boilerplate_k=8, boilerplate_min_df=20,
+    ) if (surv_seqs_1 and eval_tok_seqs) else (list(range(len(surv_cands_1))), [], {"n_dropped": 0})
+    clean_cands = [surv_cands_1[i] for i in surv_idx_2]
+    del eval_tok_seqs
+    gc.collect()
+
+    train_picked, val_picked = _split_longcot_train_val(clean_cands, train_targets, val_targets)
+
+    # Verify strict train vs val_long_2048 disjointness (prompt body TextDedupIndex + 12-gram/48-char post-tok)
+    if train_picked and val_picked:
+        val_body_idx = TextDedupIndex(
+            [_strip_prompt_boilerplate(c["prompt"]) for c in val_picked], min_match_chars=48
+        )
+        train_picked = [
+            c for c in train_picked if not val_body_idx.is_contaminated(_strip_prompt_boilerplate(c["prompt"]))
+        ]
+        if len(val_picked) >= 8 and train_picked:
+            keep_tr_rel, leak_tr_vs_val, _ = filter_leaked_train_seqs(
+                [c["raw_seq"] for c in train_picked],
+                [c["raw_seq"] for c in val_picked],
+                ngram=12, min_non_ctrl_hits=1, ctrl_threshold=200000,
+                tokenizer_tokens=tokenizer_tokens, min_text_match_chars=48,
+                boilerplate_k=8, boilerplate_min_df=4,
+            )
+            if leak_tr_vs_val:
+                train_picked = [train_picked[i] for i in keep_tr_rel]
+
+    # Re-order val_picked cleanly by domain so val_slices are contiguous per domain!
+    val_ordered: List[Dict[str, Any]] = []
+    val_slices: Dict[str, List[int]] = {}
+    for dname in ("harmony_math", "harmony_sci_chat", "harmony_code"):
+        sub_v = [c for c in val_picked if c["domain"] == dname]
+        a = len(val_ordered)
+        val_ordered.extend(sub_v)
+        val_slices[dname] = [a, len(val_ordered)]
+    val_picked = val_ordered
+
+    min_tr_req = min(n_train, 128)
+    min_vl_req = min(n_val, 48)
+    min_math_req = min(train_targets["harmony_math"], 64)
+    n_math_tr = sum(1 for c in train_picked if c["domain"] == "harmony_math")
+    assert len(train_picked) >= min_tr_req, (
+        f"Too few clean Long-CoT train sequences: {len(train_picked)} < {min_tr_req} "
+        f"(filter_stats={filter_stats}, leak_ref={len(leak_vs_ref)}, leak_eval={len(leak_vs_eval)})"
+    )
+    assert len(val_picked) >= min_vl_req, (
+        f"Too few clean Long-CoT val sequences: {len(val_picked)} < {min_vl_req} (filter_stats={filter_stats})"
+    )
+    assert n_math_tr >= min_math_req, (
+        f"Too few clean Long-CoT math train sequences: {n_math_tr} < {min_math_req}"
+    )
+
+    tr_dom_comp = {d: sum(1 for c in train_picked if c["domain"] == d) for d in ("harmony_math", "harmony_sci_chat", "harmony_code")}
+    vl_dom_comp = {d: sum(1 for c in val_picked if c["domain"] == d) for d in ("harmony_math", "harmony_sci_chat", "harmony_code")}
+    print(
+        f"[e21-longcot-prep] Selected train={len(train_picked)} ({tr_dom_comp}) | "
+        f"val_long_2048={len(val_picked)} ({vl_dom_comp}) | filter={filter_stats}",
+        flush=True,
+    )
+
+    # 5. Extract exact BF16 teacher Top-128 + Tail + top10_logits in one batched BF16 forward pass
+    t_teach = time.time()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    teacher = MuseGlimmerGGUFModel(bf16_path, device=device, trainable=False)
+    is_on_pol_flag = 0
+    try:
+        train_t = _extract_bf16_teacher_targets(
+            teacher, train_picked, seq_len=seq_len, ctrl_ids=ctrl_ids, device=device,
+            is_on_policy_val=is_on_pol_flag, is_longcot=True,
+        )
+        val_t = _extract_bf16_teacher_targets(
+            teacher, val_picked, seq_len=seq_len, ctrl_ids=ctrl_ids, device=device,
+            is_on_policy_val=is_on_pol_flag, is_longcot=True,
+        )
+    finally:
+        del teacher
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    teach_s = round(time.time() - t_teach, 2)
+
+    torch.save(train_t, out_dir / "longcot_targets.pt")
+    val_payload: Dict[str, Any] = {
+        **val_t,
+        "val": val_t,
+        "slices": val_slices,
+        "ctrl_ids": ctrl_ids,
+        "exit_token_ids": exit_token_ids,
+        "domain_names": E19_DOMAIN_NAMES,
+        "seq_len": seq_len,
+    }
+    torch.save(val_payload, out_dir / "val_long_2048.pt")
+
+    prompts_doc = {
+        "train_prompts": [c["prompt"] for c in train_picked],
+        "val_prompts": [c["prompt"] for c in val_picked],
+        "all_prompts": [c["prompt"] for c in train_picked] + [c["prompt"] for c in val_picked],
+        "train_by_domain": {
+            d: [c["prompt"] for c in train_picked if c["domain"] == d]
+            for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
+        },
+        "val_by_domain": {
+            d: [c["prompt"] for c in val_picked if c["domain"] == d]
+            for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
+        },
+    }
+    (out_dir / "longcot_prompts.json").write_text(json.dumps(prompts_doc, indent=2), encoding="utf-8")
+
+    # 6. Optional Unsloth evaluation on val_long_2048.pt via lazy evaluate_gguf_on_val_sets
+    unsloth_val_long_res: Optional[Dict[str, Any]] = None
+    if unsloth_gguf:
+        from nagi_quant.e20_core import evaluate_gguf_on_val_sets
+
+        bf16_dir_p = Path(bf16_dir_arg) if bf16_dir_arg else bf16_path.parent
+        unsloth_val_long_res = evaluate_gguf_on_val_sets(
+            Path(unsloth_gguf),
+            prep_dir,
+            val_long_dir=out_dir,
+            bf16_dir=bf16_dir_p,
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
+        (out_dir / "unsloth_val_long_2048.json").write_text(
+            json.dumps(unsloth_val_long_res, indent=2), encoding="utf-8"
+        )
+
+    tr_vlen = train_t["valid_len"].float()
+    vl_vlen = val_t["valid_len"].float()
+    tail_pos_frac_tr = float(train_t["valid_mask"][:, 1024:].float().mean().item()) if seq_len > 1025 else 0.0
+    tail_pos_frac_vl = float(val_t["valid_mask"][:, 1024:].float().mean().item()) if seq_len > 1025 else 0.0
+    summary = {
+        "stage": "e21_longcot_prep",
+        "gguf": str(gguf_path),
+        "bf16_gguf": str(bf16_path),
+        "prep_dir": str(prep_dir),
+        "seq_len": seq_len,
+        "min_gen_tok": min_gen_tok,
+        "n_train": len(train_picked),
+        "n_val": len(val_picked),
+        "train_composition": tr_dom_comp,
+        "val_composition": vl_dom_comp,
+        "val_slices": val_slices,
+        "train_mean_valid_len": round(float(tr_vlen.mean().item()), 2),
+        "val_mean_valid_len": round(float(vl_vlen.mean().item()), 2),
+        "train_tail_1024_2048_valid_frac": round(tail_pos_frac_tr, 4),
+        "val_tail_1024_2048_valid_frac": round(tail_pos_frac_vl, 4),
+        "filter_stats": filter_stats,
+        "rollout_errors": roll_errors,
+        "source_counts": source_counts,
+        "forbidden_counts": forbid_counts,
+        "leak_audit": {
+            "vs_val_and_prep_v3": info_vs_ref,
+            "vs_eval_14215": info_vs_eval,
+        },
+        "sampling": {
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "ctx_size": ctx_size,
+            "parallel": parallel,
+            "reasoning_effort": reasoning_effort,
+        },
+        "unsloth_val_long_2048": unsloth_val_long_res,
+        "timings_s": {
+            "rollouts_and_tok": roll_s,
+            "teacher_extract": teach_s,
+            "wall": round(time.time() - t0, 2),
+        },
+    }
+    (out_dir / "e21_longcot_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(
+        f"[e21-longcot-prep] COMPLETE in {summary['timings_s']['wall']}s | "
+        f"train={len(train_picked)} ({tr_dom_comp}) val_long={len(val_picked)} ({vl_dom_comp})",
+        flush=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# E21 OOD Stress Suite (192 Gens) + Hard Gate + Continuous J_OOD Score
+# ---------------------------------------------------------------------------
+
+_E21_SYNTHETIC_ADVERSARIAL_PROBES: Tuple[Dict[str, Any], ...] = (
+    # --- 8 ambiguous-tie-breaking Python function specification probes (isomorphic to he_145 ??? attractor) ---
+    {
+        "id": "probe_tiebreak_01",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `sort_ledger_entries(entries)` that accepts a list of tuples "
+            "`(entry_id: str, cents: int, iso_date: str)` and returns them sorted by the following exact rules:\n"
+            "1. Primary key: signed digit sum of `cents`, where for negative numbers ONLY the leading non-zero "
+            "digit carries the negative sign and all remaining digits are positive (for example, -405 -> -4 + 0 + 5 = 1; 0 -> 0).\n"
+            "2. Tie-breaker 1: entries with even original 0-based index precede entries with odd original index.\n"
+            "3. Tie-breaker 2: earlier `iso_date` (`YYYY-MM-DD`) first, then ascending `entry_id`.\n"
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_02",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `coalesce_weighted_intervals(intervals)` where each item is "
+            "`(start: int, end: int, closed_right: bool, priority: int, tag: str)`. Two intervals merge if they "
+            "overlap OR if one ends closed at `x` and the next starts at `x`. When merging two intervals, keep the "
+            "tag of the higher `priority`; if priorities tie, keep the interval with greater length `(end - start)`; "
+            "if lengths tie, keep the one whose `closed_right` is True; if still tied, keep the lexicographically "
+            "smaller `tag`. Return the sorted merged list as `(start, end, closed_right, priority, tag)`. "
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_03",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `rank_negabinary_weights(nums)` that converts each integer `n` into its "
+            "canonical base-(-2) representation without leading zeros (with `0 -> '0'`), computes the alternating "
+            "weight `sum((-1)**i * int(bit) for i, bit in enumerate(bits))` reading MSB-first, and sorts `nums` by: "
+            "(1) ascending alternating weight, (2) descending count of `'1'` bits, (3) preserving original input order "
+            "for exact ties on negative integers while reversing original input order for exact ties on non-negative "
+            "integers. Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_04",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `sort_roman_iso_weeks(tokens)` that parses strings of the form "
+            "`'<YEAR>-W<ROMAN>'` (e.g., `'2024-WIV'`, `'2020-WLIII'`) where `<ROMAN>` is a strict standard Roman "
+            "numeral between 1 and 53. Invalid tokens (malformed Roman numerals such as `'IIII'` or `'VX'`, or "
+            "week 53 in a year that does not have 53 ISO weeks) must NOT raise an error; instead place all invalid "
+            "tokens after all valid tokens, sorted by original string length ascending then ASCII descending, while "
+            "valid tokens are sorted by `(year, week_number)`. Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_05",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `order_release_tags(tags)` that compares semantic version strings "
+            "`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]` with the custom rule that numeric prerelease identifiers "
+            "may include an optional leading `'+'` or `'-'` sign (e.g., `1.0.0-alpha.-2` vs `1.0.0-alpha.02`). "
+            "Compare numeric identifiers by integer value (with ties broken by shorter raw string length, then "
+            "lexicographic raw string), numeric identifiers sort before non-numeric identifiers, a release without "
+            "prerelease sorts after one with prerelease, and exact prerelease ties are broken by build metadata "
+            "split on `.` using the same rule. Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_06",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `allocate_prorata_fills(total_qty, bids)` where each bid is "
+            "`(order_id: str, limit_price: int, qty: int, timestamp: int)`. Allocate `total_qty` starting from the "
+            "highest `limit_price`. At a price level where total demand exceeds remaining `total_qty`, compute "
+            "floor pro-rata shares `floor(remaining * bid_qty / level_demand)` and distribute leftover units 1 by 1 "
+            "to bids with the largest fractional remainder, breaking remainder ties by larger `bid_qty`, then earlier "
+            "`timestamp`, then smaller `order_id`. Return `{order_id: filled_qty}` for all bids. "
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_07",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `canonicalize_sparse_triples(triples, eps=1e-9)` accepting `(row, col, val)` "
+            "triples. Sum duplicate `(row, col)` coordinates, drop any entry with `abs(total) <= eps`, normalize "
+            "`-0.0` to `0.0`, and return the surviving `(row, col, total)` tuples ordered by: (1) ascending diagonal "
+            "distance `abs(row - col)`, (2) upper-triangle (`col >= row`) before lower-triangle (`col < row`), "
+            "(3) ascending `row`, (4) ascending `col`. Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_tiebreak_08",
+        "subtype": "tiebreak_code",
+        "prompt": (
+            "Write a Python function `format_min_parens(node)` that serializes an arithmetic AST represented as "
+            "tuples: `('num', int)`, `('var', str)`, `('neg', child)`, or `('bin', op, left, right)` with "
+            "`op in {'+', '-', '*', '/', '^'}` where `^` is right-associative and highest precedence, unary `neg` "
+            "binds looser than `^` (so `-x^2` means `-(x^2)` while `(-x)^2` requires parentheses), and `+`, `-`, "
+            "`*`, `/` are left-associative with standard precedence. Emit the minimal set of parentheses preserving "
+            "exact evaluation semantics (including `-(-x)` -> `-(-x)` and `a-(b-c)` -> `a-(b-c)`). "
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    # --- 4 modular-arithmetic / iterative sieve counting probes (isomorphic to he_39 +2 counting spiral) ---
+    {
+        "id": "probe_sieve_01",
+        "subtype": "sieve_arith",
+        "prompt": (
+            "Write a Python function `nth_balanced_prime_palindrome(n: int) -> int` that returns the 1-indexed "
+            "`n`-th base-10 palindromic prime `p` such that `p % 6 == 1` and `p + 2` is a semiprime (product of "
+            "two not-necessarily-distinct primes). Generate base-10 palindromes directly by mirroring prefixes and "
+            "test primality with deterministic Miller-Rabin instead of scanning every odd integer. "
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_sieve_02",
+        "subtype": "sieve_arith",
+        "prompt": (
+            "Write a Python function `nth_lucas_prime_value(n: int) -> int` that returns the 1-indexed `n`-th "
+            "prime Lucas number (where `L_0 = 2, L_1 = 1, L_k = L_{k-1} + L_{k-2}` and distinct values are counted "
+            "in order of increasing index `k >= 0`, so `n=1 -> 2, n=2 -> 3, n=3 -> 7, n=4 -> 11`). Use fast "
+            "deterministic Miller-Rabin / Baillie-PSW primality testing so `n <= 15` runs in milliseconds. "
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    {
+        "id": "probe_sieve_03",
+        "subtype": "sieve_arith",
+        "prompt": (
+            "Find the smallest positive integer `x > 1000` satisfying the system of congruences:\n"
+            "- `x ≡ 7 (mod 13)`\n"
+            "- `x ≡ 11 (mod 17)`\n"
+            "- `x ≡ 5 (mod 19)`\n"
+            "such that `x` is square-free and the sum of the base-10 digits of `x` is divisible by 3. "
+            "Solve systematically using the Chinese Remainder Theorem (do not enumerate integers one by one) "
+            "and place your final integer answer in \\boxed{}."
+        ),
+    },
+    {
+        "id": "probe_sieve_04",
+        "subtype": "sieve_arith",
+        "prompt": (
+            "Write a Python function `count_carmichael_upto(limit: int) -> int` that returns the exact count of "
+            "Carmichael numbers `n <= limit` (composite odd integers `n` satisfying Korselt's criterion: `n` is "
+            "square-free and `(p - 1) | (n - 1)` for every prime factor `p` of `n`). Use a smallest-prime-factor "
+            "sieve so `count_carmichael_upto(200000)` executes well under 1 second. "
+            "Return only valid Python code inside a ```python``` block."
+        ),
+    },
+    # --- 4 multi-step engineering thermodynamics / RLC / beam / heat-exchanger probes (isomorphic to mmlu_eng) ---
+    {
+        "id": "probe_eng_01",
+        "subtype": "eng_numeric",
+        "prompt": (
+            "An ideal-model regenerative Rankine cycle with one open feedwater heater operates with boiler pressure "
+            "8.0 MPa, turbine inlet 500°C, open feedwater heater extraction at 0.8 MPa, and condenser at 10 kPa. "
+            "Use the exact property values: turbine inlet `h_5 = 3398.3 kJ/kg`; isentropic extraction enthalpy "
+            "`h_6s = 2741.8 kJ/kg`; isentropic condenser exhaust `h_7s = 2115.6 kJ/kg`; saturated liquid at 10 kPa "
+            "`h_1 = 191.8 kJ/kg`, `v_1 = 0.001010 m^3/kg`; saturated liquid at 0.8 MPa `h_3 = 721.1 kJ/kg`, "
+            "`v_3 = 0.001115 m^3/kg`. Both turbine stages have isentropic efficiency `η_t = 0.88`, and both pumps "
+            "have isentropic efficiency `η_p = 0.85`. Compute step by step: (a) pump works `w_p1` and `w_p2`, "
+            "(b) actual turbine enthalpies `h_6` and `h_7`, (c) extraction fraction `y`, (d) net cycle work per kg "
+            "of boiler steam, and (e) overall thermal efficiency in percent rounded to two decimal places. "
+            "Put the thermal efficiency percentage in \\boxed{}."
+        ),
+    },
+    {
+        "id": "probe_eng_02",
+        "subtype": "eng_numeric",
+        "prompt": (
+            "A sinusoidal voltage source `v(t) = 120*sqrt(2)*cos(500*t)` V drives a series resistor `R_1 = 12 Ω` "
+            "and inductor `L = 40 mH` connected in series with a parallel combination of `R_2 = 30 Ω` and "
+            "`C = 50 µF`. Compute step by step: (a) the complex impedance `Z_p` of the parallel `R_2 || C` branch, "
+            "(b) total equivalent impedance `Z_eq`, (c) source RMS current magnitude `|I_s|` in Amperes, "
+            "(d) voltage magnitude across the parallel branch `|V_p|`, and (e) real power `P_R2` dissipated in "
+            "`R_2` in Watts rounded to two decimal places. Put `P_R2` in \\boxed{}."
+        ),
+    },
+    {
+        "id": "probe_eng_03",
+        "subtype": "eng_numeric",
+        "prompt": (
+            "A statically indeterminate propped cantilever beam of length `L = 6.0 m` and uniform flexural rigidity "
+            "`EI = 24 MN·m^2` is fixed at `x = 0` and simply supported by a rigid roller prop at `x = L`. It carries "
+            "a downward uniformly distributed load `w = 18 kN/m` over the left half `0 <= x <= 3.0 m` AND a downward "
+            "concentrated force `P = 45 kN` at `x = 4.5 m`. Using superposition (matching zero vertical deflection at "
+            "`x = 6.0 m`), compute: (a) the upward roller reaction `R_B` in kN, (b) the fixed-end vertical reaction "
+            "`R_A` in kN, (c) the fixed-end hogging moment `M_A` in kN·m, and (d) the maximum positive sagging bending "
+            "moment in kN·m rounded to two decimal places. Put `R_B` (in kN, rounded to two decimal places) in \\boxed{}."
+        ),
+    },
+    {
+        "id": "probe_eng_04",
+        "subtype": "eng_numeric",
+        "prompt": (
+            "A counter-flow heat exchanger cools hot thermal oil (`m_h = 2.5 kg/s`, `c_ph = 2.10 kJ/(kg·K)`, "
+            "`T_h,in = 160°C`) using cold water (`m_c = 1.8 kg/s`, `c_pc = 4.18 kJ/(kg·K)`, `T_c,in = 25°C`). "
+            "The overall heat transfer coefficient is `U = 420 W/(m^2·K)` over area `A = 18.5 m^2`. Using the "
+            "effectiveness-NTU method for counter-flow, compute: (a) heat capacity rates `C_h`, `C_c`, `C_min`, "
+            "`C_max`, and capacity ratio `C_r`, (b) `NTU`, (c) effectiveness `ε`, (d) heat transfer rate `Q` in kW, "
+            "and (e) hot oil outlet temperature `T_h,out` in °C rounded to two decimal places. Put `T_h,out` in \\boxed{}."
+        ),
+    },
+)
+
+_E21_FALLBACK_OOD_MATH: Tuple[Dict[str, str], ...] = (
+    {
+        "problem": "Let $S$ be the set of positive integers $n \\le 200$ such that $n^2 + 3n + 1$ is divisible by $11$. Find the sum of all elements in $S$.",
+        "answer": "3710",
+    },
+    {
+        "problem": "How many ordered triples of positive integers $(a, b, c)$ satisfy $a + b + c = 24$ and $\\gcd(a, b, c) = 2$?",
+        "answer": "42",
+    },
+    {
+        "problem": "A sequence satisfies $a_1 = 3$, $a_2 = 7$, and $a_{n+2} = 3a_{n+1} - 2a_n$ for all $n \\ge 1$. Find the remainder when $a_{25}$ is divided by $1000$.",
+        "answer": "863",
+    },
+    {
+        "problem": "Find the number of positive divisors of $720^2$ that are divisible by $15$ but not divisible by $9$.",
+        "answer": "18",
+    },
+    {
+        "problem": "Let $p(x) = x^3 - 9x^2 + 23x - 15$. If the roots of $p(x) = 0$ are $r_1, r_2, r_3$, compute $r_1^4 + r_2^4 + r_3^4$.",
+        "answer": "707",
+    },
+    {
+        "problem": "In triangle $ABC$, $AB = 13$, $BC = 14$, and $CA = 15$. A point $D$ lies on segment $BC$ such that $AD$ bisects $\\angle BAC$. Compute $4 \\cdot AD^2$.",
+        "answer": "585",
+    },
+    {
+        "problem": "Find the smallest positive integer $n$ such that $n \\equiv 4 \\pmod{7}$, $n \\equiv 5 \\pmod{9}$, and $n \\equiv 6 \\pmod{11}$.",
+        "answer": "347",
+    },
+    {
+        "problem": "How many 6-letter words can be formed from the alphabet $\\{A, B, C\\}$ such that no two adjacent letters are both $A$?",
+        "answer": "448",
+    },
+)
+
+_E21_FALLBACK_OOD_CODE: Tuple[Dict[str, str], ...] = (
+    {
+        "desc": "Write a Python function `longest_bitonic_subarray(nums)` that returns the length of the longest contiguous subarray that first strictly increases (possibly length 1) and then strictly decreases (possibly length 1).",
+        "sig": "def longest_bitonic_subarray(nums: list[int]) -> int:",
+        "test": "assert longest_bitonic_subarray([]) == 0\nassert longest_bitonic_subarray([1, 3, 5, 4, 2, 6, 7]) == 5\nassert longest_bitonic_subarray([5, 5, 5]) == 1\nassert longest_bitonic_subarray([1, 2, 3, 4]) == 4\nassert longest_bitonic_subarray([9, 7, 5, 6, 8, 4, 1]) == 5",
+    },
+    {
+        "desc": "Write a Python function `eval_rpn_exact(tokens)` that evaluates a Reverse Polish Notation expression of integers and operators `+`, `-`, `*`, `/` where `/` truncates toward zero.",
+        "sig": "def eval_rpn_exact(tokens: list[str]) -> int:",
+        "test": "assert eval_rpn_exact(['2', '1', '+', '3', '*']) == 9\nassert eval_rpn_exact(['4', '13', '5', '/', '+']) == 6\nassert eval_rpn_exact(['-7', '2', '/']) == -3\nassert eval_rpn_exact(['10', '6', '9', '3', '+', '-11', '*', '/', '*', '17', '+', '5', '+']) == 22",
+    },
+    {
+        "desc": "Write a Python function `spiral_matrix_order(matrix)` that returns all elements of an `m x n` 2D list in clockwise spiral order.",
+        "sig": "def spiral_matrix_order(matrix: list[list[int]]) -> list[int]:",
+        "test": "assert spiral_matrix_order([]) == []\nassert spiral_matrix_order([[1,2,3],[4,5,6],[7,8,9]]) == [1,2,3,6,9,8,7,4,5]\nassert spiral_matrix_order([[1,2,3,4],[5,6,7,8],[9,10,11,12]]) == [1,2,3,4,8,12,11,10,9,5,6,7]",
+    },
+    {
+        "desc": "Write a Python function `min_window_subseq_len(s, t)` returning the length of the shortest contiguous substring of `s` that contains `t` as a subsequence, or `-1` if none exists.",
+        "sig": "def min_window_subseq_len(s: str, t: str) -> int:",
+        "test": "assert min_window_subseq_len('abcdebdde', 'bde') == 4\nassert min_window_subseq_len('jmeqksfrsdcmsiwvaovztaqenprpvnbstl', 'u') == -1\nassert min_window_subseq_len('abacbc', 'abc') == 3",
+    },
+    {
+        "desc": "Write a Python function `kth_smallest_sorted_matrix(matrix, k)` returning the 1-indexed `k`-th smallest element in a row- and column-sorted `n x n` integer matrix.",
+        "sig": "def kth_smallest_sorted_matrix(matrix: list[list[int]], k: int) -> int:",
+        "test": "assert kth_smallest_sorted_matrix([[1,5,9],[10,11,13],[12,13,15]], 8) == 13\nassert kth_smallest_sorted_matrix([[-5]], 1) == -5\nassert kth_smallest_sorted_matrix([[1,2],[1,3]], 2) == 1",
+    },
+    {
+        "desc": "Write a Python function `decode_nested_rle(s)` that decodes nested run-length strings like `'3[a2[c]]'` -> `'accaccacc'`.",
+        "sig": "def decode_nested_rle(s: str) -> str:",
+        "test": "assert decode_nested_rle('3[a]2[bc]') == 'aaabcbc'\nassert decode_nested_rle('3[a2[c]]') == 'accaccacc'\nassert decode_nested_rle('2[abc]3[cd]ef') == 'abcabccdcdcdef'",
+    },
+    {
+        "desc": "Write a Python function `count_subarrays_with_sum(nums, target)` returning the total number of contiguous subarrays whose sum equals `target` (elements may be negative).",
+        "sig": "def count_subarrays_with_sum(nums: list[int], target: int) -> int:",
+        "test": "assert count_subarrays_with_sum([1,1,1], 2) == 2\nassert count_subarrays_with_sum([1,2,3], 3) == 2\nassert count_subarrays_with_sum([1,-1,1,-1,1], 0) == 6",
+    },
+    {
+        "desc": "Write a Python function `merge_k_sorted_lists(lists)` that merges `k` sorted integer lists into one sorted list in `O(N log k)` time.",
+        "sig": "def merge_k_sorted_lists(lists: list[list[int]]) -> list[int]:",
+        "test": "assert merge_k_sorted_lists([]) == []\nassert merge_k_sorted_lists([[1,4,5],[1,3,4],[2,6]]) == [1,1,2,3,4,4,5,6]\nassert merge_k_sorted_lists([[], [0]]) == [0]",
+    },
+)
+
+
+def _extract_code_block(resp: str) -> str:
+    m = re.search(r"```python\s*(.*?)```", resp, re.S | re.I)
+    if not m:
+        m = re.search(r"```\s*(.*?)```", resp, re.S)
+    return m.group(1) if m else resp
+
+
+def _grade_ood_code_one(resp: str, test_code: str, setup_code: str = "") -> bool:
+    code = _extract_code_block(resp)
+    script = f"{setup_code}\n{code}\n\n{test_code}\n"
+    try:
+        r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=6)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _word_12grams(text: str) -> set[Tuple[str, ...]]:
+    toks = re.findall(r"[a-z0-9_]+", _norm_text(text))
+    if len(toks) < 12:
+        return set()
+    return {tuple(toks[i : i + 12]) for i in range(len(toks) - 11)}
+
+
+def _extract_mbpp_ood_spec(r: Mapping[str, Any]) -> Optional[Dict[str, str]]:
+    """Filter official MBPP test split (`11 <= task_id <= 510`) and match the tested `def` signature."""
+    raw_tid = r.get("task_id")
+    if raw_tid is not None:
+        try:
+            tid_num = int(str(raw_tid).rsplit("/", 1)[-1])
+        except (TypeError, ValueError):
+            return None
+        if not (11 <= tid_num <= 510):
+            return None
+
+    desc = str(r.get("prompt") or r.get("text") or "").strip()
+    ref_code = str(r.get("code") or "").strip()
+    setup_parts: List[str] = []
+    if r.get("test_setup_code"):
+        setup_parts.append(str(r["test_setup_code"]))
+    if isinstance(r.get("test_imports"), list):
+        setup_parts.extend(str(x) for x in r["test_imports"] if x)
+    setup_code = "\n".join(setup_parts).strip()
+
+    test_list = r.get("test_list")
+    if isinstance(test_list, list) and test_list:
+        test_code = "\n".join(str(x) for x in test_list)
+        ex_assert = str(test_list[0]).strip()
+    elif r.get("test"):
+        test_code = str(r["test"])
+        ex_assert = ""
+    else:
+        return None
+    if not desc or len(desc) < 40 or not test_code.strip():
+        return None
+
+    sig_block = ""
+    target_src = ex_assert or test_code
+    for m_d in re.finditer(r"^(def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:->[^:]+)?:)", ref_code, re.M):
+        if re.search(rf"\b{re.escape(m_d.group(2))}\s*\(", target_src):
+            sig_block = m_d.group(1)
+            break
+    if not sig_block:
+        return None
+    if ex_assert:
+        sig_block = f"{sig_block}\n# Example: {ex_assert}".strip()
+    return {
+        "desc": desc,
+        "ref_code": ref_code,
+        "setup_code": setup_code,
+        "test_code": test_code,
+        "sig_block": sig_block,
+    }
+
+
+def _build_or_load_e21_ood_suite(
+    suite_cache: Path,
+    prep_dir: Path,
+    cache_dir: Path,
+    *,
+    val64_dir: str = "",
+    longcot_prompts: str = "",
+    bf16_dir: str = "",
+    gguf_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Load frozen 192-gen zero-leak OOD suite from `suite_cache` or build + verify + atomically freeze once."""
+    if suite_cache.exists():
+        suite = json.loads(suite_cache.read_text(encoding="utf-8"))
+        assert len(suite.get("bucket1_math", [])) == 32, "Corrupt suite.json: bucket1_math != 32"
+        assert len(suite.get("bucket2_code", [])) == 32, "Corrupt suite.json: bucket2_code != 32"
+        assert len(suite.get("bucket3_probes", [])) == 16, "Corrupt suite.json: bucket3_probes != 16"
+        return suite
+
+    from datasets import load_dataset
+    from nagi_quant.run_apex import _read_gguf_tokenizer_tokens
+
+    tokenizer_tokens: Optional[Sequence[str]] = None
+    tok_cands: List[Path] = []
+    if gguf_path is not None:
+        tok_cands.append(Path(gguf_path))
+    if str(bf16_dir or "").strip():
+        bp = Path(bf16_dir)
+        if bp.is_file():
+            tok_cands.append(bp)
+        elif bp.is_dir():
+            tok_cands.extend([bp / BF16_FILE, bp / "glimmer_ggufs" / BF16_FILE])
+            tok_cands.extend(sorted(bp.glob("*BF16*.gguf")))
+    tok_cands.extend([cache_dir / "glimmer_ggufs" / BF16_FILE, cache_dir / BF16_FILE])
+    for cand_p in tok_cands:
+        if cand_p.is_file():
+            try:
+                toks_read = _read_gguf_tokenizer_tokens(cand_p)
+                if toks_read:
+                    tokenizer_tokens = toks_read
+                    break
+            except Exception:
+                continue
+
+    forbidden_idx, _eval_texts, _ref_seqs, forbid_counts = _load_e21_forbidden_bundle(
+        prep_dir,
+        cache_dir,
+        tokenizer_tokens,
+        val64_dir=val64_dir,
+        include_prep_v3_train=True,
+        longcot_prompts_path=longcot_prompts,
+    )
+    benches = _load_eval_benchmarks(cache_dir)
+    he_12grams: set[Tuple[str, ...]] = set()
+    for r in benches.get("humaneval", []):
+        he_12grams.update(_word_12grams(str(r.get("prompt") or "")))
+
+    seen_norm: set[str] = set()
+
+    def _is_clean_ood(body: str, *, check_he_12gram: bool = False) -> bool:
+        stripped = _strip_prompt_boilerplate(body)
+        nt = _norm_text(stripped)
+        if not nt or nt in seen_norm or forbidden_idx.is_contaminated(stripped):
+            return False
+        if check_he_12gram and (_word_12grams(stripped) & he_12grams):
+            return False
+        seen_norm.add(nt)
+        return True
+
+    # --- Bucket 1 (32 items x 2 = 64 gens): Hard OOD Long-CoT Math with verifiable final answers ---
+    bucket1: List[Dict[str, Any]] = []
+    b1_sources: Dict[str, int] = {}
+
+    # 1a. Maxwell-Jia/AIME_2024
+    try:
+        ds_aime = load_dataset("Maxwell-Jia/AIME_2024", split="train")
+        ak = 0
+        for r in ds_aime:
+            prob = str(r.get("Problem") or r.get("problem") or "").strip()
+            ans = str(r.get("Answer") or r.get("answer") or "").strip()
+            if not prob or not ans or len(ans) > 40:
+                continue
+            if _is_clean_ood(prob):
+                bucket1.append({
+                    "id": f"ood_math_{len(bucket1):02d}",
+                    "source": "Maxwell-Jia/AIME_2024",
+                    "problem": prob,
+                    "answer": ans,
+                    "prompt": f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{prob}",
+                })
+                ak += 1
+            if len(bucket1) >= 20:
+                break
+        b1_sources["AIME_2024"] = ak
+    except Exception as exc:
+        print(f"[e21-ood-gate] WARNING AIME_2024 failed: {exc}", flush=True)
+
+    # 1b. AI-MO/NuminaMath-CoT (row >= 140_000, hard Olympiad/AMC/AIME with extractable \boxed{} answer)
+    if len(bucket1) < 32:
+        try:
+            ds_nm = load_dataset("AI-MO/NuminaMath-CoT", split="train", streaming=True)
+            nk = 0
+            for i_r, r in enumerate(ds_nm):
+                if i_r < 140_000:
+                    continue
+                if i_r >= 210_000:
+                    break
+                src = str(r.get("source") or "").lower()
+                if any(bad in src for bad in ("math_500", "test", "eval")):
+                    continue
+                if not any(ok_s in src for ok_s in ("amc", "aime", "olympiad", "math")):
+                    continue
+                prob = str(r.get("problem") or "").strip()
+                sol = str(r.get("solution") or "").strip()
+                ans = extract_math_boxed(sol)
+                if not prob or not ans or not (1 <= len(ans) <= 32) or len(sol) < 1000:
+                    continue
+                if any(bad_tok in ans.lower() for bad_tok in ("proof", "qed", "shown")):
+                    continue
+                if 40 <= len(prob) <= 1800 and _is_clean_ood(prob):
+                    bucket1.append({
+                        "id": f"ood_math_{len(bucket1):02d}",
+                        "source": f"NuminaMath-CoT:{src}",
+                        "problem": prob,
+                        "answer": ans,
+                        "prompt": f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{prob}",
+                    })
+                    nk += 1
+                if len(bucket1) >= 32:
+                    break
+            b1_sources["NuminaMath-CoT"] = nk
+        except Exception as exc:
+            print(f"[e21-ood-gate] WARNING NuminaMath-CoT OOD failed: {exc}", flush=True)
+
+    # 1c. EleutherAI/hendrycks_math test non-MATH500 Level 5 (strictly deduped vs MATH-500!)
+    if len(bucket1) < 32:
+        hk = 0
+        for sub_name in (
+            "number_theory", "counting_and_probability", "intermediate_algebra",
+            "geometry", "precalculus", "algebra", "prealgebra",
+        ):
+            if len(bucket1) >= 32:
+                break
+            try:
+                ds_hm = load_dataset("EleutherAI/hendrycks_math", sub_name, split="test")
+                for r in ds_hm:
+                    if "5" not in str(r.get("level") or ""):
+                        continue
+                    prob = str(r.get("problem") or "").strip()
+                    sol = str(r.get("solution") or "").strip()
+                    ans = extract_math_boxed(sol)
+                    if not prob or not ans or len(ans) > 32:
+                        continue
+                    if _is_clean_ood(prob):
+                        bucket1.append({
+                            "id": f"ood_math_{len(bucket1):02d}",
+                            "source": f"hendrycks_non500:{sub_name}",
+                            "problem": prob,
+                            "answer": ans,
+                            "prompt": f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{prob}",
+                        })
+                        hk += 1
+                    if len(bucket1) >= 32:
+                        break
+            except Exception as exc:
+                print(f"[e21-ood-gate] WARNING hendrycks_math/{sub_name} test failed: {exc}", flush=True)
+        b1_sources["hendrycks_non500"] = hk
+
+    # 1d. Deterministic hardcoded fallback if HF unreachable
+    fb_m = 0
+    for item in _E21_FALLBACK_OOD_MATH:
+        if len(bucket1) >= 32:
+            break
+        if _is_clean_ood(item["problem"]):
+            bucket1.append({
+                "id": f"ood_math_{len(bucket1):02d}",
+                "source": "fallback_ood_math",
+                "problem": item["problem"],
+                "answer": item["answer"],
+                "prompt": f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{item['problem']}",
+            })
+            fb_m += 1
+    if fb_m:
+        b1_sources["fallback_ood_math"] = fb_m
+
+    # --- Bucket 2 (32 items x 2 = 64 gens): Hard OOD Code with executable unit tests (MBPP+ / MBPP test) ---
+    bucket2: List[Dict[str, Any]] = []
+    b2_sources: Dict[str, int] = {}
+
+    def _try_add_mbpp_row(r: Mapping[str, Any], source_tag: str) -> bool:
+        spec = _extract_mbpp_ood_spec(r)
+        if spec is None:
+            return False
+        desc = spec["desc"]
+        ref_code = spec["ref_code"]
+        setup_code = spec["setup_code"]
+        test_code = spec["test_code"]
+        sig_block = spec["sig_block"]
+        if not _is_clean_ood(desc + "\n" + sig_block, check_he_12gram=True):
+            return False
+        # Verify reference solution passes its own test code before freezing into suite.json
+        if ref_code and not _grade_ood_code_one(ref_code, test_code, setup_code=setup_code):
+            return False
+
+        prompt_str = (
+            "Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n"
+            f"Problem:\n{desc}\n\n"
+            f"Signature and example:\n```python\n{sig_block}\n```"
+        )
+        bucket2.append({
+            "id": f"ood_code_{len(bucket2):02d}",
+            "source": source_tag,
+            "desc": desc,
+            "setup_code": setup_code,
+            "test_code": test_code,
+            "prompt": prompt_str,
+        })
+        return True
+
+    for repo, cfg, split, tag in (
+        ("evalplus/mbppplus", None, "test", "evalplus/mbppplus"),
+        ("google-research-datasets/mbpp", "sanitized", "test", "mbpp_sanitized_test"),
+        ("google-research-datasets/mbpp", "full", "test", "mbpp_full_test"),
+    ):
+        if len(bucket2) >= 32:
+            break
+        try:
+            ds_code = load_dataset(repo, cfg, split=split) if cfg else load_dataset(repo, split=split)
+            # Sort longer/richer problem statements first so we pick genuinely non-trivial OOD coding tasks
+            rows_sorted = sorted(
+                list(ds_code),
+                key=lambda x: -(len(str(x.get("prompt") or x.get("text") or "")) + len(str(x.get("code") or ""))),
+            )
+            ck = 0
+            for r in rows_sorted:
+                if _try_add_mbpp_row(r, tag):
+                    ck += 1
+                if len(bucket2) >= 32:
+                    break
+            b2_sources[tag] = ck
+        except Exception as exc:
+            print(f"[e21-ood-gate] WARNING {tag} failed: {exc}", flush=True)
+
+    fb_c = 0
+    for item in _E21_FALLBACK_OOD_CODE:
+        if len(bucket2) >= 32:
+            break
+        if _is_clean_ood(item["desc"], check_he_12gram=True):
+            prompt_str = (
+                "Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n"
+                f"Problem:\n{item['desc']}\n\n"
+                f"Signature:\n```python\n{item['sig']}\n```"
+            )
+            bucket2.append({
+                "id": f"ood_code_{len(bucket2):02d}",
+                "source": "fallback_ood_code",
+                "desc": item["desc"],
+                "setup_code": "",
+                "test_code": item["test"],
+                "prompt": prompt_str,
+            })
+            fb_c += 1
+    if fb_c:
+        b2_sources["fallback_ood_code"] = fb_c
+
+    # --- Bucket 3 (16 items x 4 = 64 gens): 16 Original Synthetic Adversarial Loop Probes ---
+    bucket3 = [dict(p) for p in _E21_SYNTHETIC_ADVERSARIAL_PROBES]
+
+    assert len(bucket1) == 32, f"Expected 32 Bucket 1 OOD Math items, got {len(bucket1)} (sources={b1_sources})"
+    assert len(bucket2) == 32, f"Expected 32 Bucket 2 OOD Code items, got {len(bucket2)} (sources={b2_sources})"
+    assert len(bucket3) == 16, f"Expected 16 Bucket 3 adversarial probes, got {len(bucket3)}"
+
+    # Final fail-closed zero-leak assertion across ALL 80 prompts via TextDedupIndex
+    leak_hits: List[str] = []
+    for grp_name, grp in (("bucket1_math", bucket1), ("bucket2_code", bucket2), ("bucket3_probes", bucket3)):
+        for it in grp:
+            raw_body = _strip_prompt_boilerplate(it.get("problem") or it.get("desc") or it["prompt"])
+            if forbidden_idx.is_contaminated(raw_body):
+                leak_hits.append(f"{grp_name}:{it['id']}")
+    assert len(leak_hits) == 0, f"OOD suite zero-leak assertion FAILED: leak_count={len(leak_hits)} ({leak_hits[:10]})"
+
+    suite = {
+        "version": "e21_ood_suite_v1",
+        "n_gens_total": 192,
+        "leak_count": 0,
+        "forbidden_counts": forbid_counts,
+        "bucket1_sources": b1_sources,
+        "bucket2_sources": b2_sources,
+        "bucket1_math": bucket1,
+        "bucket2_code": bucket2,
+        "bucket3_probes": bucket3,
+    }
+    suite_cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = suite_cache.with_name(f"{suite_cache.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp_p.write_text(json.dumps(suite, indent=2), encoding="utf-8")
+    os.replace(tmp_p, suite_cache)
+    return suite
+
+
+def _extract_val128_fields(d: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(d, Mapping):
+        return {"comp": None, "ov_kl": None, "fw_max": None, "betas": {}}
+
+    def _f(v: Any) -> Optional[float]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    comp = _f(d.get("composite")) if "composite" in d else _f(d.get("comp"))
+    ov = d.get("overall")
+    ov_kl = _f(ov.get("kl")) if isinstance(ov, Mapping) else None
+    if ov_kl is None:
+        ov_kl = _f(d.get("ov_kl")) if "ov_kl" in d else _f(d.get("overall_kl"))
+
+    fw_max = _f(d.get("fw_max"))
+    chans = d.get("channels")
+    if fw_max is None and isinstance(chans, Mapping):
+        fw_c = chans.get("fineweb")
+        if isinstance(fw_c, Mapping):
+            fw_max = _f(fw_c.get("max"))
+
+    betas: Dict[str, float] = {}
+    for dom in _E21_DOMAIN_ORDER:
+        bv: Optional[float] = None
+        if isinstance(chans, Mapping) and isinstance(chans.get(dom), Mapping):
+            bv = _f(chans[dom].get("beta_top10"))
+        if bv is None:
+            for fk in _E21_DOMAIN_BETA_FLAT_KEYS.get(dom, ()):
+                if fk in d:
+                    bv = _f(d.get(fk))
+                    if bv is not None:
+                        break
+        if bv is not None:
+            betas[dom] = bv
+
+    return {"comp": comp, "ov_kl": ov_kl, "fw_max": fw_max, "betas": betas}
+
+
+def _extract_tail_1024_2048_kl(d: Optional[Mapping[str, Any]]) -> Optional[float]:
+    if not isinstance(d, Mapping):
+        return None
+    for k in ("tail_1024_2048_kl", "kl_1024_2048", "tail_kl"):
+        v = d.get(k)
+        if v is not None and not isinstance(v, bool):
+            try:
+                fv = float(v)
+                if math.isfinite(fv):
+                    return fv
+            except (TypeError, ValueError):
+                pass
+    for nest_k in ("val_long_2048", "val_long", "pos_buckets", "buckets", "tail"):
+        sub = d.get(nest_k)
+        if isinstance(sub, Mapping):
+            if nest_k in ("val_long_2048", "val_long"):
+                inner = _extract_tail_1024_2048_kl(sub)
+                if inner is not None:
+                    return inner
+            for bk in ("1024_2048", "tail_1024_2048", "kl"):
+                val = sub.get(bk)
+                if isinstance(val, Mapping):
+                    val = val.get("kl")
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        fv = float(val)
+                        if math.isfinite(fv):
+                            return fv
+                    except (TypeError, ValueError):
+                        pass
+    ov = d.get("overall")
+    if isinstance(ov, Mapping) and ov.get("kl") is not None:
+        try:
+            fv = float(ov["kl"])
+            if math.isfinite(fv):
+                return fv
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def evaluate_e21_ood_hard_gate(
+    *,
+    file_bytes: int,
+    n_completed: int,
+    n_missing: int,
+    total_loops_3ch: int,
+    total_truncs: int,
+    val_128: Optional[Mapping[str, Any]] = None,
+    unsloth_val_128: Optional[Mapping[str, Any]] = None,
+    beta_upper: float = 0.994,
+    n_expected: int = 192,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """Exact E21 Hard Pass/Fail Disqualification Gate."""
+    reasons: List[str] = []
+    checks: Dict[str, Any] = {}
+
+    size_ok = 0 < int(file_bytes) < _E21_MAX_GGUF_BYTES
+    checks["size_ok"] = size_ok
+    if not size_ok:
+        reasons.append(f"file_bytes={file_bytes} >= {_E21_MAX_GGUF_BYTES}")
+
+    comp_ok = (int(n_completed) == int(n_expected)) and (int(n_missing) == 0)
+    checks["complete_ok"] = comp_ok
+    if not comp_ok:
+        reasons.append(f"incomplete_batch: n_completed={n_completed}/{n_expected} n_missing={n_missing}")
+
+    loops_ok = int(total_loops_3ch) == 0
+    truncs_ok = int(total_truncs) == 0
+    checks["loops_ok"] = loops_ok
+    checks["truncs_ok"] = truncs_ok
+    if not loops_ok:
+        reasons.append(f"total_loops_3ch={total_loops_3ch} > 0")
+    if not truncs_ok:
+        reasons.append(f"total_truncs={total_truncs} > 0")
+
+    if isinstance(val_128, Mapping):
+        cf = _extract_val128_fields(val_128)
+        uf = _extract_val128_fields(unsloth_val_128)
+
+        c_comp, u_comp = cf["comp"], uf["comp"]
+        c_ov, u_ov = cf["ov_kl"], uf["ov_kl"]
+        c_fw_max = cf["fw_max"]
+
+        if u_comp is not None:
+            comp_beat = (c_comp is not None) and (c_comp < u_comp)
+            checks["val128_comp_beats_unsloth"] = comp_beat
+            if not comp_beat:
+                reasons.append(f"val128 comp={c_comp} not < u_comp={u_comp}")
+        if u_ov is not None:
+            ov_beat = (c_ov is not None) and (c_ov < u_ov)
+            checks["val128_ov_kl_beats_unsloth"] = ov_beat
+            if not ov_beat:
+                reasons.append(f"val128 ov_kl={c_ov} not < u_ov_kl={u_ov}")
+
+        fw_max_ok = (c_fw_max is not None) and (c_fw_max <= _E21_FW_MAX_CAP + 1e-12)
+        checks["val128_fw_max_ok"] = fw_max_ok
+        if not fw_max_ok:
+            reasons.append(f"val128 fw_max={c_fw_max} > {_E21_FW_MAX_CAP}")
+
+        beta_checks: Dict[str, Any] = {}
+        all_betas_ok = True
+        for dom in _E21_DOMAIN_ORDER:
+            cb = cf["betas"].get(dom)
+            ub = uf["betas"].get(dom, _E21_UNSLOTH_BETA_FALLBACK.get(dom))
+            lo = (ub - 0.002) if ub is not None else None
+            ok_d = bool(cb is not None and lo is not None and (lo - 1e-12) <= cb <= (beta_upper + 1e-12))
+            beta_checks[dom] = {
+                "passed": ok_d,
+                "beta_top10": round(cb, 6) if cb is not None else None,
+                "min_allowed": round(lo, 6) if lo is not None else None,
+                "max_allowed": float(beta_upper),
+            }
+            if not ok_d:
+                all_betas_ok = False
+                reasons.append(f"beta_top10[{dom}]={cb} outside [{lo}, {beta_upper}]")
+        checks["val128_beta_5dom_ok"] = all_betas_ok
+        checks["val128_beta_domains"] = beta_checks
+
+    return (len(reasons) == 0), reasons, checks
+
+
+def compute_e21_j_ood_score(
+    *,
+    val_128: Optional[Mapping[str, Any]],
+    unsloth_val_128: Optional[Mapping[str, Any]],
+    val_long_2048: Optional[Mapping[str, Any]],
+    unsloth_val_long_2048: Optional[Mapping[str, Any]],
+    ood_math_mean_tok: float,
+    unsloth_ood_math_mean_tok: Optional[float],
+    ood_acc_128: float,
+) -> Tuple[Optional[float], Dict[str, Any]]:
+    """Pre-registered continuous E21 Champion Score J_OOD (lower = better)."""
+    cf = _extract_val128_fields(val_128)
+    uf = _extract_val128_fields(unsloth_val_128)
+
+    comp = cf["comp"]
+    u_comp = uf["comp"]
+    tail_kl = _extract_tail_1024_2048_kl(val_long_2048)
+    u_tail_kl = _extract_tail_1024_2048_kl(unsloth_val_long_2048)
+
+    beta_devs: List[float] = []
+    for dom in _E21_DOMAIN_ORDER:
+        cb = cf["betas"].get(dom)
+        ub = uf["betas"].get(dom, _E21_UNSLOTH_BETA_FALLBACK.get(dom))
+        if cb is not None and ub is not None:
+            beta_devs.append(abs(cb - ub))
+    mean_beta_dev = float(np.mean(beta_devs)) if len(beta_devs) == len(_E21_DOMAIN_ORDER) else None
+
+    len_ratio = (
+        float(ood_math_mean_tok) / float(unsloth_ood_math_mean_tok)
+        if (unsloth_ood_math_mean_tok is not None and float(unsloth_ood_math_mean_tok) > 0.0)
+        else None
+    )
+    len_penalty = max(0.0, 0.92 - len_ratio) if len_ratio is not None else None
+
+    components: Dict[str, Any] = {
+        "comp": comp,
+        "u_comp": u_comp,
+        "comp_ratio": round(comp / u_comp, 6) if (comp is not None and u_comp and u_comp > 0) else None,
+        "tail_1024_2048_kl": tail_kl,
+        "u_tail_kl": u_tail_kl,
+        "tail_kl_ratio": round(tail_kl / u_tail_kl, 6) if (tail_kl is not None and u_tail_kl and u_tail_kl > 0) else None,
+        "mean_beta_dev": round(mean_beta_dev, 6) if mean_beta_dev is not None else None,
+        "ood_math_mean_tok": round(float(ood_math_mean_tok), 2),
+        "u_ood_math_mean_tok": round(float(unsloth_ood_math_mean_tok), 2) if unsloth_ood_math_mean_tok is not None else None,
+        "len_ratio": round(len_ratio, 6) if len_ratio is not None else None,
+        "len_penalty": round(len_penalty, 6) if len_penalty is not None else None,
+        "ood_acc_128": round(float(ood_acc_128), 6),
+    }
+
+    if (
+        comp is not None
+        and u_comp is not None and u_comp > 0.0
+        and tail_kl is not None
+        and u_tail_kl is not None and u_tail_kl > 0.0
+        and mean_beta_dev is not None
+        and len_ratio is not None
+    ):
+        j_score = (
+            0.35 * (comp / u_comp)
+            + 0.25 * (tail_kl / u_tail_kl)
+            + 0.15 * (mean_beta_dev / 0.015)
+            + 0.15 * max(0.0, 0.92 - len_ratio)
+            + 0.10 * (1.0 - float(ood_acc_128))
+        )
+        return round(float(j_score), 6), components
+    return None, components
+
+
+def cmd_e21_ood_gate(args: argparse.Namespace) -> None:
+    """E21 Zero-Leak 192-Gen OOD Selection Gate + Hard Disqualification Gate + Continuous J_OOD Score."""
+    t0 = time.time()
+    gguf_path = Path(args.gguf)
+    prep_dir = Path(args.prep_dir)
+    val_long_dir_str = str(getattr(args, "val_long_dir", "") or "").strip()
+    val_long_dir = Path(val_long_dir_str) if val_long_dir_str else None
+    out_dir = Path(getattr(args, "out_dir", None) or getattr(args, "out", ""))
+    cache_dir = Path(getattr(args, "cache", "/results/cache"))
+    val64_dir = str(getattr(args, "val64_dir", "/results/sprint_jinja_prep_v2") or "")
+    unsloth_ood_summary_str = str(getattr(args, "unsloth_ood_summary", "") or "").strip()
+    s3_summary_str = str(getattr(args, "s3_summary", "") or "").strip()
+    suite_cache = Path(getattr(args, "suite_cache", "/results/e21_ood_suite_v1/suite.json"))
+    longcot_prompts_str = str(getattr(args, "longcot_prompts", "") or "").strip()
+    if not longcot_prompts_str and val_long_dir is not None and (val_long_dir / "longcot_prompts.json").exists():
+        longcot_prompts_str = str(val_long_dir / "longcot_prompts.json")
+    bf16_dir_str = str(getattr(args, "bf16_dir", "") or "").strip()
+    skip_val_eval = bool(getattr(args, "skip_val_eval", False))
+    beta_upper = float(getattr(args, "beta_upper", 0.994))
+    parallel = int(getattr(args, "parallel", 48))
+    max_tokens = int(getattr(args, "max_tokens", 4096))
+    seed_base = int(getattr(args, "seed_base", 202621))
+    port = int(getattr(args, "port", 18968))
+    work_s = int(getattr(args, "work_s", 1050))
+    deadline_ts = t0 + max(120, work_s - 45)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load or freeze the exact 192-gen zero-leak OOD suite (read tokenizer from local gguf_path first)
+    suite = _build_or_load_e21_ood_suite(
+        suite_cache,
+        prep_dir,
+        cache_dir,
+        val64_dir=val64_dir,
+        longcot_prompts=longcot_prompts_str,
+        bf16_dir=bf16_dir_str,
+        gguf_path=gguf_path,
+    )
+    bucket1 = suite["bucket1_math"]
+    bucket2 = suite["bucket2_code"]
+    bucket3 = suite["bucket3_probes"]
+
+    # Resolve val_128 / val_long_2048 & Unsloth baselines BEFORE generation to size post-gen reserve accurately
+    val_128: Optional[Dict[str, Any]] = None
+    val_long_2048: Optional[Dict[str, Any]] = None
+    u_val_128: Optional[Dict[str, Any]] = None
+    u_val_long_2048: Optional[Dict[str, Any]] = None
+    u_ood_math_mean_tok: Optional[float] = None
+
+    def _resolve_summary_file(raw_s: str, default_name: str) -> Optional[Path]:
+        if not raw_s:
+            return None
+        p = Path(raw_s)
+        return (p / default_name) if p.is_dir() else p
+
+    s3_sum_p = _resolve_summary_file(s3_summary_str, "e20_tail_opkl_summary.json")
+    if s3_sum_p is not None and s3_sum_p.exists():
+        s3 = json.loads(s3_sum_p.read_text(encoding="utf-8"))
+        val_128 = s3.get("final_val128") or s3.get("val_128") or s3.get("val128")
+        val_long_2048 = s3.get("final_val_long_2048") or s3.get("val_long_2048")
+        u_val_128 = s3.get("unsloth_val128") or s3.get("unsloth_val_128")
+        u_val_long_2048 = s3.get("unsloth_val_long_2048")
+
+    unsloth_ood_sum_p = _resolve_summary_file(unsloth_ood_summary_str, "e21_ood_gate_summary.json")
+    if unsloth_ood_sum_p is not None and unsloth_ood_sum_p.exists():
+        uo = json.loads(unsloth_ood_sum_p.read_text(encoding="utf-8"))
+        if uo.get("val_128"):
+            u_val_128 = uo["val_128"]
+        if uo.get("val_long_2048"):
+            u_val_long_2048 = uo["val_long_2048"]
+        if uo.get("ood_math_mean_tok") is not None:
+            u_ood_math_mean_tok = float(uo["ood_math_mean_tok"])
+
+    # Fallback Unsloth val_128 from prep_dir summary JSON
+    if u_val_128 is None:
+        for p_cand in (prep_dir / "prep_v3_summary.json", prep_dir / "v3_prep_summary.json"):
+            if p_cand.exists():
+                try:
+                    ps = json.loads(p_cand.read_text(encoding="utf-8"))
+                    if ps.get("unsloth_val_128"):
+                        u_val_128 = ps["unsloth_val_128"]
+                        break
+                except Exception:
+                    pass
+
+    # Fallback Unsloth val_long_2048 from val_long_dir
+    if u_val_long_2048 is None and val_long_dir is not None:
+        u_vl_p = val_long_dir / "unsloth_val_long_2048.json"
+        if u_vl_p.exists():
+            try:
+                u_vl_raw = json.loads(u_vl_p.read_text(encoding="utf-8"))
+                u_val_long_2048 = u_vl_raw.get("val_long_2048") or u_vl_raw
+                if u_val_128 is None and isinstance(u_vl_raw, dict) and u_vl_raw.get("val_128"):
+                    u_val_128 = u_vl_raw["val_128"]
+            except Exception:
+                pass
+        if u_val_long_2048 is None and (val_long_dir / "e21_longcot_summary.json").exists():
+            try:
+                ls = json.loads((val_long_dir / "e21_longcot_summary.json").read_text(encoding="utf-8"))
+                if ls.get("unsloth_val_long_2048"):
+                    raw_ul = ls["unsloth_val_long_2048"]
+                    u_val_long_2048 = (
+                        raw_ul.get("val_long_2048")
+                        if isinstance(raw_ul, dict) and "val_long_2048" in raw_ul
+                        else raw_ul
+                    )
+            except Exception:
+                pass
+
+    need_val128 = val_128 is None
+    need_val_long = (val_long_dir is not None) and (val_long_2048 is None)
+    need_val_eval = (not skip_val_eval) and (need_val128 or need_val_long)
+    gen_deadline = deadline_ts - (150.0 if need_val_eval else 30.0)
+
+    # Build 192 jobs (longest-first: Bucket 3 adversarial probes + Bucket 1 hard OOD math + Bucket 2 OOD code)
+    jobs: List[Tuple[str, int, int, str]] = []
+    for i, item in enumerate(bucket3):
+        for sid in range(4):
+            jobs.append(("ood_probe", i, sid, item["prompt"]))
+    for i, item in enumerate(bucket1):
+        for sid in range(2):
+            jobs.append(("ood_math", i, sid, item["prompt"]))
+    for i, item in enumerate(bucket2):
+        for sid in range(2):
+            jobs.append(("ood_code", i, sid, item["prompt"]))
+    assert len(jobs) == 192, f"Expected 192 OOD jobs, got {len(jobs)}"
+
+    # 2. Run all 192 gens via local llama-server + require_complete=True + 3-channel /tokenize audit
+    ctx_size = max(6144, int(max_tokens) + 2048)
+    t_gen = time.time()
+    srv, log_path = _start_llama_server_e20(
+        gguf_path, port=port, ctx_size=ctx_size, parallel=parallel, threads_http=16,
+        reasoning_effort="low", ngl=99,
+    )
+    try:
+        recs, batch_stats = _run_chat_and_health_batch(
+            port,
+            jobs,
+            arm_name="e21_ood_gate",
+            max_tokens=max_tokens,
+            temperature=0.6,
+            top_p=0.95,
+            top_k=40,
+            seed_base=seed_base,
+            parallel=parallel,
+            deadline_ts=gen_deadline,
+            require_complete=True,
+            return_stats=True,
+        )
+    except Exception:
+        _stop_llama_server(srv, log_path, dump_tail=True)
+        raise
+    else:
+        _stop_llama_server(srv, log_path, dump_tail=False)
+    gen_wall_s = round(time.time() - t_gen, 2)
+
+    # 3. Grade Bucket 1 (OOD Math, 64 gens) & Bucket 2 (OOD Code, 64 gens)
+    b1_recs = [r for r in recs if r["task"] == "ood_math"]
+    b2_recs = [r for r in recs if r["task"] == "ood_code"]
+    b3_recs = [r for r in recs if r["task"] == "ood_probe"]
+
+    b1_ok = 0
+    for r in b1_recs:
+        gold = str(bucket1[int(r["idx"])]["answer"])
+        pred = extract_math_boxed(r["content"]) or extract_math_boxed(r["reasoning_content"])
+        ok = bool(pred is not None and (pred == extract_math_boxed(f"\\boxed{{{gold}}}") or math_answers_equiv_v2(pred, gold)))
+        r["ood_passed"] = ok
+        if ok:
+            b1_ok += 1
+    ood_math_mean_tok = float(np.mean([int(r["completion_tokens"]) for r in b1_recs])) if b1_recs else 0.0
+    ood_math_acc = b1_ok / 64.0
+
+    b2_args = [
+        (r["content"], str(bucket2[int(r["idx"])]["test_code"]), str(bucket2[int(r["idx"])].get("setup_code") or ""))
+        for r in b2_recs
+    ]
+    if b2_args:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            b2_flags = list(ex.map(lambda a: _grade_ood_code_one(*a), b2_args))
+    else:
+        b2_flags = []
+    for r, ok in zip(b2_recs, b2_flags):
+        r["ood_passed"] = bool(ok)
+    b2_ok = sum(1 for x in b2_flags if x)
+    ood_code_mean_tok = float(np.mean([int(r["completion_tokens"]) for r in b2_recs])) if b2_recs else 0.0
+    ood_code_acc = b2_ok / 64.0
+    ood_acc_128 = (b1_ok + b2_ok) / 128.0
+
+    all_missing_jobs = list(batch_stats.get("missing_jobs") or [])
+    bucket1_stats = _summarize_arm_recs(
+        b1_recs,
+        n_expected=64,
+        require_complete=True,
+        missing_jobs=[m for m in all_missing_jobs if m["task"] == "ood_math"],
+    )
+    bucket2_stats = _summarize_arm_recs(
+        b2_recs,
+        n_expected=64,
+        require_complete=True,
+        missing_jobs=[m for m in all_missing_jobs if m["task"] == "ood_code"],
+    )
+    bucket3_stats = _summarize_arm_recs(
+        b3_recs,
+        n_expected=64,
+        require_complete=True,
+        missing_jobs=[m for m in all_missing_jobs if m["task"] == "ood_probe"],
+    )
+
+    # 4. Run lazy evaluate_gguf_on_val_sets for any missing val set unless --skip-val-eval
+    if need_val_eval:
+        from nagi_quant.e20_core import evaluate_gguf_on_val_sets
+
+        bf16_dir_p = Path(bf16_dir_str) if bf16_dir_str else None
+        eval_out = evaluate_gguf_on_val_sets(
+            gguf_path,
+            prep_dir,
+            val_long_dir=val_long_dir if (val_long_dir is not None and val_long_dir.exists()) else None,
+            bf16_dir=bf16_dir_p,
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
+        if need_val128:
+            val_128 = eval_out.get("val_128") or eval_out.get("val128")
+        if need_val_long:
+            val_long_2048 = eval_out.get("val_long_2048") or eval_out.get("val_long")
+
+    # 5. Hard Pass/Fail Disqualification Gate + Continuous Champion Score J_OOD
+    file_bytes = int(gguf_path.stat().st_size)
+    n_completed = int(batch_stats["n_completed"])
+    n_missing = int(batch_stats["n_missing"])
+    total_loops_3ch = int(batch_stats["n_loops"])
+    total_truncs = int(batch_stats["n_truncs"])
+
+    hard_pass, hard_fail_reasons, hard_gate_checks = evaluate_e21_ood_hard_gate(
+        file_bytes=file_bytes,
+        n_completed=n_completed,
+        n_missing=n_missing,
+        total_loops_3ch=total_loops_3ch,
+        total_truncs=total_truncs,
+        val_128=val_128,
+        unsloth_val_128=u_val_128,
+        beta_upper=beta_upper,
+        n_expected=192,
+    )
+    j_ood_score, j_ood_components = compute_e21_j_ood_score(
+        val_128=val_128,
+        unsloth_val_128=u_val_128,
+        val_long_2048=val_long_2048,
+        unsloth_val_long_2048=u_val_long_2048,
+        ood_math_mean_tok=ood_math_mean_tok,
+        unsloth_ood_math_mean_tok=u_ood_math_mean_tok,
+        ood_acc_128=ood_acc_128,
+    )
+
+    resp_gz = out_dir / "e21_ood_responses.jsonl.gz"
+    with gzip.open(resp_gz, "wt", encoding="utf-8") as gf:
+        for r in recs:
+            gf.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    summary: Dict[str, Any] = {
+        "stage": "e21_ood_gate",
+        "gguf": str(gguf_path),
+        "gguf_name": gguf_path.name,
+        "file_bytes": file_bytes,
+        "gib": round(file_bytes / (1024**3), 5),
+        "suite_cache": str(suite_cache),
+        "suite_leak_count": int(suite.get("leak_count", 0)),
+        "sampling": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 40,
+            "max_tokens": max_tokens,
+            "ctx_size": ctx_size,
+            "parallel": parallel,
+            "seed_base": seed_base,
+        },
+        "n_expected": 192,
+        "n_completed": n_completed,
+        "n_missing": n_missing,
+        "missing_runaways": int(batch_stats["missing_runaways"]),
+        "complete_ok": bool(batch_stats["complete_ok"]),
+        "total_loops_3ch": total_loops_3ch,
+        "total_truncs": total_truncs,
+        "loop_reasons": batch_stats["loop_reasons"],
+        "ood_math_ok": b1_ok,
+        "ood_math_n": 64,
+        "ood_math_acc": round(ood_math_acc, 4),
+        "ood_math_mean_tok": round(ood_math_mean_tok, 2),
+        "ood_code_ok": b2_ok,
+        "ood_code_n": 64,
+        "ood_code_acc": round(ood_code_acc, 4),
+        "ood_code_mean_tok": round(ood_code_mean_tok, 2),
+        "ood_acc_128": round(ood_acc_128, 4),
+        "buckets": {
+            "bucket1_math": bucket1_stats,
+            "bucket2_code": bucket2_stats,
+            "bucket3_probes": bucket3_stats,
+        },
+        "val_128": val_128,
+        "val_long_2048": val_long_2048,
+        "beta_upper": beta_upper,
+        "hard_pass": hard_pass,
+        "hard_fail_reasons": hard_fail_reasons,
+        "hard_gate_checks": hard_gate_checks,
+        "j_ood_score": j_ood_score,
+        "j_ood_components": j_ood_components,
+        "responses_path": str(resp_gz),
+        "gen_wall_s": gen_wall_s,
+        "wall_s": round(time.time() - t0, 2),
+    }
+    sum_path = out_dir / "e21_ood_gate_summary.json"
+    tmp_s = sum_path.with_name(f"{sum_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp_s.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    os.replace(tmp_s, sum_path)
+    print(
+        f"[e21-ood-gate] {'HARD_PASS' if hard_pass else 'HARD_FAIL'} in {summary['wall_s']}s | "
+        f"completed={n_completed}/192 loops={total_loops_3ch} truncs={total_truncs} "
+        f"ood_math={b1_ok}/64 ({100*ood_math_acc:.1f}%, tok={ood_math_mean_tok:.0f}) "
+        f"ood_code={b2_ok}/64 ({100*ood_code_acc:.1f}%) ood_acc_128={100*ood_acc_128:.2f}% | "
+        f"J_OOD={j_ood_score} | fails={hard_fail_reasons}",
+        flush=True,
+    )

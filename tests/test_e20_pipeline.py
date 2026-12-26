@@ -704,16 +704,16 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert fn_specs["sprint_e20_onpolicy_prep_h200"]["timeout"] == 1020
     assert fn_specs["sprint_e20_onpolicy_prep_h200"]["retries"] == 0
 
-    assert fn_specs["sprint_e20_stage2_h200"]["timeout"] == 660
+    assert fn_specs["sprint_e20_stage2_h200"]["timeout"] == 1320
     assert fn_specs["sprint_e20_stage2_h200"]["retries"] == 0
 
-    assert fn_specs["sprint_e20_stage3_h200"]["timeout"] == 3120
+    assert fn_specs["sprint_e20_stage3_h200"]["timeout"] == 4200
     assert fn_specs["sprint_e20_stage3_h200"]["retries"] == 0
 
     assert fn_specs["sprint_e20_stage23_h200"]["timeout"] == 3600
     assert fn_specs["sprint_e20_stage23_h200"]["retries"] == 0
 
-    assert fn_specs["sprint_pooled_eval_v2_h200"]["timeout"] == 3000
+    assert fn_specs["sprint_pooled_eval_v2_h200"]["timeout"] == 4500
     assert fn_specs["sprint_pooled_eval_v2_h200"]["retries"] == 0
 
     recorded: List[Dict[str, Any]] = []
@@ -738,14 +738,14 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert "e20-onpolicy-prep" in recorded[-1]["cmd"] and "--cpu-dir '/results/e19_prep_v3_cpu_v2'" in recorded[-1]["cmd"]
 
     mod.main(action="e20_stage2_h200", job="e20_s2", prep_dir="e19_prep_v3_gpu", plan="s2_zeronope")
-    assert recorded[-1]["work_s"] == 540
+    assert recorded[-1]["work_s"] == 1050
     assert "e20-surgical-s2" in recorded[-1]["cmd"] and "--plan 's2_zeronope'" in recorded[-1]["cmd"]
 
     mod.main(
         action="e20_stage3_h200", job="e20_s3", prep_dir="e19_prep_v3_gpu",
         s1a_gguf="e20_s2/s2.gguf", onpolicy_dir="e20_op", skip_polyak=True,
     )
-    assert recorded[-1]["work_s"] == 2940
+    assert recorded[-1]["work_s"] == 3900
     assert "e20-tail-opkl" in recorded[-1]["cmd"] and "--onpolicy-dir '/results/e20_op'" in recorded[-1]["cmd"]
     assert "--steps 120" in recorded[-1]["cmd"] and "--eval-every 30" in recorded[-1]["cmd"]
     assert "--skip-polyak" in recorded[-1]["cmd"]
@@ -758,7 +758,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert "--work-s 2880" in recorded_steps[-1]["steps"][1][1]
 
     mod.main(action="pooled_eval_v2_full_h200", job="e20_eval", gguf="/results/x.gguf", parallel=64, top_k=20)
-    assert recorded[-1]["work_s"] == 2800
+    assert recorded[-1]["work_s"] == 4200
     assert "--parallel 64" in recorded[-1]["cmd"] and "--top-k 20" in recorded[-1]["cmd"]
 
     # E19 regression check: beta_tail defaults to 0.50 (never None!)

@@ -78,6 +78,41 @@ def _resolve_beta_floors_tensor(
     return torch.tensor(vals, device=device, dtype=torch.float32)
 
 
+def _resolve_beta_targets_tensor(
+    beta_targets_by_domain: Optional[Union[torch.Tensor, Mapping[str, float], Mapping[int, float]]],
+    device: torch.device,
+) -> torch.Tensor:
+    if isinstance(beta_targets_by_domain, torch.Tensor):
+        return beta_targets_by_domain.to(device=device, dtype=torch.float32).reshape(-1)
+    vals: List[float] = []
+    if isinstance(beta_targets_by_domain, Mapping):
+        for idx, dname in enumerate(DOMAIN_ORDER):
+            if dname in beta_targets_by_domain:
+                vals.append(float(beta_targets_by_domain[dname]))  # type: ignore[index]
+            elif idx in beta_targets_by_domain:
+                vals.append(float(beta_targets_by_domain[idx]))  # type: ignore[index]
+            else:
+                vals.append(1.0)
+    else:
+        vals = [1.0 for _ in DOMAIN_ORDER]
+    return torch.tensor(vals, device=device, dtype=torch.float32)
+
+
+def compute_beta_targets_by_domain(
+    beta_floors: Mapping[str, float],
+    offset: float,
+    cap: float = 0.986,
+) -> Optional[Dict[str, float]]:
+    """Compute per-domain sweet-spot beta_top10 targets `min(unsloth_beta_d + offset, cap)` when offset >= 0."""
+    if float(offset) < 0.0:
+        return None
+    out: Dict[str, float] = {}
+    for dom in DOMAIN_ORDER:
+        base_b = float(beta_floors.get(dom, UNSLOTH_VAL128_BETA_FLOORS[dom]))
+        out[dom] = min(base_b + float(offset), float(cap))
+    return out
+
+
 def _extract_domain_beta(d: Mapping[str, Any], dom: str) -> Optional[float]:
     if not isinstance(d, Mapping):
         return None
@@ -197,6 +232,7 @@ def e20_loss_and_metrics(
     input_ids: Optional[torch.Tensor] = None,
     top10_logits: Optional[torch.Tensor] = None,
     beta_floors_by_domain: Optional[Union[torch.Tensor, Mapping[str, float], Mapping[int, float]]] = None,
+    beta_targets_by_domain: Optional[Union[torch.Tensor, Mapping[str, float], Mapping[int, float]]] = None,
     fkl_off_weight: float = 0.30,
     jsd4_off_weight: float = 0.70,
     fkl_on_weight: float = 0.25,
@@ -204,6 +240,11 @@ def e20_loss_and_metrics(
     alpha_skew: float = 0.10,
     beta_tail: float = 0.35,
     tau0: float = 0.25,
+    tail_target: str = "jsd4",
+    beta_tail_fkl: float = 0.0,
+    tau0_fkl: float = 0.35,
+    beta_tail_jsd4: float = 0.0,
+    tau0_jsd4: float = 0.25,
     huber_delta: float = 1.0,
     lambda_margin: float = 0.20,
     margin_cap: float = 6.0,
@@ -257,7 +298,7 @@ def e20_loss_and_metrics(
     srkl_norm_denom = max((1.0 - float(alpha_skew)) ** 2, 1e-6)
     srkl_norm_tok = srkl_raw_tok / srkl_norm_denom
 
-    # 4. Off-policy vs On-policy base + symmetric Huber((4*JSD - tau0)_+, delta) tail
+    # 4. Off-policy vs On-policy base + flexible Huber tail penalty (`jsd4`, `fkl`, or `hybrid`)
     if is_on_policy is None:
         on_mask_b = torch.zeros((bsz,), dtype=torch.bool, device=device)
     else:
@@ -265,7 +306,22 @@ def e20_loss_and_metrics(
     base_off_tok = fkl_off_weight * fkl_tok + jsd4_off_weight * jsd4_tok
     base_on_tok = fkl_on_weight * fkl_tok + srkl_on_weight * srkl_norm_tok
     base_tok = torch.where(on_mask_b.view(bsz, 1), base_on_tok, base_off_tok)
-    tail_pen_tok = beta_tail * _huber_half(F.relu(jsd4_tok - tau0), huber_delta)
+    if tail_target == "jsd4":
+        tail_pen_tok = beta_tail * _huber_half(F.relu(jsd4_tok - tau0), huber_delta)
+    elif tail_target == "fkl":
+        b_fkl = beta_tail_fkl if beta_tail_fkl > 0.0 else beta_tail
+        tail_pen_tok = b_fkl * _huber_half(F.relu(fkl_tok - tau0_fkl), huber_delta)
+    elif tail_target == "hybrid":
+        if beta_tail_fkl <= 0.0 and beta_tail_jsd4 <= 0.0:
+            raise ValueError(
+                "tail_target='hybrid' requires beta_tail_fkl > 0 or beta_tail_jsd4 > 0 (got both <= 0.0)"
+            )
+        tail_pen_tok = (
+            beta_tail_fkl * _huber_half(F.relu(fkl_tok - tau0_fkl), huber_delta)
+            + beta_tail_jsd4 * _huber_half(F.relu(jsd4_tok - tau0_jsd4), huber_delta)
+        )
+    else:
+        raise ValueError(f"Unsupported tail_target: {tail_target!r} (expected 'jsd4', 'fkl', or 'hybrid')")
     per_tok_kl = base_tok + tail_pen_tok
 
     # 5. Scale-Invariant Top-2 Margin Hinge: exact d(margin_tok)/d(beta) == 0
@@ -368,7 +424,17 @@ def e20_loss_and_metrics(
         dom_idx = domain_ids.to(device=device, dtype=torch.long).view(bsz).clamp(0, floors_tbl.numel() - 1)
     floor_seq = floors_tbl[dom_idx]
 
-    diff_tgt = 1.0 - beta_seq
+    if beta_targets_by_domain is not None:
+        targets_tbl = _resolve_beta_targets_tensor(beta_targets_by_domain, device=device)
+        dom_idx_tgt = (
+            torch.zeros((bsz,), dtype=torch.long, device=device)
+            if domain_ids is None
+            else domain_ids.to(device=device, dtype=torch.long).view(bsz).clamp(0, targets_tbl.numel() - 1)
+        )
+        target_seq = targets_tbl[dom_idx_tgt]
+    else:
+        target_seq = torch.ones_like(beta_seq)
+    diff_tgt = target_seq - beta_seq
     abs_diff_tgt = diff_tgt.abs()
     h_tgt = torch.where(
         abs_diff_tgt <= delta_beta,
@@ -551,6 +617,26 @@ def build_stratified_batch_order(
     return out
 
 
+def sort_macro_batch_by_length(indices: Sequence[int], seq_lens: Sequence[int]) -> List[int]:
+    """Sort a macro-batch by descending `valid_len` so micro-batches pair matching lengths (e.g. 2048 with 2048)."""
+    return sorted((int(i) for i in indices), key=lambda idx: int(seq_lens[idx]), reverse=True)
+
+
+def compute_polyak_sweep_steps(
+    total_steps: int,
+    polyak_every: int = 0,
+    skip_polyak: bool = False,
+) -> set[int]:
+    """Compute step schedule for T2b Polyak sweeps (`polyak_every > 0` runs periodic + final; `0` keeps legacy half/final)."""
+    if skip_polyak or total_steps <= 0:
+        return set()
+    if polyak_every > 0:
+        steps = set(range(int(polyak_every), int(total_steps) + 1, int(polyak_every)))
+        steps.add(int(total_steps))
+        return steps
+    return {total_steps // 2, total_steps} if total_steps >= 4 else set()
+
+
 def check_e20_kill_gates(
     val_metrics: Mapping[str, Any],
     unsloth_val: Mapping[str, Any],
@@ -559,11 +645,12 @@ def check_e20_kill_gates(
     gguf_bytes: Optional[int] = None,
     output_norm_ratio: Optional[float] = None,
     beta_floors: Optional[Mapping[str, float]] = None,
+    beta_upper: float = 1.015,
 ) -> Tuple[bool, Dict[str, Any]]:
-    """Fail-closed evaluation of all 8 E20 Hard Kill Gates (G1..G8).
+    """Fail-closed evaluation of all 8 E20/E21 Hard Kill Gates (G1..G8).
 
     - G1..G6: All E19 strict val_128 KL & tail gates against Unsloth UD-IQ2_XXS.
-    - G7 (FIXED): Relative 5-domain beta_top10 gate `unsloth_beta_d - 0.002 <= beta_d <= 1.015`
+    - G7 (FIXED): Relative 5-domain beta_top10 gate `unsloth_beta_d - 0.002 <= beta_d <= beta_upper`
       for all 5 domains AND `0.998 <= output_norm_ratio <= 1.002`.
     - G8 (FIXED): Strictly `< 10,737,418,240 B`, `top1_matches == total`, `max_lp_diff < 0.05`,
       `smoke_res["total_loops"] == 0`, `smoke_res["total_truncs"] == 0`, and `smoke_res["pass"] is True`.
@@ -571,7 +658,7 @@ def check_e20_kill_gates(
     max_bytes = MAX_GGUF_BYTES
     max_lp_diff_limit = 0.05
     beta_margin = 0.002
-    beta_upper = 1.015
+    beta_upper_v = float(beta_upper)
     eps = 1e-12
 
     def _val(d: Mapping[str, Any], flat_key: str, chan: Optional[str] = None, sub_key: Optional[str] = None) -> Optional[float]:
@@ -708,7 +795,7 @@ def check_e20_kill_gates(
             _dom_ok(val_metrics, dom)
             and cand_b is not None
             and low is not None
-            and (low - eps) <= cand_b <= (beta_upper + eps)
+            and (low - eps) <= cand_b <= (beta_upper_v + eps)
         )
         if not dom_ok:
             all_beta_ok = False
@@ -717,7 +804,7 @@ def check_e20_kill_gates(
             "beta_top10": _r(cand_b, 5),
             "unsloth_beta_top10": _r(u_b, 5),
             "min_allowed": _r(low, 5),
-            "max_allowed": beta_upper,
+            "max_allowed": beta_upper_v,
         }
 
     norm_ratio_v = (
@@ -845,6 +932,7 @@ def _count_g1_g7_pass(
     unsloth_val: Mapping[str, Any],
     beta_floors: Optional[Mapping[str, float]] = None,
     output_norm_ratio: float = 1.0,
+    beta_upper: float = 1.015,
 ) -> int:
     _, rep = check_e20_kill_gates(
         val_metrics,
@@ -854,6 +942,7 @@ def _count_g1_g7_pass(
         gguf_bytes=None,
         output_norm_ratio=output_norm_ratio,
         beta_floors=beta_floors,
+        beta_upper=beta_upper,
     )
     return sum(1 for k in ("G1", "G2", "G3", "G4", "G5", "G6", "G7") if rep["gates"][k]["passed"])
 
@@ -865,17 +954,32 @@ def polyak_accepts_e20(
     beta_tol: float = 0.002,
     beta_max: float = 1.015,
     beta_floors: Optional[Mapping[str, float]] = None,
+    beta_upper: Optional[float] = None,
 ) -> Tuple[bool, str]:
-    """E20 relative-gated T2b Polyak acceptance check across composite, FW tails, all 5 domain betas, and G1..G7."""
+    """E20/E21 relative-gated T2b Polyak acceptance check across composite, FW tails, all 5 domain betas, and G1..G7."""
     eps = 1e-12
+    beta_lim = float(beta_upper) if beta_upper is not None else float(beta_max)
     if va_d.get("composite") is None or vb_d.get("composite") is None:
         return False, "missing_composite"
     if not (float(va_d["composite"]) < float(vb_d["composite"])):
         return False, f"composite_no_improve:{va_d['composite']}>={vb_d['composite']}"
-    for k in ("fw_kl", "fw_p99", "fw_max", "fw_margin"):
+    for k in ("fw_kl", "fw_p99", "fw_margin"):
         cv, uv = va_d.get(k), u_val128.get(k)
         if cv is None or uv is None or float(cv) > float(uv) + eps:
             return False, f"{k}_exceeds_unsloth:{cv}>{uv}"
+    # fw_max: accept if <= u_val128["fw_max"] OR strictly improves over vb_d["fw_max"] within max(u, vb)
+    cv_max, bv_max, uv_max = va_d.get("fw_max"), vb_d.get("fw_max"), u_val128.get("fw_max")
+    if cv_max is None or uv_max is None:
+        return False, f"fw_max_exceeds_unsloth:{cv_max}>{uv_max}"
+    cv_max_f, uv_max_f = float(cv_max), float(uv_max)
+    bv_max_f = float(bv_max) if bv_max is not None else None
+    fw_max_ok = (cv_max_f <= uv_max_f + eps) or (
+        bv_max_f is not None
+        and cv_max_f < bv_max_f - eps
+        and cv_max_f <= max(uv_max_f, bv_max_f) + eps
+    )
+    if not fw_max_ok:
+        return False, f"fw_max_exceeds_unsloth:{cv_max}>{uv_max}"
     cv_gt1 = va_d.get("fw_frac_gt1")
     if cv_gt1 is None and isinstance(va_d.get("channels"), Mapping):
         fw_ch = va_d["channels"].get("fineweb")
@@ -896,10 +1000,10 @@ def polyak_accepts_e20(
     for d in DOMAIN_ORDER:
         bd = _extract_domain_beta(va_d, d)
         lo = floors[d] - float(beta_tol)
-        if bd is None or not ((lo - eps) <= bd <= (float(beta_max) + eps)):
-            return False, f"beta_{d}_out_of_band:{bd} not in [{lo:.5f}, {beta_max:.3f}]"
-    g_after = _count_g1_g7_pass(va_d, u_val128, beta_floors=floors)
-    g_before = _count_g1_g7_pass(vb_d, u_val128, beta_floors=floors)
+        if bd is None or not ((lo - eps) <= bd <= (beta_lim + eps)):
+            return False, f"beta_{d}_out_of_band:{bd} not in [{lo:.5f}, {beta_lim:.3f}]"
+    g_after = _count_g1_g7_pass(va_d, u_val128, beta_floors=floors, beta_upper=beta_lim)
+    g_before = _count_g1_g7_pass(vb_d, u_val128, beta_floors=floors, beta_upper=beta_lim)
     if g_after < g_before:
         return False, f"g1_g7_regress:{g_after}<{g_before}"
     return True, "accept"
@@ -994,6 +1098,76 @@ def _resolve_onpolicy_pt(onpolicy_path: Path) -> Path:
     raise FileNotFoundError(f"Could not resolve on-policy target .pt file under {onpolicy_path} (found {[p.name for p in pts]})")
 
 
+def _resolve_longcot_pt(longcot_path: Path) -> Path:
+    if longcot_path.is_file():
+        return longcot_path
+    for cand in (
+        "longcot_targets.pt",
+        "teacher_train_longcot.pt",
+        "e21_longcot_targets.pt",
+    ):
+        p = longcot_path / cand
+        if p.exists():
+            return p
+    pts = sorted(longcot_path.glob("*.pt"))
+    if len(pts) == 1:
+        return pts[0]
+    raise FileNotFoundError(f"Could not resolve long-CoT target .pt file under {longcot_path} (found {[p.name for p in pts]})")
+
+
+def _resolve_val_long_pt(val_long_path: Path) -> Path:
+    if val_long_path.is_file():
+        return val_long_path
+    for cand in (
+        "val_long_2048.pt",
+        "teacher_val_long_2048.pt",
+        "e21_val_long_2048.pt",
+    ):
+        p = val_long_path / cand
+        if p.exists():
+            return p
+    pts = sorted(val_long_path.glob("*.pt"))
+    if len(pts) == 1:
+        return pts[0]
+    raise FileNotFoundError(f"Could not resolve val_long_2048 .pt file under {val_long_path} (found {[p.name for p in pts]})")
+
+
+def _parse_domain_filter(spec: Optional[Union[str, Sequence[Union[str, int]]]]) -> List[int]:
+    if spec is None:
+        return []
+    raw_items: List[Union[str, int]]
+    if isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            return []
+        raw_items = [tok.strip() for tok in s.split(",") if tok.strip()]
+    else:
+        raw_items = list(spec)
+    out: List[int] = []
+    seen: set[int] = set()
+    for item in raw_items:
+        if isinstance(item, bool):
+            raise ValueError(f"Invalid domain filter item: {item!r}")
+        if isinstance(item, int):
+            did = int(item)
+        else:
+            st = str(item).strip()
+            if not st:
+                continue
+            if st.lstrip("-").isdigit():
+                did = int(st)
+            elif st in DOMAIN_NAME_TO_ID:
+                did = DOMAIN_NAME_TO_ID[st]
+            else:
+                raise ValueError(f"Unknown domain name in --onpolicy-domains: {st!r} (valid: {list(DOMAIN_ORDER)})")
+        if did not in DOMAIN_ID_TO_NAME:
+            raise ValueError(f"Unknown domain id in --onpolicy-domains: {did} (valid: {sorted(DOMAIN_ID_TO_NAME.keys())})")
+        if did not in seen:
+            seen.add(did)
+            out.append(did)
+    return out
+
+
 def _normalize_dataset_dict(raw: Dict[str, torch.Tensor], default_on_policy: bool) -> Dict[str, Any]:
     ids = raw["input_ids"].to(dtype=torch.long)
     n_seq, seq_len = ids.shape
@@ -1013,6 +1187,14 @@ def _normalize_dataset_dict(raw: Dict[str, torch.Tensor], default_on_policy: boo
         vm = am[:, :-1] & am[:, 1:]
     elif "seq_lens" in raw and raw["seq_lens"] is not None:
         sl = raw["seq_lens"].to(dtype=torch.long).view(n_seq, 1)
+        pos = torch.arange(t_len, dtype=torch.long).view(1, t_len)
+        vm = pos < (sl - 1).clamp_min(0)
+    elif "valid_len" in raw and raw["valid_len"] is not None:
+        sl = raw["valid_len"].to(dtype=torch.long).view(n_seq, 1)
+        pos = torch.arange(t_len, dtype=torch.long).view(1, t_len)
+        vm = pos < (sl - 1).clamp_min(0)
+    elif "valid_lens" in raw and raw["valid_lens"] is not None:
+        sl = raw["valid_lens"].to(dtype=torch.long).view(n_seq, 1)
         pos = torch.arange(t_len, dtype=torch.long).view(1, t_len)
         vm = pos < (sl - 1).clamp_min(0)
     else:
@@ -1049,7 +1231,12 @@ def _normalize_dataset_dict(raw: Dict[str, torch.Tensor], default_on_policy: boo
     }
 
 
-def _pad_dataset_to_len(ds: Dict[str, Any], target_seq_len: int, target_k: int) -> Dict[str, Any]:
+def _pad_dataset_to_len(
+    ds: Dict[str, Any],
+    target_seq_len: int,
+    target_k: int,
+    target_k10: Optional[int] = None,
+) -> Dict[str, Any]:
     ids = ds["input_ids"]
     n_seq, cur_len = ids.shape
     cur_t = cur_len - 1
@@ -1069,8 +1256,12 @@ def _pad_dataset_to_len(ds: Dict[str, Any], target_seq_len: int, target_k: int) 
         top_idx = F.pad(top_idx, (0, pad_k), value=0)
         top_prob = F.pad(top_prob, (0, pad_k), value=0.0)
 
+    t10 = ds["top10_logits"]
+    if t10 is not None and target_k10 is not None and t10.shape[-1] > target_k10:
+        t10 = t10[..., :target_k10]
+
     if cur_len == target_seq_len:
-        return {**ds, "top_idx": top_idx, "top_prob": top_prob, "tail_prob": tail_prob}
+        return {**ds, "top_idx": top_idx, "top_prob": top_prob, "tail_prob": tail_prob, "top10_logits": t10}
 
     pad_t = tgt_t - cur_t
     assert pad_t > 0
@@ -1079,7 +1270,6 @@ def _pad_dataset_to_len(ds: Dict[str, Any], target_seq_len: int, target_k: int) 
     tp_p = F.pad(top_prob, (0, 0, 0, pad_t), value=0.0)
     tl_p = F.pad(tail_prob, (0, pad_t), value=1.0)
     vm_p = F.pad(ds["valid_mask"], (0, pad_t), value=False)
-    t10 = ds["top10_logits"]
     t10_p = F.pad(t10, (0, 0, 0, pad_t), value=0.0) if t10 is not None else None
     return {
         "input_ids": ids_p,
@@ -1096,43 +1286,379 @@ def _pad_dataset_to_len(ds: Dict[str, Any], target_seq_len: int, target_k: int) 
 def load_and_merge_e20_datasets(
     prep_dir: Union[str, Path],
     onpolicy_dir: Optional[Union[str, Path]] = None,
+    *,
+    onpolicy_domains: Optional[Union[str, Sequence[Union[str, int]]]] = None,
+    longcot_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Load `prep_v3_gpu` train targets and optionally merge variable-length `e20_onpolicy` targets with `valid_mask`."""
+    """Load `prep_v3_gpu` train targets and optionally merge domain-filtered `e20_onpolicy` and `longcot` (up to 2048) pools."""
     prep_path = Path(prep_dir)
     base_raw = torch.load(prep_path / "teacher_train_v3.pt", map_location="cpu", weights_only=True)
     ds_base = _normalize_dataset_dict(base_raw, default_on_policy=False)
     del base_raw
 
-    if not onpolicy_dir:
-        return ds_base
-    op_str = str(onpolicy_dir).strip()
-    if not op_str:
-        return ds_base
+    datasets: List[Dict[str, Any]] = [ds_base]
 
-    op_pt = _resolve_onpolicy_pt(Path(op_str))
-    op_raw = torch.load(op_pt, map_location="cpu", weights_only=True)
-    ds_op = _normalize_dataset_dict(op_raw, default_on_policy=True)
-    del op_raw
+    op_str = str(onpolicy_dir).strip() if onpolicy_dir else ""
+    if op_str:
+        op_pt = _resolve_onpolicy_pt(Path(op_str))
+        op_raw = torch.load(op_pt, map_location="cpu", weights_only=True)
+        ds_op = _normalize_dataset_dict(op_raw, default_on_policy=True)
+        del op_raw
 
-    tgt_len = max(int(ds_base["input_ids"].shape[1]), int(ds_op["input_ids"].shape[1]))
-    tgt_k = min(int(ds_base["top_idx"].shape[-1]), int(ds_op["top_idx"].shape[-1]))
-    ds_base = _pad_dataset_to_len(ds_base, tgt_len, tgt_k)
-    ds_op = _pad_dataset_to_len(ds_op, tgt_len, tgt_k)
+        req_dom_ids = _parse_domain_filter(onpolicy_domains)
+        if req_dom_ids:
+            kept_counts: Dict[str, int] = {}
+            for did in req_dom_ids:
+                cnt = int((ds_op["domain_ids"] == did).sum().item())
+                dname = DOMAIN_ID_TO_NAME[did]
+                if cnt == 0:
+                    raise RuntimeError(
+                        f"Requested on-policy domain {dname!r} (id={did}) has 0 sequences in {op_pt}!"
+                    )
+                kept_counts[dname] = cnt
+            keep_mask = torch.isin(ds_op["domain_ids"], torch.tensor(req_dom_ids, dtype=torch.long))
+            ds_op = {
+                "input_ids": ds_op["input_ids"][keep_mask],
+                "top_idx": ds_op["top_idx"][keep_mask],
+                "top_prob": ds_op["top_prob"][keep_mask],
+                "tail_prob": ds_op["tail_prob"][keep_mask],
+                "valid_mask": ds_op["valid_mask"][keep_mask],
+                "domain_ids": ds_op["domain_ids"][keep_mask],
+                "is_on_policy": ds_op["is_on_policy"][keep_mask],
+                "top10_logits": ds_op["top10_logits"][keep_mask] if ds_op["top10_logits"] is not None else None,
+            }
+            print(
+                f"[e20-data] Filtered on-policy targets ({op_pt.name}) by domains={list(kept_counts.keys())}: "
+                f"kept={int(keep_mask.sum().item())} counts={kept_counts}",
+                flush=True,
+            )
+        else:
+            kept_counts = {
+                DOMAIN_ID_TO_NAME[did]: int((ds_op["domain_ids"] == did).sum().item())
+                for did in sorted(DOMAIN_ID_TO_NAME.keys())
+                if int((ds_op["domain_ids"] == did).sum().item()) > 0
+            }
+            print(
+                f"[e20-data] Loaded on-policy targets ({op_pt.name}): "
+                f"n={int(ds_op['input_ids'].shape[0])} counts={kept_counts}",
+                flush=True,
+            )
+        datasets.append(ds_op)
 
-    has_t10 = (ds_base["top10_logits"] is not None) and (ds_op["top10_logits"] is not None)
+    lc_str = str(longcot_dir).strip() if longcot_dir else ""
+    if lc_str:
+        lc_pt = _resolve_longcot_pt(Path(lc_str))
+        lc_raw = torch.load(lc_pt, map_location="cpu", weights_only=True)
+        ds_lc = _normalize_dataset_dict(lc_raw, default_on_policy=False)
+        del lc_raw
+        # Strictly enforce off-policy BF16 teacher targets (`is_on_policy = False`)
+        ds_lc["is_on_policy"] = torch.zeros((ds_lc["input_ids"].shape[0],), dtype=torch.bool)
+        print(
+            f"[e20-data] Loaded long-CoT off-policy targets ({lc_pt.name}): "
+            f"n={int(ds_lc['input_ids'].shape[0])}, seq_len={int(ds_lc['input_ids'].shape[1])}",
+            flush=True,
+        )
+        datasets.append(ds_lc)
+
+    if len(datasets) == 1:
+        return datasets[0]
+
+    tgt_len = max(int(d["input_ids"].shape[1]) for d in datasets)
+    tgt_k = min(int(d["top_idx"].shape[-1]) for d in datasets)
+    has_t10 = all(d["top10_logits"] is not None for d in datasets)
+    tgt_k10 = min(int(d["top10_logits"].shape[-1]) for d in datasets) if has_t10 else None
+    padded = [_pad_dataset_to_len(d, tgt_len, tgt_k, target_k10=tgt_k10) for d in datasets]
+
     merged: Dict[str, Any] = {
-        "input_ids": torch.cat([ds_base["input_ids"], ds_op["input_ids"]], dim=0),
-        "top_idx": torch.cat([ds_base["top_idx"], ds_op["top_idx"]], dim=0),
-        "top_prob": torch.cat([ds_base["top_prob"], ds_op["top_prob"]], dim=0),
-        "tail_prob": torch.cat([ds_base["tail_prob"], ds_op["tail_prob"]], dim=0),
-        "valid_mask": torch.cat([ds_base["valid_mask"], ds_op["valid_mask"]], dim=0),
-        "domain_ids": torch.cat([ds_base["domain_ids"], ds_op["domain_ids"]], dim=0),
-        "is_on_policy": torch.cat([ds_base["is_on_policy"], ds_op["is_on_policy"]], dim=0),
+        "input_ids": torch.cat([d["input_ids"] for d in padded], dim=0),
+        "top_idx": torch.cat([d["top_idx"] for d in padded], dim=0),
+        "top_prob": torch.cat([d["top_prob"] for d in padded], dim=0),
+        "tail_prob": torch.cat([d["tail_prob"] for d in padded], dim=0),
+        "valid_mask": torch.cat([d["valid_mask"] for d in padded], dim=0),
+        "domain_ids": torch.cat([d["domain_ids"] for d in padded], dim=0),
+        "is_on_policy": torch.cat([d["is_on_policy"] for d in padded], dim=0),
         "top10_logits": (
-            torch.cat([ds_base["top10_logits"], ds_op["top10_logits"]], dim=0) if has_t10 else None
+            torch.cat([d["top10_logits"] for d in padded], dim=0) if has_t10 else None
         ),
     }
     return merged
+
+
+def _extract_harmony_exit_token_ids(gguf_path: Optional[Union[str, Path]]) -> List[int]:
+    if not gguf_path:
+        return []
+    p = Path(gguf_path)
+    if not p.is_file():
+        return []
+    try:
+        from nagi_quant.run_apex import _read_gguf_tokenizer_tokens
+        toks = _read_gguf_tokenizer_tokens(p)
+    except Exception:
+        return []
+    if not toks:
+        return []
+    targets = {"<|channel|>", "<|end|>", "<|return|>"}
+    return sorted(i for i, s in enumerate(toks) if s in targets)
+
+
+@torch.no_grad()
+def eval_val_long_2048(
+    model: nn.Module,
+    val_long_raw: Mapping[str, Any],
+    device: torch.device,
+    bs: int = 2,
+    exit_token_ids: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Deterministically evaluate a long-CoT `val_long_2048.pt` bundle.
+
+    Reports `ov_kl`, `tail_1024_2048_kl` (mean KL strictly over valid positions `t >= 1024`),
+    `beta_top10`, and `exit_prob_mean` (mean probability on `<|channel|>` / `<|end|>` / `<|return|>`
+    exit tokens when `exit_mask` or `exit_token_ids` are provided).
+    """
+    model.eval()
+    t_dict = (
+        val_long_raw["val"]
+        if (isinstance(val_long_raw.get("val"), Mapping) and "input_ids" in val_long_raw["val"])
+        else val_long_raw
+    )
+    ds = _normalize_dataset_dict(t_dict, default_on_policy=False)
+    ids_all = ds["input_ids"]
+    top_idx_all = ds["top_idx"]
+    top_prob_all = ds["top_prob"]
+    tail_prob_all = ds["tail_prob"]
+    vm_all = ds["valid_mask"]
+    top10_all = ds["top10_logits"]
+    n_seqs, seq_len = ids_all.shape
+    t_len = seq_len - 1
+
+    raw_exit_mask = t_dict.get("exit_mask") if isinstance(t_dict, Mapping) else None
+    if raw_exit_mask is None and isinstance(val_long_raw, Mapping):
+        raw_exit_mask = val_long_raw.get("exit_mask")
+    exit_mask_all: Optional[torch.Tensor] = None
+    if raw_exit_mask is not None:
+        em = raw_exit_mask.to(dtype=torch.bool)
+        if em.shape == (n_seqs, seq_len):
+            em = em[:, 1:]
+        assert em.shape == (n_seqs, t_len), f"exit_mask shape {em.shape} != {(n_seqs, t_len)}"
+        exit_mask_all = em
+
+    raw_prompt_len = t_dict.get("prompt_len") if isinstance(t_dict, Mapping) else None
+    if raw_prompt_len is None and isinstance(val_long_raw, Mapping):
+        raw_prompt_len = val_long_raw.get("prompt_len")
+    prompt_len_all: Optional[torch.Tensor] = None
+    if raw_prompt_len is not None:
+        pl_t = (
+            raw_prompt_len.to(dtype=torch.long)
+            if isinstance(raw_prompt_len, torch.Tensor)
+            else torch.tensor(list(raw_prompt_len), dtype=torch.long)
+        ).view(-1)
+        if pl_t.numel() == n_seqs:
+            prompt_len_all = pl_t
+
+    raw_exit_ids = exit_token_ids
+    if not raw_exit_ids:
+        for key in ("exit_token_ids", "exit_ids"):
+            cand = t_dict.get(key) if isinstance(t_dict, Mapping) else None
+            if cand is None and isinstance(val_long_raw, Mapping):
+                cand = val_long_raw.get(key)
+            if cand is not None:
+                vals = cand.tolist() if isinstance(cand, torch.Tensor) else list(cand)
+                if vals:
+                    raw_exit_ids = vals
+                    break
+    exit_ids_clean = sorted({int(t) for t in (raw_exit_ids or []) if int(t) >= 0})
+
+    ov_fkl_chunks: List[np.ndarray] = []
+    tail_kl_sum = 0.0
+    tail_kl_cnt = 0
+    cov_tot = 0.0
+    var_tot = 0.0
+    tail_cov_tot = 0.0
+    tail_var_tot = 0.0
+    exit_prob_sum = 0.0
+    exit_prob_cnt = 0
+    exit_all_valid_mass_sum = 0.0
+    exit_all_valid_cnt = 0
+
+    for pos in range(0, n_seqs, max(1, int(bs))):
+        end = min(n_seqs, pos + max(1, int(bs)))
+        vm_cpu = vm_all[pos:end]
+        any_valid_col = vm_cpu.any(dim=0)
+        if bool(any_valid_col.any().item()):
+            last_t = int(torch.nonzero(any_valid_col, as_tuple=False)[-1].item()) + 1
+        else:
+            continue
+
+        x = ids_all[pos:end, : last_t + 1].to(device, non_blocking=True)
+        z = model(x)[:, :-1, :].float()
+        vocab_size = int(z.shape[-1])
+        t_idx = top_idx_all[pos:end, :last_t].to(device, dtype=torch.long, non_blocking=True)
+        t_prob = top_prob_all[pos:end, :last_t].to(device, non_blocking=True).float()
+        t_tail = tail_prob_all[pos:end, :last_t].to(device, non_blocking=True).float()
+        vm_b = vm_cpu[:, :last_t].to(device, non_blocking=True)
+        t_top10 = top10_all[pos:end, :last_t].to(device, non_blocking=True) if top10_all is not None else None
+        next_tok = x[:, 1:]
+
+        lsm = F.log_softmax(z, dim=-1)
+        q_top_lp = torch.gather(lsm, dim=-1, index=t_idx)
+        q_top = torch.exp(q_top_lp)
+
+        p_all = torch.cat([t_prob.clamp_min(0.0), t_tail.clamp_min(0.0).unsqueeze(-1)], dim=-1).clamp_min(1e-12)
+        p_all = p_all / p_all.sum(dim=-1, keepdim=True)
+        log_p = torch.log(p_all)
+        s_top_sum = q_top.sum(dim=-1).clamp(0.0, 1.0 - 1e-7)
+        s_tail_lp = torch.log((1.0 - s_top_sum).clamp_min(1e-7))
+        log_q_fkl = torch.cat([q_top_lp, s_tail_lp.unsqueeze(-1)], dim=-1)
+        fkl_tok = (p_all * (log_p - log_q_fkl)).sum(dim=-1).clamp_min(0.0)
+
+        valid_fkl = fkl_tok[vm_b]
+        if valid_fkl.numel() > 0:
+            ov_fkl_chunks.append(valid_fkl.detach().cpu().numpy())
+
+        pos_idx = torch.arange(last_t, device=device).view(1, last_t)
+        tail_mask = vm_b & (pos_idx >= 1024)
+        if bool(tail_mask.any().item()):
+            tail_kl_sum += float(fkl_tok[tail_mask].sum().item())
+            tail_kl_cnt += int(tail_mask.sum().item())
+
+        cov_tok, var_tok = _beta_top10_cov_var_e20(z, t_idx, t_prob, top10_logits=t_top10)
+        vm_f = vm_b.float()
+        cov_tot += float((cov_tok * vm_f).sum().item())
+        var_tot += float((var_tok * vm_f).sum().item())
+        if bool(tail_mask.any().item()):
+            tm_f = tail_mask.float()
+            tail_cov_tot += float((cov_tok * tm_f).sum().item())
+            tail_var_tot += float((var_tok * tm_f).sum().item())
+
+        valid_exit_ids = [t for t in exit_ids_clean if t < vocab_size]
+        exit_ids_t = torch.tensor(valid_exit_ids, dtype=torch.long, device=device) if valid_exit_ids else None
+
+        if exit_mask_all is not None:
+            em_b = exit_mask_all[pos:end, :last_t].to(device, non_blocking=True) & vm_b
+            if bool(em_b.any().item()):
+                if exit_ids_t is not None and exit_ids_t.numel() > 0:
+                    p_ex = torch.exp(lsm.index_select(-1, exit_ids_t)).sum(dim=-1)
+                else:
+                    p_ex = torch.exp(torch.gather(lsm, dim=-1, index=next_tok.unsqueeze(-1)).squeeze(-1))
+                exit_prob_sum += float(p_ex[em_b].sum().item())
+                exit_prob_cnt += int(em_b.sum().item())
+        elif exit_ids_t is not None and exit_ids_t.numel() > 0:
+            if prompt_len_all is not None:
+                prompt_len_b = prompt_len_all[pos:end].to(device, non_blocking=True)
+                gen_mask = vm_b & (pos_idx >= (prompt_len_b.unsqueeze(1) - 1))
+            else:
+                gen_mask = vm_b
+            ex_pos = gen_mask & torch.isin(next_tok, exit_ids_t)
+            if bool(ex_pos.any().item()):
+                p_ex = torch.exp(torch.gather(lsm, dim=-1, index=next_tok.unsqueeze(-1)).squeeze(-1))
+                exit_prob_sum += float(p_ex[ex_pos].sum().item())
+                exit_prob_cnt += int(ex_pos.sum().item())
+            p_ex_mass = torch.exp(lsm.index_select(-1, exit_ids_t)).sum(dim=-1)
+            exit_all_valid_mass_sum += float(p_ex_mass[gen_mask].sum().item())
+            exit_all_valid_cnt += int(gen_mask.sum().item())
+
+    if ov_fkl_chunks:
+        arr = np.concatenate(ov_fkl_chunks)
+        ov_kl = round(float(np.mean(arr)), 6)
+        p50 = round(float(np.percentile(arr, 50)), 6)
+        p90 = round(float(np.percentile(arr, 90)), 6)
+        p99 = round(float(np.percentile(arr, 99)), 6)
+        mx = round(float(np.max(arr)), 4)
+        gt1 = round(float((arr > 1.0).mean()), 6)
+        n_valid_toks = int(arr.size)
+    else:
+        ov_kl = p50 = p90 = p99 = mx = gt1 = None
+        n_valid_toks = 0
+
+    if exit_prob_cnt > 0:
+        exit_prob_mean: Optional[float] = round(exit_prob_sum / exit_prob_cnt, 6)
+    elif exit_mask_all is None and exit_all_valid_cnt > 0:
+        exit_prob_mean = round(exit_all_valid_mass_sum / exit_all_valid_cnt, 6)
+    else:
+        exit_prob_mean = None
+
+    return {
+        "n_seqs": int(n_seqs),
+        "n_valid_tokens": n_valid_toks,
+        "ov_kl": ov_kl,
+        "p50": p50,
+        "p90": p90,
+        "p99": p99,
+        "max": mx,
+        "frac_gt1": gt1,
+        "tail_1024_2048_kl": round(tail_kl_sum / tail_kl_cnt, 6) if tail_kl_cnt > 0 else None,
+        "tail_1024_2048_tokens": int(tail_kl_cnt),
+        "beta_top10": round(cov_tot / var_tot, 6) if var_tot > 1e-12 else None,
+        "tail_1024_2048_beta_top10": round(tail_cov_tot / tail_var_tot, 6) if tail_var_tot > 1e-12 else None,
+        "exit_prob_mean": exit_prob_mean,
+        "exit_tokens_eval": int(exit_prob_cnt),
+    }
+
+
+def evaluate_gguf_on_val_sets(
+    gguf_path: Union[str, Path],
+    prep_dir: Union[str, Path],
+    val_long_dir: Optional[Union[str, Path]] = None,
+    bf16_dir: Optional[Union[str, Path]] = None,
+    device: str = "cuda",
+    *,
+    bs_val128: int = 4,
+    bs_val_long: int = 2,
+    alpha_skew: float = 0.10,
+    lambda_margin: float = 0.20,
+    margin_cap: float = 2.0,
+) -> Dict[str, Any]:
+    """Load a GGUF once into `MuseGlimmerGGUFModel` (eval mode) and evaluate `val_128` + optional `val_long_2048`."""
+    from nagi_quant.run_post_rco import MuseGlimmerGGUFModel
+    from nagi_quant.run_sprint import _eval_val128
+
+    gguf_p = Path(gguf_path)
+    prep_p = Path(prep_dir)
+    dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
+
+    vb = torch.load(prep_p / "teacher_val_128.pt", map_location="cpu", weights_only=True)
+    val_t, val_slices = vb["val"], vb["slices"]
+    ctrl_ids = sorted({int(t) for t in vb["ctrl_ids"] if int(t) >= 200000})
+
+    val_long_raw: Optional[Mapping[str, Any]] = None
+    if val_long_dir is not None and str(val_long_dir).strip():
+        vl_pt = _resolve_val_long_pt(Path(val_long_dir))
+        val_long_raw = torch.load(vl_pt, map_location="cpu", weights_only=True)
+
+    exit_ids = _extract_harmony_exit_token_ids(gguf_p)
+    if not exit_ids and bf16_dir is not None and str(bf16_dir).strip():
+        bp = Path(bf16_dir)
+        if bp.is_file():
+            exit_ids = _extract_harmony_exit_token_ids(bp)
+        elif bp.is_dir():
+            for cand in sorted(bp.glob("*.gguf")):
+                exit_ids = _extract_harmony_exit_token_ids(cand)
+                if exit_ids:
+                    break
+
+    model = MuseGlimmerGGUFModel(gguf_p, device=dev, trainable=False)
+    try:
+        val_128_res = _eval_val128(
+            model, val_t, val_slices, ctrl_ids, device=dev, bs=bs_val128,
+            alpha_skew=alpha_skew, lambda_margin=lambda_margin, margin_cap=margin_cap,
+        )
+        val_long_res = (
+            eval_val_long_2048(model, val_long_raw, device=dev, bs=bs_val_long, exit_token_ids=exit_ids)
+            if val_long_raw is not None
+            else None
+        )
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return {
+        "gguf_path": str(gguf_p),
+        "gguf_bytes": int(gguf_p.stat().st_size),
+        "val_128": val_128_res,
+        "val_long_2048": val_long_res,
+    }
 
 
 def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
@@ -1157,6 +1683,15 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     )
 
     t0 = time.time()
+    tail_target = str(getattr(args, "tail_target", "jsd4") or "jsd4")
+    beta_tail_fkl = float(getattr(args, "beta_tail_fkl", 0.0))
+    tau0_fkl = float(getattr(args, "tau0_fkl", 0.35))
+    beta_tail_jsd4 = float(getattr(args, "beta_tail_jsd4", 0.0))
+    tau0_jsd4 = float(getattr(args, "tau0_jsd4", 0.25))
+    if tail_target == "hybrid" and beta_tail_fkl <= 0.0 and beta_tail_jsd4 <= 0.0:
+        raise ValueError(
+            "tail_target='hybrid' requires beta_tail_fkl > 0 or beta_tail_jsd4 > 0 (got both <= 0.0)"
+        )
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -1179,12 +1714,50 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     beta_floors_dict = extract_beta_floors_from_val128(u_val128)
     beta_floors_t = _resolve_beta_floors_tensor(beta_floors_dict, device=device)
 
+    beta_target_offset = float(getattr(args, "beta_target_offset", -1.0))
+    beta_target_cap = float(getattr(args, "beta_target_cap", 0.986))
+    beta_targets_dict = compute_beta_targets_by_domain(
+        beta_floors_dict, offset=beta_target_offset, cap=beta_target_cap,
+    )
+    beta_targets_t = (
+        _resolve_beta_targets_tensor(beta_targets_dict, device=device)
+        if beta_targets_dict is not None
+        else None
+    )
+    beta_upper = float(getattr(args, "beta_upper", 1.015))
+
     onpolicy_dir = str(getattr(args, "onpolicy_dir", "") or "")
-    train_t = load_and_merge_e20_datasets(prep_dir, onpolicy_dir=onpolicy_dir or None)
+    onpolicy_domains = str(getattr(args, "onpolicy_domains", "") or "")
+    longcot_dir = str(getattr(args, "longcot_dir", "") or "")
+    val_long_dir = str(getattr(args, "val_long_dir", "") or "")
+    train_t = load_and_merge_e20_datasets(
+        prep_dir,
+        onpolicy_dir=onpolicy_dir or None,
+        onpolicy_domains=onpolicy_domains or None,
+        longcot_dir=longcot_dir or None,
+    )
+    op_mask_all = train_t["is_on_policy"]
+    op_dom_all = train_t["domain_ids"][op_mask_all]
+    onpolicy_kept_by_domain = {
+        dom: int((op_dom_all == DOMAIN_NAME_TO_ID[dom]).sum().item())
+        for dom in DOMAIN_ORDER
+        if int((op_dom_all == DOMAIN_NAME_TO_ID[dom]).sum().item()) > 0
+    }
+    vm_train_all = train_t["valid_mask"]
+    pos_grid_all = torch.arange(1, int(vm_train_all.shape[1]) + 1, dtype=torch.int32).unsqueeze(0)
+    seq_last_t: List[int] = (vm_train_all.to(torch.int32) * pos_grid_all).max(dim=1).values.tolist()
+    del pos_grid_all
+
     vb = torch.load(prep_dir / "teacher_val_128.pt", map_location="cpu", weights_only=True)
     val_t, val_slices = vb["val"], vb["slices"]
     ctrl_ids = sorted({int(t) for t in vb["ctrl_ids"] if int(t) >= 200000})
     ctrl_t = torch.tensor(ctrl_ids, dtype=torch.long, device=device)
+
+    val_long_raw: Optional[Mapping[str, Any]] = None
+    if val_long_dir.strip():
+        vl_pt = _resolve_val_long_pt(Path(val_long_dir.strip()))
+        val_long_raw = torch.load(vl_pt, map_location="cpu", weights_only=True)
+    exit_token_ids = _extract_harmony_exit_token_ids(src_gguf)
 
     val64_bundle: Optional[Dict[str, Any]] = None
     val64_dir = Path(getattr(args, "val64_dir", "") or "/results/sprint_jinja_prep_v2")
@@ -1214,10 +1787,17 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     grad_accum = int(getattr(args, "grad_accum", 8))
     micro_bs = int(getattr(args, "micro_bs", 2))
     eval_every = max(1, int(getattr(args, "eval_every", 30)))
-    sweep_seqs = int(getattr(args, "sweep_seqs", 32))
+    polyak_every = int(getattr(args, "polyak_every", 0))
+    raw_polyak_sw = getattr(args, "polyak_sweep_seqs", None)
+    sweep_seqs = int(raw_polyak_sw) if raw_polyak_sw is not None else int(getattr(args, "sweep_seqs", 32))
+    polyak_mults_str = str(getattr(args, "polyak_mults", "1.0,0.33,0.10") or "1.0,0.33,0.10")
+    polyak_mults = tuple(float(x.strip()) for x in polyak_mults_str.split(",") if x.strip())
+    assert polyak_mults and all(m > 0.0 for m in polyak_mults), f"Invalid --polyak-mults: {polyak_mults_str!r}"
     skip_polyak = bool(getattr(args, "skip_polyak", False))
     work_s = getattr(args, "work_s", None)
     deadline_ts = (t0 + float(work_s) - 60.0) if (work_s is not None and float(work_s) > 120.0) else None
+    post_loop_grace_s = 360.0 if val_long_raw is not None else 280.0
+    polyak_reserve_s = max(180.0, 2.0 * float(sweep_seqs))
     seed = int(getattr(args, "seed", 42))
     # Match Unsloth val_128 baseline protocol (margin_cap=2.0) when evaluating val_128 against u_val128!
     eval_margin_cap = 2.0
@@ -1245,11 +1825,13 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     n_train = int(train_t["input_ids"].shape[0])
     n_onpolicy = int(train_t["is_on_policy"].sum().item())
     print(
-        f"[e20-tail-opkl] Model={src_gguf.name} seqs={n_train} (onpolicy={n_onpolicy}, seq_len={train_t['input_ids'].shape[1]}) | "
+        f"[e20-tail-opkl] Model={src_gguf.name} seqs={n_train} (onpolicy={n_onpolicy} {onpolicy_kept_by_domain}, "
+        f"seq_len={train_t['input_ids'].shape[1]}) | "
         f"scales={part_meta['n_scale_params']} trainable_norms={part_meta['n_trainable_norms']} "
         f"frozen_qk_norms={part_meta['n_frozen_qk_norms']} frozen_out_norm={part_meta['n_frozen_output_norms']} "
         f"polyak_iq_sub={part_meta['n_polyak_iq_sub']} out_norm_ratio={out_norm_ratio:.6f} "
-        f"beta_floors={beta_floors_dict}",
+        f"tail={tail_target} beta_upper={beta_upper} beta_floors={beta_floors_dict} "
+        f"beta_targets={beta_targets_dict}",
         flush=True,
     )
 
@@ -1260,10 +1842,16 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
         model, val_t, val_slices, ctrl_ids, device=device, bs=4,
         alpha_skew=alpha_skew, lambda_margin=lambda_margin, margin_cap=eval_margin_cap,
     )
+    init_val_long: Optional[Dict[str, Any]] = None
+    if val_long_raw is not None:
+        init_val_long = eval_val_long_2048(
+            model, val_long_raw, device=device, bs=2, exit_token_ids=exit_token_ids,
+        )
+        print(f"[e20-tail-opkl] INIT val_long_2048: {init_val_long}", flush=True)
     _, init_gates = check_e20_kill_gates(
         init_val128, u_val128, verify_res=None, smoke_res=None,
         gguf_bytes=src_gguf.stat().st_size, output_norm_ratio=out_norm_ratio,
-        beta_floors=beta_floors_dict,
+        beta_floors=beta_floors_dict, beta_upper=beta_upper,
     )
     init_g1_g7 = sum(1 for k in ("G1", "G2", "G3", "G4", "G5", "G6", "G7") if init_gates["gates"][k]["passed"])
     print(
@@ -1341,6 +1929,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             input_ids=x,
             top10_logits=t10_b,
             beta_floors_by_domain=beta_floors_t,
+            beta_targets_by_domain=beta_targets_t,
             fkl_off_weight=fkl_off_weight,
             jsd4_off_weight=jsd4_off_weight,
             fkl_on_weight=fkl_on_weight,
@@ -1348,6 +1937,11 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             alpha_skew=alpha_skew,
             beta_tail=beta_tail,
             tau0=tau0,
+            tail_target=tail_target,
+            beta_tail_fkl=beta_tail_fkl,
+            tau0_fkl=tau0_fkl,
+            beta_tail_jsd4=beta_tail_jsd4,
+            tau0_jsd4=tau0_jsd4,
             huber_delta=huber_delta,
             lambda_margin=lambda_margin,
             margin_cap=margin_cap,
@@ -1399,6 +1993,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     def _polyak_val128_sweep(
         cur_step: int,
         vb_d: Optional[Dict[str, Any]] = None,
+        deadline_ts: Optional[float] = None,
     ) -> Tuple[int, Optional[Dict[str, Any]]]:
         if not iq_sub_mods:
             return 0, vb_d
@@ -1408,27 +2003,27 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
         handles = []
         for nm, mod in iq_sub_mods:
             mod.ls.requires_grad_(True)
-            buf = torch.zeros_like(mod.ls, dtype=torch.bfloat16)
+            buf = torch.zeros_like(mod.ls, dtype=torch.float32)
             g_acc[nm] = buf
 
             def _mk(b_t: torch.Tensor):
                 def _hk(param: torch.Tensor) -> None:
                     if param.grad is not None:
-                        b_t.add_(param.grad.to(torch.bfloat16))
+                        b_t.add_(param.grad.to(torch.float32))
                         param.grad = None
                 return _hk
 
             handles.append(mod.ls.register_post_accumulate_grad_hook(_mk(buf)))
 
-        sw_idxs = _next_batch(sweep_seqs)
+        sw_idxs = sort_macro_batch_by_length(_next_batch(sweep_seqs), seq_last_t)
         n_chunks = max(1, (len(sw_idxs) + micro_bs - 1) // micro_bs)
         loss_sw = 0.0
         for si in range(0, len(sw_idxs), micro_bs):
             bi = sw_idxs[si : si + micro_bs]
-            tot, _ = _forward_e20_batch(bi)
+            tot, m_sw = _forward_e20_batch(bi)
             (tot / n_chunks).backward()
             loss_sw += float(tot.item()) / n_chunks
-            del tot
+            del tot, m_sw
 
         for h in handles:
             h.remove()
@@ -1456,8 +2051,16 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
         )
         model.train()
 
+        stop_before_ts = (deadline_ts - post_loop_grace_s) if deadline_ts is not None else None
         best_trial: Optional[Tuple[float, float, float, int]] = None
-        for mult in (1.0, 0.33, 0.10):
+        for mult in polyak_mults:
+            if stop_before_ts is not None and time.time() >= stop_before_ts:
+                print(
+                    f"[e20-polyak] step={cur_step} DEADLINE BREAK before mult={mult} "
+                    f"(rem_to_deadline={deadline_ts - time.time():.1f}s <= grace={post_loop_grace_s:.1f}s)",
+                    flush=True,
+                )
+                break
             alpha_try = 0.25 * mult
             thr, _, _ = global_polyak_threshold(cands, loss_budget=alpha_try * loss_sw)
             if thr is None:
@@ -1509,7 +2112,9 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             alpha_skew=alpha_skew, lambda_margin=lambda_margin, margin_cap=eval_margin_cap,
         )
         model.train()
-        strict_ok, reason = polyak_accepts_e20(va_d, vb_d, u_val128, beta_floors=beta_floors_dict)
+        strict_ok, reason = polyak_accepts_e20(
+            va_d, vb_d, u_val128, beta_max=beta_upper, beta_floors=beta_floors_dict,
+        )
         if strict_ok:
             print(
                 f"[e20-polyak] step={cur_step} ACCEPTED flips={fl_best} alpha={alpha_best:.3f} "
@@ -1532,10 +2137,11 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     best_key = _rank_key(init_val128, init_gates)
     best_step = 0
     best_sub_flips = 0
+    best_val128: Dict[str, Any] = init_val128
     best_snap: Optional[Dict[str, torch.Tensor]] = _snap()
 
     def _maybe_update_best(cur_step: int, vm: Dict[str, Any], g_cur: Dict[str, Any], cur_flips: int) -> bool:
-        nonlocal best_key, best_step, best_sub_flips, best_snap
+        nonlocal best_key, best_step, best_sub_flips, best_val128, best_snap
         rk = _rank_key(vm, g_cur)
         if (
             rk > best_key
@@ -1545,6 +2151,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             best_key = rk
             best_step = cur_step
             best_sub_flips = cur_flips
+            best_val128 = vm
             best_snap = None
             gc.collect()
             best_snap = _snap()
@@ -1553,11 +2160,24 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
 
     history: List[Dict[str, Any]] = [{"step": 0, "val128": init_val128, "gates_passed": init_g1_g7}]
     total_sub_flips = 0
-    sweep_steps = set() if skip_polyak else ({total_steps // 2, total_steps} if total_steps >= 4 else set())
+    sweep_steps = compute_polyak_sweep_steps(total_steps, polyak_every=polyak_every, skip_polyak=skip_polyak)
     warmup_steps = min(8, max(1, total_steps // 12))
+    stopped_early_deadline = False
+    completed_steps = 0
 
     model.train()
     for step in range(1, total_steps + 1):
+        if deadline_ts is not None and time.time() >= deadline_ts - post_loop_grace_s:
+            stopped_early_deadline = True
+            print(
+                f"[e20-tail-opkl] DEADLINE GRACE TRIGGERED before step {step}/{total_steps} "
+                f"(elapsed={time.time() - t0:.1f}s, rem_to_deadline={deadline_ts - time.time():.1f}s, "
+                f"grace={post_loop_grace_s:.0f}s); "
+                f"breaking cleanly to restore best_snap (step={best_step}), export GGUF + verify_logits, and write summary.",
+                flush=True,
+            )
+            break
+
         if step <= warmup_steps:
             lr_mult = step / float(warmup_steps)
         else:
@@ -1569,7 +2189,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
         opt.param_groups[1]["lr"] = cur_lr_norm
         opt.zero_grad(set_to_none=True)
 
-        step_idxs = _next_batch(seqs_per_step)
+        step_idxs = sort_macro_batch_by_length(_next_batch(seqs_per_step), seq_last_t)
         n_mb = max(1, (len(step_idxs) + micro_bs - 1) // micro_bs)
         fkl_acc = jsd4_acc = srkl_acc = marg_acc = beta_acc = p99_acc = gt1_acc = copy_acc = 0.0
         for mb_s in range(0, len(step_idxs), micro_bs):
@@ -1632,6 +2252,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
         apply_decoupled_norm_prox_and_clamp(
             norm_params, init_norms, lr_norm=cur_lr_norm, wd_prox=wd_prox, max_rel_drift=max_rel_drift,
         )
+        completed_steps = step
 
         if step % eval_every == 0 or step == total_steps or step in sweep_steps:
             vb_d = _eval_val128(
@@ -1642,7 +2263,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             _, g_pre = check_e20_kill_gates(
                 vb_d, u_val128, verify_res=None, smoke_res=None,
                 gguf_bytes=src_gguf.stat().st_size, output_norm_ratio=out_norm_ratio,
-                beta_floors=beta_floors_dict,
+                beta_floors=beta_floors_dict, beta_upper=beta_upper,
             )
             g1_g7_pre = sum(1 for k in ("G1", "G2", "G3", "G4", "G5", "G6", "G7") if g_pre["gates"][k]["passed"])
             # Update best_snap from clean pre-sweep AdamW state BEFORE any Polyak sweep
@@ -1657,17 +2278,36 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             g_cur = g_pre
             g1_g7_cur = g1_g7_pre
             if step in sweep_steps:
-                nfl, va_d = _polyak_val128_sweep(step, vb_d=vb_d)
-                if nfl > 0 and va_d is not None:
-                    total_sub_flips += nfl
-                    vm = va_d
-                    _, g_cur = check_e20_kill_gates(
-                        vm, u_val128, verify_res=None, smoke_res=None,
-                        gguf_bytes=src_gguf.stat().st_size, output_norm_ratio=out_norm_ratio,
-                        beta_floors=beta_floors_dict,
+                if deadline_ts is not None and time.time() >= deadline_ts - (post_loop_grace_s + polyak_reserve_s):
+                    print(
+                        f"[e20-polyak] step={step} SKIPPED (deadline guard: rem_to_deadline={deadline_ts - time.time():.1f}s "
+                        f"< reserve={post_loop_grace_s + polyak_reserve_s:.1f}s)",
+                        flush=True,
                     )
-                    g1_g7_cur = sum(1 for k in ("G1", "G2", "G3", "G4", "G5", "G6", "G7") if g_cur["gates"][k]["passed"])
-                    _maybe_update_best(step, vm, g_cur, total_sub_flips)
+                else:
+                    vb_for_polyak = vb_d
+                    flips_base = total_sub_flips
+                    # Before running the final Polyak sweep, ALWAYS restore best_snap if best_step != step (respects 7/7-gate _rank_key)
+                    if step == total_steps and best_snap is not None and best_step != step:
+                        print(
+                            f"[e20-tail-opkl] Restoring best_snap (step={best_step}, comp={_fmt(best_val128['composite'])}; "
+                            f"step={step} comp={_fmt(vb_d['composite'])}) BEFORE final Polyak sweep",
+                            flush=True,
+                        )
+                        _restore(best_snap)
+                        vb_for_polyak = best_val128
+                        flips_base = best_sub_flips
+                    nfl, va_d = _polyak_val128_sweep(step, vb_d=vb_for_polyak, deadline_ts=deadline_ts)
+                    if nfl > 0 and va_d is not None:
+                        total_sub_flips = flips_base + nfl
+                        vm = va_d
+                        _, g_cur = check_e20_kill_gates(
+                            vm, u_val128, verify_res=None, smoke_res=None,
+                            gguf_bytes=src_gguf.stat().st_size, output_norm_ratio=out_norm_ratio,
+                            beta_floors=beta_floors_dict, beta_upper=beta_upper,
+                        )
+                        g1_g7_cur = sum(1 for k in ("G1", "G2", "G3", "G4", "G5", "G6", "G7") if g_cur["gates"][k]["passed"])
+                        _maybe_update_best(step, vm, g_cur, total_sub_flips)
 
             history.append({
                 "step": step,
@@ -1695,10 +2335,23 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
 
     assert best_snap is not None
     _restore(best_snap)
-    final_val128 = _eval_val128(
-        model, val_t, val_slices, ctrl_ids, device=device, bs=4,
-        alpha_skew=alpha_skew, lambda_margin=lambda_margin, margin_cap=eval_margin_cap,
-    )
+    if stopped_early_deadline and best_val128 is not None:
+        final_val128 = best_val128
+        print(
+            f"[e20-tail-opkl] Reusing best_val128 (step={best_step}) for final_val128 after deadline stop.",
+            flush=True,
+        )
+    else:
+        final_val128 = _eval_val128(
+            model, val_t, val_slices, ctrl_ids, device=device, bs=4,
+            alpha_skew=alpha_skew, lambda_margin=lambda_margin, margin_cap=eval_margin_cap,
+        )
+    final_val_long: Optional[Dict[str, Any]] = None
+    if val_long_raw is not None:
+        final_val_long = eval_val_long_2048(
+            model, val_long_raw, device=device, bs=2, exit_token_ids=exit_token_ids,
+        )
+        print(f"[e20-tail-opkl] FINAL val_long_2048: {final_val_long}", flush=True)
     final_val64: Optional[Dict[str, Any]] = None
     if val64_bundle is not None:
         final_val64 = _eval_4domain(
@@ -1708,6 +2361,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
 
     # Free ALL training state BEFORE streaming GGUF export (<0.6 GiB RAM)
     del best_snap, train_t, val_t, vb, val64_bundle, opt, scale_params, norm_params, init_norms, ctrl_t, beta_floors_t
+    del val_long_raw, beta_targets_t, op_mask_all, op_dom_all, vm_train_all, seq_last_t
     del _snap, _restore, _polyak_val128_sweep, _forward_e20_batch, _next_batch, _rank_key, _maybe_update_best
     gc.collect()
     if torch.cuda.is_available():
@@ -1769,16 +2423,25 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             "dst_bytes": dst_bytes,
             "dst_gib": round(dst_bytes / (1024**3), 5),
             "best_step": best_step,
+            "completed_steps": completed_steps,
+            "stopped_early_deadline": stopped_early_deadline,
             "best_sub_flips": best_sub_flips,
             "total_sub_flips": total_sub_flips,
             "output_norm_ratio": round(final_out_norm_ratio, 6),
             "onpolicy_dir": onpolicy_dir,
+            "onpolicy_domains": onpolicy_domains,
+            "onpolicy_kept_by_domain": onpolicy_kept_by_domain,
+            "longcot_dir": longcot_dir,
+            "val_long_dir": val_long_dir,
             "n_train_seqs": n_train,
             "n_onpolicy_seqs": n_onpolicy,
             "param_partition": {
                 k: v for k, v in part_meta.items() if not k.endswith("_names")
             },
             "beta_floors": beta_floors_dict,
+            "beta_targets_by_domain": (
+                {d: round(v, 6) for d, v in beta_targets_dict.items()} if beta_targets_dict is not None else None
+            ),
             "hyperparams": {
                 "steps": total_steps, "eval_every": eval_every, "grad_accum": grad_accum, "micro_bs": micro_bs,
                 "lr_scale": lr_scale, "lr_norm": lr_norm, "wd_prox": wd_prox,
@@ -1786,13 +2449,21 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
                 "fkl_off_weight": fkl_off_weight, "jsd4_off_weight": jsd4_off_weight,
                 "fkl_on_weight": fkl_on_weight, "srkl_on_weight": srkl_on_weight,
                 "alpha_skew": alpha_skew, "beta_tail": beta_tail, "tau0": tau0,
+                "tail_target": tail_target, "beta_tail_fkl": beta_tail_fkl, "tau0_fkl": tau0_fkl,
+                "beta_tail_jsd4": beta_tail_jsd4, "tau0_jsd4": tau0_jsd4,
                 "huber_delta": huber_delta, "lambda_margin": lambda_margin, "margin_cap": margin_cap,
                 "lambda_beta_tgt": lambda_beta_tgt, "lambda_beta_floor": lambda_beta_floor,
-                "delta_beta": delta_beta, "ctrl_weight": ctrl_weight, "seed": seed,
+                "beta_target_offset": beta_target_offset, "beta_target_cap": beta_target_cap,
+                "beta_upper": beta_upper,
+                "delta_beta": delta_beta, "ctrl_weight": ctrl_weight,
+                "polyak_every": polyak_every, "polyak_sweep_seqs": sweep_seqs,
+                "polyak_mults": list(polyak_mults), "seed": seed,
             },
             "init_val128": init_val128,
             "final_val128": final_val128,
             "unsloth_val128": u_val128,
+            "init_val_long_2048": init_val_long,
+            "final_val_long_2048": final_val_long,
             "final_val64": final_val64,
             "unsloth_val64": u_val64,
             "patch_stats": p_stats,
@@ -1808,6 +2479,19 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
     if smoke_skipped:
         smoke_res: Dict[str, Any] = {"skipped": True, "total_loops": None, "total_truncs": None, "pass": False}
         smoke_status = "skipped"
+    elif deadline_ts is not None and time.time() >= deadline_ts - 180.0:
+        smoke_res = {
+            "skipped": True,
+            "reason": "deadline",
+            "total_loops": None,
+            "total_truncs": None,
+            "pass": False,
+        }
+        smoke_status = "skipped_deadline"
+        print(
+            f"[e20-tail-opkl] SKIPPING E20 HARD SMOKE (deadline guard: rem_to_deadline={deadline_ts - time.time():.1f}s <= 180.0s)",
+            flush=True,
+        )
     else:
         pre_smoke_res: Dict[str, Any] = {
             "skipped": False, "status": "running", "total_loops": None, "total_truncs": None, "pass": False,
@@ -1820,6 +2504,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
             gguf_bytes=dst_bytes,
             output_norm_ratio=final_out_norm_ratio,
             beta_floors=beta_floors_dict,
+            beta_upper=beta_upper,
         )
         _write_json_atomic(
             summary_path,
@@ -1864,6 +2549,7 @@ def cmd_e20_tail_opkl(args: argparse.Namespace) -> None:
         gguf_bytes=dst_bytes,
         output_norm_ratio=final_out_norm_ratio,
         beta_floors=beta_floors_dict,
+        beta_upper=beta_upper,
     )
     summary = _build_summary(smoke_res, gates_pass, kill_gates, smoke_status=smoke_status)
     _write_json_atomic(summary_path, summary)
@@ -1881,6 +2567,9 @@ def register_e20_tail_opkl_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--out", "--out-dir", "--output-dir", dest="out", required=True)
     p.add_argument("--prep-dir", required=True)
     p.add_argument("--onpolicy-dir", default="")
+    p.add_argument("--onpolicy-domains", default="")
+    p.add_argument("--longcot-dir", default="")
+    p.add_argument("--val-long-dir", default="")
     p.add_argument("--src-gguf", "--stage2-gguf", dest="src_gguf", required=True)
     p.add_argument("--dst-name", default="Muse-Glimmer-1.5-30B-Nagi-E20-IQ2_XXS.gguf")
     p.add_argument("--out-gguf", default="")
@@ -1905,14 +2594,24 @@ def register_e20_tail_opkl_parser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--alpha-skew", type=float, default=0.10)
     p.add_argument("--beta-tail", type=float, default=0.35)
     p.add_argument("--tau0", type=float, default=0.25)
+    p.add_argument("--tail-target", choices=["jsd4", "fkl", "hybrid"], default="jsd4")
+    p.add_argument("--beta-tail-fkl", type=float, default=0.0)
+    p.add_argument("--tau0-fkl", type=float, default=0.35)
+    p.add_argument("--beta-tail-jsd4", type=float, default=0.0)
+    p.add_argument("--tau0-jsd4", type=float, default=0.25)
     p.add_argument("--huber-delta", type=float, default=1.0)
     p.add_argument("--lambda-margin", type=float, default=0.20)
     p.add_argument("--margin-cap", type=float, default=6.0)
     p.add_argument("--lambda-beta-tgt", type=float, default=6.0)
     p.add_argument("--lambda-beta-floor", type=float, default=16.0)
+    p.add_argument("--beta-target-offset", type=float, default=-1.0)
+    p.add_argument("--beta-target-cap", type=float, default=0.986)
+    p.add_argument("--beta-upper", type=float, default=1.015)
     p.add_argument("--delta-beta", type=float, default=0.025)
     p.add_argument("--ctrl-weight", type=float, default=2.5)
-    p.add_argument("--sweep-seqs", type=int, default=32)
+    p.add_argument("--polyak-every", type=int, default=0)
+    p.add_argument("--polyak-sweep-seqs", "--sweep-seqs", dest="polyak_sweep_seqs", type=int, default=32)
+    p.add_argument("--polyak-mults", default="1.0,0.33,0.10")
     p.add_argument("--smoke-parallel", type=int, default=64)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--work-s", type=int, default=2880)

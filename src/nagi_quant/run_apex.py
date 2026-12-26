@@ -1506,8 +1506,21 @@ def plan_e19_s1a_qtypes(
     return plan, info
 
 
-def _extract_tidx_qtype_and_nel(entry: Any) -> Tuple[int, int]:
-    """Normalize either a GGUF TensorInfo object or `(d0, d1, qtype_name)` / `(n_el, n_bytes, qtype_name)` tuple."""
+def _default_glimmer_tensor_nel(name: str) -> int:
+    """Default Muse-Glimmer-1.5-30B element count when caller passes a raw `dict[str, int]` qtype map."""
+    if ".attn_k." in name or ".attn_v." in name:
+        return 256 * 6656
+    if ".attn_q." in name or ".attn_output." in name or ".attn_gate." in name:
+        return 4096 * 6656
+    if ".ffn_gate." in name or ".ffn_up." in name or ".ffn_down." in name:
+        return 19968 * 6656
+    if name in ("token_embd.weight", "output.weight"):
+        return 202048 * 6656
+    raise ValueError(f"Cannot infer Muse-Glimmer element count for tensor {name!r}")
+
+
+def _extract_tidx_qtype_and_nel(entry: Any, name: str = "") -> Tuple[int, int]:
+    """Normalize a GGUF TensorInfo object, `(d0, d1, qtype)` / `(n_el, n_bytes, qtype)` tuple, or raw qtype id/name."""
     if isinstance(entry, tuple) and len(entry) == 3:
         a, b, q = entry
         qid = NAME_TO_QTYPE[q] if isinstance(q, str) else int(q)
@@ -1516,6 +1529,9 @@ def _extract_tidx_qtype_and_nel(entry: Any) -> Tuple[int, int]:
         if ia % bsz == 0 and (ia // bsz) * bbytes == ib:
             return qid, ia
         return qid, ia * ib
+    if isinstance(entry, (int, str)) and not isinstance(entry, bool):
+        qid = NAME_TO_QTYPE[entry] if isinstance(entry, str) else int(entry)
+        return qid, _default_glimmer_tensor_nel(name)
     raw_q = entry.qtype_id
     qid = NAME_TO_QTYPE[raw_q] if isinstance(raw_q, str) else int(raw_q)
     return qid, int(entry.n_elements)
@@ -1527,6 +1543,8 @@ def _plan_e20_surgical_qtypes(
     mode: str,
     donor_layers: Tuple[int, ...],
     kv_q4k_layers: Tuple[int, ...],
+    kv_q8_layers: Tuple[int, ...] = (),
+    allow_mid_swa_donors: bool = False,
     n_layer: int = 52,
     base_gguf_bytes: Optional[int] = 10_740_580_128,
     max_total_bytes: int = 10 * (1024**3),
@@ -1535,7 +1553,7 @@ def _plan_e20_surgical_qtypes(
     orig_q: Dict[str, int] = {}
     orig_nel: Dict[str, int] = {}
     for nm in lin_names:
-        qid, nel = _extract_tidx_qtype_and_nel(s2_tidx[nm])
+        qid, nel = _extract_tidx_qtype_and_nel(s2_tidx[nm], nm)
         orig_q[nm] = qid
         orig_nel[nm] = nel
     plan: Dict[str, int] = dict(orig_q)
@@ -1557,16 +1575,25 @@ def _plan_e20_surgical_qtypes(
             donor_names.append(nm)
 
     kv_upgrade_names: List[str] = []
+    kv_q8_names: List[str] = []
+    kv_q8_set = set(kv_q8_layers)
+    all_kv_layers: List[int] = list(kv_q4k_layers)
+    for il in kv_q8_layers:
+        if il not in all_kv_layers:
+            all_kv_layers.append(il)
     upgrade_cost = 0
-    for il in kv_q4k_layers:
+    for il in all_kv_layers:
         if il >= n_layer:
             continue
+        target_q = TYPE_Q8_0 if il in kv_q8_set else TYPE_Q4_K
         for proj in ("attn_k", "attn_v"):
             nm = f"blk.{il}.{proj}.weight"
-            if nm in plan and plan[nm] != TYPE_Q4_K:
-                upgrade_cost += _nbytes(nm, TYPE_Q4_K) - _nbytes(nm, plan[nm])
-                plan[nm] = TYPE_Q4_K
+            if nm in plan and plan[nm] != target_q:
+                upgrade_cost += _nbytes(nm, target_q) - _nbytes(nm, plan[nm])
+                plan[nm] = target_q
                 kv_upgrade_names.append(nm)
+                if target_q == TYPE_Q8_0:
+                    kv_q8_names.append(nm)
 
     changed_names = [nm for nm in lin_names if plan[nm] != orig_q[nm]]
     changed_layers = sorted({int(nm.split(".")[1]) for nm in changed_names if nm.startswith("blk.")})
@@ -1586,7 +1613,8 @@ def _plan_e20_surgical_qtypes(
     assert n_ffn_changed == 0, f"{mode} must have 0 FFN changes, got {n_ffn_changed}"
     assert n_attn_output_changed == 0, f"{mode} must have 0 attn_output changes, got {n_attn_output_changed}"
     assert n_nope_attn_q_changed == 0, f"{mode} must have 0 Global NoPE attn_q changes, got {n_nope_attn_q_changed}"
-    assert n_protected_donors == 0, f"{mode} must not downgrade L16-19/L24-27, got {n_protected_donors}"
+    if not allow_mid_swa_donors:
+        assert n_protected_donors == 0, f"{mode} must not downgrade L16-19/L24-27, got {n_protected_donors}"
     if "output.weight" in plan:
         assert plan["output.weight"] == orig_q["output.weight"], f"{mode} must not change output.weight"
 
@@ -1607,7 +1635,7 @@ def _plan_e20_surgical_qtypes(
         "n_q4k_to_iq4xs": len(donor_names),
         "kv_upgrades": kv_upgrade_names,
         "n_kv_upgraded": len(kv_upgrade_names),
-        "kv_q8_tensors": [],
+        "kv_q8_tensors": kv_q8_names,
         "changed_tensors": changed_names,
         "n_changed": len(changed_names),
         "n_untouched": len(lin_names) - len(changed_names),
@@ -1669,6 +1697,59 @@ def plan_e20_a1_minimal_qtypes(
         mode="e20_a1_minimal",
         donor_layers=(45, 38, 44, 30),
         kv_q4k_layers=(),
+        n_layer=n_layer,
+        base_gguf_bytes=base_gguf_bytes,
+        max_total_bytes=max_total_bytes,
+    )
+
+
+def plan_e21_s2_zeronope_l23_qtypes(
+    s2_tidx: Mapping[str, Any],
+    n_layer: int = 52,
+    base_gguf_bytes: Optional[int] = 10_740_580_128,
+    max_total_bytes: int = 10 * (1024**3),
+) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    """Exact E21 Plan S2-ZeroNoPE+L23 (< 10.0000 GiB): 12 late SWA attn_q donors, 20 Q4_K K/V upgrades (+L23 NoPE).
+
+    - Donors (12 late SWA-only attn_q `Q4_K -> IQ4_XS`): L28,29,30,32,33,34,36,37,38,44,45,46 (-10,223,616 B).
+      ZERO Global NoPE donors.
+    - Upgrades (20 K/V -> `Q4_K`): L0,1,2,3 (8 `IQ2_S->Q4_K`: +3,301,376 B) +
+      L4,5,7,11,15,23 (12 `IQ3_XXS->Q4_K`: +3,674,112 B).
+    - Net delta: -3,248,128 B -> exact 10,737,332,000 B = 9.999920 GiB (+86,240 B margin under 10 GiB).
+    """
+    return _plan_e20_surgical_qtypes(
+        s2_tidx,
+        mode="e21_s2_zeronope_l23",
+        donor_layers=(28, 29, 30, 32, 33, 34, 36, 37, 38, 44, 45, 46),
+        kv_q4k_layers=(0, 1, 2, 3, 4, 5, 7, 11, 15, 23),
+        n_layer=n_layer,
+        base_gguf_bytes=base_gguf_bytes,
+        max_total_bytes=max_total_bytes,
+    )
+
+
+def plan_e21_s2_18swa_allnope_l3q8_qtypes(
+    s2_tidx: Mapping[str, Any],
+    n_layer: int = 52,
+    base_gguf_bytes: Optional[int] = 10_740_580_128,
+    max_total_bytes: int = 10 * (1024**3),
+) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    """Exact E21 Plan S2-18SWA-AllNoPE-L3Q8 (< 10.0000 GiB): ALL 18 SWA attn_q donors, 30 K/V upgrades (ALL 13/13 Global NoPE >= Q4_K, L3=Q8_0).
+
+    - Donors (18 SWA-only attn_q `Q4_K -> IQ4_XS`): L16,17,18,24,25,26,28,29,30,32,33,34,36,37,38,44,45,46 (-15,335,424 B).
+      ZERO Global NoPE donors, ZERO `attn_output` donors, ZERO FFN changes.
+    - Upgrades (30 K/V):
+      * 28 -> `Q4_K`: L0,1,2 (6 `IQ2_S->Q4_K`: +2,476,032 B) + L4,5,6,7,8,9,11,15,23,43,51 (22 `IQ3_XXS->Q4_K`: +6,735,872 B).
+      * 2 -> `Q8_0`: L3 (2 `IQ2_S->Q8_0`: +2,529,280 B).
+    - Net delta: -3,594,240 B -> exact 10,736,985,888 B = 9.999597 GiB (+432,352 B margin under 10 GiB).
+    """
+    return _plan_e20_surgical_qtypes(
+        s2_tidx,
+        mode="e21_s2_18swa_allnope_l3q8",
+        donor_layers=(16, 17, 18, 24, 25, 26, 28, 29, 30, 32, 33, 34, 36, 37, 38, 44, 45, 46),
+        kv_q4k_layers=(0, 1, 2, 4, 5, 6, 7, 8, 9, 11, 15, 23, 43, 51),
+        kv_q8_layers=(3,),
+        allow_mid_swa_donors=True,
         n_layer=n_layer,
         base_gguf_bytes=base_gguf_bytes,
         max_total_bytes=max_total_bytes,
@@ -4708,8 +4789,9 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
     prep_dir = Path(args.prep_dir)
     stage2_gguf = Path(args.stage2_gguf)
     plan_name = str(getattr(args, "plan", "s2_zeronope") or "s2_zeronope")
-    if plan_name not in ("s2_zeronope", "a1_minimal"):
-        raise ValueError(f"Unsupported E20 Stage 2 plan: {plan_name!r} (expected 's2_zeronope' or 'a1_minimal')")
+    valid_plans = ("a1_minimal", "s2_zeronope", "s2_zeronope_l23", "s2_18swa_allnope_l3q8")
+    if plan_name not in valid_plans:
+        raise ValueError(f"Unsupported E20/E21 Stage 2 plan: {plan_name!r} (expected one of {valid_plans})")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     prep_meta: Dict[str, Any] = {}
@@ -4764,6 +4846,8 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
     shrinkage_eta = float(getattr(args, "shrinkage_eta", 0.28))
     cdq_passes = int(getattr(args, "cdq_passes", 2))
     enable_vo_gauge = bool(getattr(args, "enable_vo_gauge", False))
+    vo_gauge_layers_str = str(getattr(args, "vo_gauge_layers", "0,1,2,3") or "0,1,2,3")
+    vo_gauge_layers = frozenset(int(x.strip()) for x in vo_gauge_layers_str.split(",") if x.strip())
     skip_verify = bool(getattr(args, "skip_verify", False))
     fw_frac = float(getattr(args, "fw_frac", 0.55))
     max_total_bytes = 10_737_418_240
@@ -4773,12 +4857,20 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
         target_qtypes, qplan_info = plan_e20_s2_zeronope_qtypes(
             s2_tidx, n_layer=n_layer, base_gguf_bytes=base_bytes, max_total_bytes=max_total_bytes,
         )
+    elif plan_name == "s2_zeronope_l23":
+        target_qtypes, qplan_info = plan_e21_s2_zeronope_l23_qtypes(
+            s2_tidx, n_layer=n_layer, base_gguf_bytes=base_bytes, max_total_bytes=max_total_bytes,
+        )
+    elif plan_name == "s2_18swa_allnope_l3q8":
+        target_qtypes, qplan_info = plan_e21_s2_18swa_allnope_l3q8_qtypes(
+            s2_tidx, n_layer=n_layer, base_gguf_bytes=base_bytes, max_total_bytes=max_total_bytes,
+        )
     else:
         target_qtypes, qplan_info = plan_e20_a1_minimal_qtypes(
             s2_tidx, n_layer=n_layer, base_gguf_bytes=base_bytes, max_total_bytes=max_total_bytes,
         )
     assert int(qplan_info["projected_total_bytes"]) <= max_total_bytes, (
-        f"E20 {plan_name} projected bytes {qplan_info['projected_total_bytes']} > {max_total_bytes}"
+        f"E20/E21 {plan_name} projected bytes {qplan_info['projected_total_bytes']} > {max_total_bytes}"
     )
     changed_set = set(qplan_info["changed_tensors"])
     changed_layers = set(qplan_info["changed_layers"])
@@ -4786,8 +4878,10 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
     max_changed_layer = max(changed_layers) if changed_layers else -1
     vo_gauge_protected_layers = frozenset({16, 17, 18, 19, 24, 25, 26, 27})
     print(
-        f"[e20-s2] plan={plan_name} prep={prep_mode} eta={shrinkage_eta} cdq_passes={cdq_passes} | "
-        f"changed={qplan_info['n_changed']} (donors={qplan_info['n_donors']}, kv={qplan_info['n_kv_upgraded']}), "
+        f"[e20-s2] plan={plan_name} prep={prep_mode} eta={shrinkage_eta} cdq_passes={cdq_passes} "
+        f"vo_gauge={enable_vo_gauge}({sorted(vo_gauge_layers)}) | "
+        f"changed={qplan_info['n_changed']} (donors={qplan_info['n_donors']}, kv={qplan_info['n_kv_upgraded']}, "
+        f"q8={len(qplan_info.get('kv_q8_tensors', []))}), "
         f"untouched={qplan_info['n_untouched']}, projected={qplan_info['projected_total_bytes']} B "
         f"(margin={qplan_info['margin_bytes']} B)",
         flush=True,
@@ -4880,6 +4974,8 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
         layer_logs: List[Dict[str, Any]] = []
         n_vo_gauge_probed = 0
         n_vo_gauge_accepted = 0
+        vo_gauge_accepted_layers: List[int] = []
+        vo_gauge_rejected_layers: List[int] = []
         n_cdq_improved = 0
         n_cdq_rejected = 0
 
@@ -5033,17 +5129,34 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
                 vo_log: Optional[Dict[str, Any]] = None
                 if (
                     enable_vo_gauge
+                    and il in vo_gauge_layers
                     and il in kv_upgrade_layers
                     and il not in vo_gauge_protected_layers
                     and wo_s2_qid in SUPPORTED_LDLQ_QTYPES
                 ):
                     n_vo_gauge_probed += 1
                     d_o = n_head * head_dim
-                    H_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
-                    for s in range(0, n_cal, bs_prop):
-                        oq_s = _attn_pre_o(X_q[s : s + bs_prop], attn_norm_s2, q_norm_s2, k_norm_s2, wq_win, wk_win, wv_win, wg_win).reshape(-1, d_o).float()
-                        H_o.addmm_(oq_s.T, oq_s)
-                    H_o.div_(float(n_cal * seq_len))
+                    if 0 < cal_fw_end < n_cal:
+                        Ho_fw = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
+                        for s in range(0, cal_fw_end, bs_prop):
+                            s1 = min(cal_fw_end, s + bs_prop)
+                            oq_s = _attn_pre_o(X_q[s:s1], attn_norm_s2, q_norm_s2, k_norm_s2, wq_win, wk_win, wv_win, wg_win).reshape(-1, d_o).float()
+                            Ho_fw.addmm_(oq_s.T, oq_s)
+                        Ho_fw.div_(float(cal_fw_end * seq_len))
+                        Ho_hm = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
+                        for s in range(cal_fw_end, n_cal, bs_prop):
+                            s1 = min(n_cal, s + bs_prop)
+                            oq_s = _attn_pre_o(X_q[s:s1], attn_norm_s2, q_norm_s2, k_norm_s2, wq_win, wk_win, wv_win, wg_win).reshape(-1, d_o).float()
+                            Ho_hm.addmm_(oq_s.T, oq_s)
+                        Ho_hm.div_(float((n_cal - cal_fw_end) * seq_len))
+                        H_o = _balance_h_inplace(Ho_fw, Ho_hm, w_fw_tgt=fw_frac)
+                        del Ho_hm
+                    else:
+                        H_o = torch.zeros((d_o, d_o), device=device, dtype=torch.float32)
+                        for s in range(0, n_cal, bs_prop):
+                            oq_s = _attn_pre_o(X_q[s : s + bs_prop], attn_norm_s2, q_norm_s2, k_norm_s2, wq_win, wk_win, wv_win, wg_win).reshape(-1, d_o).float()
+                            H_o.addmm_(oq_s.T, oq_s)
+                        H_o.div_(float(n_cal * seq_len))
                     ov_bf = torch.cat([
                         _attn_pre_o(Xv_bf[s : s + 4], attn_norm_bf, q_norm_bf, k_norm_bf, wq_bf, wk_bf, wv_bf, wg_bf)
                         for s in range(0, n_val, 4)
@@ -5078,17 +5191,50 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
                     ], dim=0)
                     y_att_g = _rms_norm(F.linear(ov_g, wo_g_q.to(torch.bfloat16)), post_attn_norm_s2, post_norm_eps)
                     g_att_m = eval_output_mse_domains(y_att_g, y_att_bf, n_val_fw, tail_k=5)
+                    if cdq_passes > 0 and (wv_qid in CDQUANT_SUPPORTED_QTYPES or wo_s2_qid in CDQUANT_SUPPORTED_QTYPES):
+                        wv_c_rb, wv_c_q = (
+                            cdquant_refine_ggml(
+                                wv_g_bf, wv_g_q, wv_g_rb, H_attn, None, wv_qid, n_passes=cdq_passes,
+                                alpha_asym=0.0, damp_frac=0.01, shrinkage_eta=shrinkage_eta,
+                            )
+                            if wv_qid in CDQUANT_SUPPORTED_QTYPES else (wv_g_rb, wv_g_q)
+                        )
+                        wo_c_rb, wo_c_q = (
+                            cdquant_refine_ggml(
+                                wo_g_bf, wo_g_q, wo_g_rb, H_o_g, None, wo_s2_qid, n_passes=cdq_passes,
+                                alpha_asym=0.0, damp_frac=0.01, shrinkage_eta=shrinkage_eta,
+                            )
+                            if wo_s2_qid in CDQUANT_SUPPORTED_QTYPES else (wo_g_rb, wo_g_q)
+                        )
+                        ov_gc = torch.cat([
+                            _attn_pre_o(Xv_q[s : s + 4], attn_norm_s2, q_norm_s2, k_norm_s2, wq_win, wk_win, wv_c_q.to(torch.bfloat16), wg_win)
+                            for s in range(0, n_val, 4)
+                        ], dim=0)
+                        y_att_gc = _rms_norm(F.linear(ov_gc, wo_c_q.to(torch.bfloat16)), post_attn_norm_s2, post_norm_eps)
+                        gc_att_m = eval_output_mse_domains(y_att_gc, y_att_bf, n_val_fw, tail_k=5)
+                        if all(gc_att_m[k] < g_att_m[k] for k in range(4)):
+                            wv_g_rb, wv_g_q = wv_c_rb, wv_c_q
+                            wo_g_rb, wo_g_q = wo_c_rb, wo_c_q
+                            g_att_m = gc_att_m
+                        del ov_gc, y_att_gc, wv_c_q, wo_c_q
+                    # Fail-closed across ALL 4 MSE channels: (overall, fw, hm, fw_top5)
                     vo_accepted = all(g_att_m[k] < base_att_m[k] for k in range(4))
                     if vo_accepted:
                         n_vo_gauge_accepted += 1
+                        vo_gauge_accepted_layers.append(il)
                         wv_win = wv_g_q.to(torch.bfloat16)
                         wo_win = wo_g_q.to(torch.bfloat16)
                         patched_tensors[wv_nm] = (wv_qid, wv_g_rb)
                         patched_tensors[wo_nm] = (wo_s2_qid, wo_g_rb)
+                    else:
+                        vo_gauge_rejected_layers.append(il)
                     vo_log = {
                         "accepted": vo_accepted,
+                        "channels": ["overall", "fw", "hm", "fw_top5"],
                         "base": [round(x, 6) for x in base_att_m],
                         "gauged": [round(x, 6) for x in g_att_m],
+                        "s_min": round(float(s_kv.min().item()), 4),
+                        "s_max": round(float(s_kv.max().item()), 4),
                     }
                     del H_o, H_o_g, ov_bf, ov_base, ov_g, y_att_bf, y_att_base, y_att_g, wv_g_bf, wo_g_bf, wv_g_q, wo_g_q
 
@@ -5098,7 +5244,8 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
                     + ", ".join(
                         f"{nm.split('.')[-2]}:{m['qtype']}(fw={m['fw_mse']:.4f},hm={m['hm_mse']:.4f},wo={m['wo_mse']:.4f},cdq={m['cdq_reason']})"
                         for nm, m in t_metrics.items()
-                    ),
+                    )
+                    + (f" | vo_gauge={'ACCEPT' if vo_log['accepted'] else 'REJECT'}" if vo_log is not None else ""),
                     flush=True,
                 )
                 del H_attn, pc_256, pc_32, hv_bf, hv_q
@@ -5158,18 +5305,21 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
         f"E20 {plan_name} pre-write total bytes {prewrite_expected_bytes} > {max_total_bytes} (10.0000 GiB)!"
     )
 
-    default_dst = (
-        "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e20-s2.gguf"
-        if plan_name == "s2_zeronope"
-        else "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e20-a1.gguf"
-    )
+    default_dst_map = {
+        "s2_zeronope": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e20-s2.gguf",
+        "a1_minimal": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e20-a1.gguf",
+        "s2_zeronope_l23": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e21-l23.gguf",
+        "s2_18swa_allnope_l3q8": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS-e21-18swa.gguf",
+    }
+    default_dst = default_dst_map[plan_name]
     dst_name = str(getattr(args, "dst_name", "") or default_dst)
     dst_gguf = out_dir / dst_name
     p_stats = assemble_mixed_gguf(stage2_gguf, dst_gguf, patched_tensors, patch_file_type=19)
-    assert int(p_stats["bytes"]) <= max_total_bytes, f"E20 {plan_name} GGUF exceeded 10.0000 GiB: {p_stats}"
+    assert int(p_stats["bytes"]) <= max_total_bytes, f"E20/E21 {plan_name} GGUF exceeded 10.0000 GiB: {p_stats}"
     print(
         f"[e20-s2] Assembled {dst_gguf.name}: {p_stats} (patched={len(patched_tensors)}, "
-        f"cdq_acc={n_cdq_improved}, cdq_rej={n_cdq_rejected}, vo_gauge={n_vo_gauge_accepted}/{n_vo_gauge_probed})",
+        f"cdq_acc={n_cdq_improved}, cdq_rej={n_cdq_rejected}, "
+        f"vo_gauge={n_vo_gauge_accepted}/{n_vo_gauge_probed} acc={vo_gauge_accepted_layers} rej={vo_gauge_rejected_layers})",
         flush=True,
     )
 
@@ -5195,8 +5345,11 @@ def cmd_e20_surgical_s2(args: argparse.Namespace) -> None:
         "shrinkage_eta": shrinkage_eta,
         "cdq_passes": cdq_passes,
         "enable_vo_gauge": enable_vo_gauge,
+        "vo_gauge_layers": sorted(vo_gauge_layers),
         "vo_gauge_probed": n_vo_gauge_probed,
         "vo_gauge_accepted": n_vo_gauge_accepted,
+        "vo_gauge_accepted_layers": sorted(vo_gauge_accepted_layers),
+        "vo_gauge_rejected_layers": sorted(vo_gauge_rejected_layers),
         "cdq_improved": n_cdq_improved,
         "cdq_rejected": n_cdq_rejected,
         "prewrite_expected_bytes": prewrite_expected_bytes,
@@ -5685,12 +5838,17 @@ def main() -> None:
     p_e20.add_argument("--prep-dir", required=True)
     p_e20.add_argument("--bf16-gguf", default="")
     p_e20.add_argument("--stage2-gguf", required=True)
-    p_e20.add_argument("--plan", choices=["s2_zeronope", "a1_minimal"], default="s2_zeronope")
+    p_e20.add_argument(
+        "--plan",
+        choices=["a1_minimal", "s2_zeronope", "s2_zeronope_l23", "s2_18swa_allnope_l3q8"],
+        default="s2_zeronope",
+    )
     p_e20.add_argument("--dst-name", default="")
     p_e20.add_argument("--n-cal", type=int, default=1024)
     p_e20.add_argument("--shrinkage-eta", type=float, default=0.28)
     p_e20.add_argument("--cdq-passes", type=int, default=2)
     p_e20.add_argument("--enable-vo-gauge", action=argparse.BooleanOptionalAction, default=False)
+    p_e20.add_argument("--vo-gauge-layers", default="0,1,2,3")
     p_e20.add_argument("--skip-verify", action="store_true", default=False)
     p_e20.add_argument("--fw-frac", type=float, default=0.55)
     p_e20.add_argument("--cache", default="/results/cache")

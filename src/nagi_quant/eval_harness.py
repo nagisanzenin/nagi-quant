@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import gzip
 import json
+import os
 import re
+import uuid
 from collections import Counter
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import jsonschema
@@ -878,3 +883,479 @@ def evaluate_gate1b_verdict(
         "token_inflation_ratio": token_inflation_ratio,
         "infinite_loop_rate": infinite_loop_rate,
     }
+
+
+def merge_pooled_eval_v2_receipts(
+    receipt_dirs: Sequence[Union[str, Path]],
+    out_dir: Optional[Union[str, Path]] = None,
+    *,
+    cache_dir: Optional[Union[str, Path]] = None,
+    benches: Optional[Mapping[str, Any]] = None,
+    expected_samples: int = 5,
+    strict_coverage: bool = True,
+    grade_he: bool = True,
+) -> Dict[str, Any]:
+    """Merge disjoint `pooled_eval_v2` receipts (e.g. n=3 + extra n=2 -> n=5) and grade via exact v2 + 3-channel audit."""
+    import numpy as np
+    from nagi_quant.run_post_rco import (
+        _extract_mc_letter,
+        _extract_mc_letter_v2,
+        _grade_humaneval_one,
+        _load_eval_benchmarks,
+    )
+
+    if not receipt_dirs:
+        raise ValueError("receipt_dirs must be a non-empty sequence of receipt directories or .jsonl.gz files")
+    k_exp = max(1, int(expected_samples))
+
+    completed: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    key_source: Dict[Tuple[str, int, int], str] = {}
+    meta_summaries: List[Dict[str, Any]] = []
+    shard_flagged_loops: Dict[Tuple[str, int, int], str] = {}
+    source_paths: List[str] = []
+
+    for raw_dir in receipt_dirs:
+        p = Path(raw_dir)
+        source_paths.append(str(p))
+        if p.is_file():
+            raw_gz = p
+            sum_json = p.parent / "pooled_eval_v2_summary.json"
+        else:
+            raw_gz = p / "raw_responses.jsonl.gz"
+            sum_json = p / "pooled_eval_v2_summary.json"
+        if not raw_gz.exists():
+            raise FileNotFoundError(f"Missing raw_responses.jsonl.gz in {p}: {raw_gz}")
+        shard_meta: Optional[Dict[str, Any]] = None
+        if sum_json.exists():
+            try:
+                shard_meta = json.loads(sum_json.read_text(encoding="utf-8"))
+                if isinstance(shard_meta, dict):
+                    meta_summaries.append(shard_meta)
+            except Exception:
+                shard_meta = None
+
+        seen_in_this_file: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+        opener = gzip.open if raw_gz.suffix == ".gz" else open
+        with opener(raw_gz, "rt", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                rec = json.loads(s)
+                key = (str(rec["task"]), int(rec["idx"]), int(rec.get("sample_id", 0)))
+                norm_rec = {
+                    "task": key[0],
+                    "idx": key[1],
+                    "sample_id": key[2],
+                    "prompt_tokens": int(rec.get("prompt_tokens", 0)),
+                    "completion_tokens": int(rec.get("completion_tokens", 0)),
+                    "reasoning_content": str(rec.get("reasoning_content") or ""),
+                    "content": str(rec.get("content") or ""),
+                }
+                if key in seen_in_this_file:
+                    if seen_in_this_file[key] != norm_rec:
+                        raise ValueError(f"Conflicting duplicate {key} inside {raw_gz}")
+                    continue
+                seen_in_this_file[key] = norm_rec
+                if key in completed:
+                    raise ValueError(
+                        f"Overlapping (task, idx, sample_id)={key} between {key_source[key]} and {p}; "
+                        f"expected strictly disjoint receipts."
+                    )
+                completed[key] = norm_rec
+                key_source[key] = str(p)
+
+        # Preserve exact BPE /tokenize flagged_loops from each shard's sibling summary JSON
+        if isinstance(shard_meta, dict):
+            sa = shard_meta.get("strict_audit_v2")
+            fl_raw = (sa.get("flagged_loops") if isinstance(sa, Mapping) else None) or shard_meta.get("flagged_loops")
+            if isinstance(fl_raw, list):
+                for fl in fl_raw:
+                    if not isinstance(fl, Mapping):
+                        continue
+                    try:
+                        fkey = (str(fl["task"]), int(fl["idx"]), int(fl.get("sample_id", 0)))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if fkey in seen_in_this_file:
+                        shard_flagged_loops[fkey] = str(fl.get("loop_reason") or "16gram")
+
+    # Verify cross-shard metadata consistency when sibling summaries exist
+    if len(meta_summaries) > 1:
+        for field in ("gguf", "temperature", "top_p", "reasoning_effort"):
+            vals = [ms.get(field) for ms in meta_summaries if ms.get(field) not in (None, "")]
+            if len(vals) > 1:
+                first = vals[0]
+                for other in vals[1:]:
+                    if isinstance(first, (int, float)) and isinstance(other, (int, float)):
+                        if abs(float(first) - float(other)) > 1e-9:
+                            raise ValueError(
+                                f"Cross-shard metadata mismatch on '{field}': {first!r} != {other!r} "
+                                f"across {source_paths}"
+                            )
+                    elif str(first) != str(other):
+                        raise ValueError(
+                            f"Cross-shard metadata mismatch on '{field}': {first!r} != {other!r} "
+                            f"across {source_paths}"
+                        )
+
+    if benches is None:
+        eff_cache = Path(cache_dir) if cache_dir is not None else Path("/results/cache")
+        benches = _load_eval_benchmarks(eff_cache)
+
+    task_order = ("math", "mmlu", "he", "json")
+    present_tasks = [tk for tk in task_order if any(k[0] == tk for k in completed)]
+    if strict_coverage:
+        expected_by_task = {
+            "math": (len(benches.get("math500", [])), k_exp),
+            "mmlu": (len(benches.get("mmlu_pro_stem", [])), k_exp),
+            "he": (len(benches.get("humaneval", [])), k_exp),
+            "json": (len(benches.get("json200", [])), 1),
+        }
+        missing_keys: List[Tuple[str, int, int]] = []
+        extra_keys: List[Tuple[str, int, int]] = []
+        expected_key_set: set[Tuple[str, int, int]] = set()
+        for tk, (n_items, n_sids) in expected_by_task.items():
+            if n_items <= 0:
+                continue
+            for idx in range(n_items):
+                for sid in range(n_sids):
+                    ek = (tk, idx, sid)
+                    expected_key_set.add(ek)
+                    if ek not in completed:
+                        missing_keys.append(ek)
+        for k in completed:
+            if k not in expected_key_set:
+                extra_keys.append(k)
+        if missing_keys or extra_keys:
+            raise ValueError(
+                f"Incomplete/mismatched merged coverage for expected_samples={k_exp}: "
+                f"missing={len(missing_keys)} (first 5: {missing_keys[:5]}), "
+                f"unexpected={len(extra_keys)} (first 5: {extra_keys[:5]})"
+            )
+
+    task_rank = {tk: i for i, tk in enumerate(task_order)}
+    ordered_recs = [
+        completed[k]
+        for k in sorted(completed.keys(), key=lambda x: (task_rank.get(x[0], 99), x[1], x[2]))
+    ]
+
+    # Recover task_max_tokens from receipt summaries if available, else default 8192
+    task_max_tokens: Dict[str, int] = {"math": 8192, "mmlu": 8192, "he": 8192, "json": 8192}
+    for ms in meta_summaries:
+        tmt = ms.get("task_max_tokens")
+        if isinstance(tmt, Mapping):
+            for tk in task_order:
+                if tk in tmt and tmt[tk]:
+                    task_max_tokens[tk] = int(tmt[tk])
+
+    # 3-channel loop & truncation audit (legacy content-only + full reasoning+content,
+    # unioned with exact BPE /tokenize flagged_loops from shard sibling summaries)
+    legacy_loops = 0
+    full_loops = 0
+    loop_reasons_full: Dict[str, int] = {"16gram": 0, "motif": 0, "arithmetic_spiral": 0}
+    flagged_loops: List[Dict[str, Any]] = []
+    per_task_loop_counts: Dict[str, int] = {tk: 0 for tk in present_tasks}
+    for rec in ordered_recs:
+        tk = rec["task"]
+        rec_key = (tk, rec["idx"], rec["sample_id"])
+        mx = task_max_tokens.get(tk, 8192)
+        c = rec["content"]
+        r = rec["reasoning_content"]
+        full_txt = f"{r}\n{c}" if r else c
+        ct = int(rec["completion_tokens"])
+        hl = analyze_generation_health(c, completion_tokens=None, max_tokens=mx)
+        hf = analyze_generation_health(full_txt, completion_tokens=ct, max_tokens=mx)
+        if hl["is_loop"]:
+            legacy_loops += 1
+        shard_rs = shard_flagged_loops.get(rec_key)
+        if hf["is_loop"] or shard_rs is not None:
+            full_loops += 1
+            per_task_loop_counts[tk] = per_task_loop_counts.get(tk, 0) + 1
+            rs = str(shard_rs) if shard_rs else str(hf["loop_reason"])
+            loop_reasons_full[rs] = loop_reasons_full.get(rs, 0) + 1
+            flagged_loops.append({
+                "task": tk,
+                "idx": rec["idx"],
+                "sample_id": rec["sample_id"],
+                "completion_tokens": ct,
+                "loop_reason": rs,
+            })
+
+    n_total = len(ordered_recs)
+    loop_rate_legacy_pct = round(100.0 * legacy_loops / max(1, n_total), 3)
+    loop_rate_full_pct = round(100.0 * full_loops / max(1, n_total), 3)
+
+    # Grade MATH
+    math_ok = math_v2_ok = 0
+    math_pct = math_v2_pct = math_avg_k_pct = math_maj_k_pct = math_pass_k_pct = 0.0
+    math_flags: List[bool] = []
+    math_v2_flags: List[bool] = []
+    math_maj_flags: List[bool] = []
+    math_per_sample_ok: List[int] = [0] * k_exp
+    math_per_item_ok: List[int] = []
+    if "math" in present_tasks:
+        math_rows = list(benches.get("math500", []))
+        math_idxs = sorted({k[1] for k in completed if k[0] == "math"})
+        n_m = len(math_idxs)
+        for idx in math_idxs:
+            gold_raw = str(math_rows[idx]["answer"])
+            gold_box = extract_math_boxed(f"\\boxed{{{gold_raw}}}")
+            preds_k: List[str] = []
+            item_ok = 0
+            sids_present = sorted(k[2] for k in completed if k[0] == "math" and k[1] == idx)
+            for sid in sids_present:
+                rec = completed[("math", idx, sid)]
+                pred = extract_math_boxed(rec["content"]) or extract_math_boxed(rec["reasoning_content"])
+                ok_l = bool(pred == gold_box)
+                ok_v2 = ok_l or math_answers_equiv_v2(pred, gold_raw)
+                if sid == 0:
+                    math_flags.append(ok_l)
+                    math_v2_flags.append(ok_v2)
+                if ok_v2:
+                    item_ok += 1
+                    if 0 <= sid < k_exp:
+                        math_per_sample_ok[sid] += 1
+                if pred:
+                    preds_k.append(pred)
+            math_per_item_ok.append(item_ok)
+            if preds_k:
+                canon_cnt = Counter(canonicalize_math_latex(p) for p in preds_k)
+                top_c = canon_cnt.most_common(1)[0][0]
+                rep = next(p for p in preds_k if canonicalize_math_latex(p) == top_c)
+                math_maj_flags.append(math_answers_equiv_v2(rep, gold_raw))
+            else:
+                math_maj_flags.append(False)
+        math_ok = sum(1 for f in math_flags if f)
+        math_v2_ok = sum(1 for f in math_v2_flags if f)
+        math_pct = round(100.0 * math_ok / max(1, n_m), 2)
+        math_v2_pct = round(100.0 * math_v2_ok / max(1, n_m), 2)
+        total_math_gens = sum(1 for k in completed if k[0] == "math")
+        math_avg_k_pct = round(100.0 * sum(math_per_item_ok) / max(1, total_math_gens), 2)
+        math_maj_k_pct = round(100.0 * sum(1 for f in math_maj_flags if f) / max(1, n_m), 2)
+        math_pass_k_pct = round(100.0 * sum(1 for c in math_per_item_ok if c > 0) / max(1, n_m), 2)
+
+    # Grade MMLU-Pro STEM
+    mmlu_leg_ok = mmlu_v2_ok = 0
+    mmlu_leg_pct = mmlu_v2_pct = mmlu_avg_k_pct = mmlu_maj_k_pct = mmlu_pass_k_pct = 0.0
+    mmlu_leg_flags: List[bool] = []
+    mmlu_v2_flags: List[bool] = []
+    mmlu_maj_flags: List[bool] = []
+    mmlu_per_sample_ok: List[int] = [0] * k_exp
+    mmlu_per_item_ok: List[int] = []
+    if "mmlu" in present_tasks:
+        mmlu_rows = list(benches.get("mmlu_pro_stem", []))
+        mmlu_idxs = sorted({k[1] for k in completed if k[0] == "mmlu"})
+        n_mm = len(mmlu_idxs)
+        for idx in mmlu_idxs:
+            gold = str(mmlu_rows[idx]["answer"]).strip().upper()
+            preds_k_mm: List[str] = []
+            item_ok = 0
+            sids_present = sorted(k[2] for k in completed if k[0] == "mmlu" and k[1] == idx)
+            for sid in sids_present:
+                rec = completed[("mmlu", idx, sid)]
+                c, r = rec["content"], rec["reasoning_content"]
+                p_leg = _extract_mc_letter(c) or _extract_mc_letter(r)
+                p_v2 = _extract_mc_letter_v2(c) or _extract_mc_letter_v2(r)
+                ok_leg = bool(p_leg == gold)
+                ok_v2 = bool(p_v2 == gold)
+                if sid == 0:
+                    mmlu_leg_flags.append(ok_leg)
+                    mmlu_v2_flags.append(ok_v2)
+                if ok_v2:
+                    item_ok += 1
+                    if 0 <= sid < k_exp:
+                        mmlu_per_sample_ok[sid] += 1
+                if p_v2:
+                    preds_k_mm.append(p_v2)
+            mmlu_per_item_ok.append(item_ok)
+            if preds_k_mm:
+                maj_letter = Counter(preds_k_mm).most_common(1)[0][0]
+                mmlu_maj_flags.append(maj_letter == gold)
+            else:
+                mmlu_maj_flags.append(False)
+        mmlu_leg_ok = sum(1 for f in mmlu_leg_flags if f)
+        mmlu_v2_ok = sum(1 for f in mmlu_v2_flags if f)
+        mmlu_leg_pct = round(100.0 * mmlu_leg_ok / max(1, n_mm), 2)
+        mmlu_v2_pct = round(100.0 * mmlu_v2_ok / max(1, n_mm), 2)
+        total_mm_gens = sum(1 for k in completed if k[0] == "mmlu")
+        mmlu_avg_k_pct = round(100.0 * sum(mmlu_per_item_ok) / max(1, total_mm_gens), 2)
+        mmlu_maj_k_pct = round(100.0 * sum(1 for f in mmlu_maj_flags if f) / max(1, n_mm), 2)
+        mmlu_pass_k_pct = round(100.0 * sum(1 for c in mmlu_per_item_ok if c > 0) / max(1, n_mm), 2)
+
+    # Grade HumanEval
+    he_ok = 0
+    he_pct = he_avg_k_pct = he_pass_k_pct = 0.0
+    he_flags: List[bool] = []
+    he_per_sample_ok: List[int] = [0] * k_exp
+    he_per_item_ok: List[int] = []
+    if "he" in present_tasks and grade_he:
+        he_rows = list(benches.get("humaneval", []))
+        he_keys = sorted((k for k in completed if k[0] == "he"), key=lambda x: (x[1], x[2]))
+        he_args = [
+            (he_rows[idx]["prompt"], completed[("he", idx, sid)]["content"], he_rows[idx]["test"], he_rows[idx]["entry_point"])
+            for _, idx, sid in he_keys
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            he_all_flags = list(ex.map(lambda a: _grade_humaneval_one(*a), he_args))
+        he_by_idx: Dict[int, List[Tuple[int, bool]]] = {}
+        for (_, idx, sid), ok in zip(he_keys, he_all_flags):
+            he_by_idx.setdefault(idx, []).append((sid, bool(ok)))
+            if ok and 0 <= sid < k_exp:
+                he_per_sample_ok[sid] += 1
+        he_idxs = sorted(he_by_idx.keys())
+        for idx in he_idxs:
+            pairs = he_by_idx[idx]
+            ok0 = next((ok for sid, ok in pairs if sid == 0), pairs[0][1])
+            he_flags.append(ok0)
+            he_per_item_ok.append(sum(1 for _, ok in pairs if ok))
+        he_ok = sum(1 for f in he_flags if f)
+        he_pct = round(100.0 * he_ok / max(1, len(he_idxs)), 2)
+        he_avg_k_pct = round(100.0 * sum(1 for f in he_all_flags if f) / max(1, len(he_all_flags)), 2)
+        he_pass_k_pct = round(100.0 * sum(1 for c in he_per_item_ok if c > 0) / max(1, len(he_idxs)), 2)
+
+    # Grade Strict JSON
+    strict_json_pct = fenced_json_pct = 0.0
+    if "json" in present_tasks:
+        json_rows = list(benches.get("json200", []))
+        json_idxs = sorted({k[1] for k in completed if k[0] == "json"})
+        jres = evaluate_json_schema_compliance(
+            [completed[("json", idx, 0)]["content"] for idx in json_idxs],
+            [json_rows[idx]["schema"] for idx in json_idxs],
+        )
+        strict_json_pct = round(100.0 * float(jres["strict_pass_rate"]), 2)
+        fenced_json_pct = round(100.0 * float(jres["fenced_pass_rate"]), 2)
+
+    # Per-task token, truncation & loop telemetry
+    per_task_stats: Dict[str, Any] = {}
+    total_crossed_2048 = 0
+    total_truncs = 0
+    for tk in present_tasks:
+        recs_t = [r for r in ordered_recs if r["task"] == tk]
+        cts = [int(r["completion_tokens"]) for r in recs_t]
+        pts = [int(r["prompt_tokens"]) for r in recs_t]
+        mx = task_max_tokens.get(tk, 8192)
+        n_trunc = sum(1 for c in cts if c >= mx - 4)
+        n_cross = sum(1 for p, c in zip(pts, cts) if (p + c) > 2048)
+        total_crossed_2048 += n_cross
+        total_truncs += n_trunc
+        per_task_stats[tk] = {
+            "n": len(recs_t),
+            "max_tokens": mx,
+            "n_truncated": n_trunc,
+            "n_loops": per_task_loop_counts.get(tk, 0),
+            "n_crossed_2048_ctx": n_cross,
+            "mean_prompt_tokens": round(float(np.mean(pts)), 2) if pts else 0.0,
+            "mean_tokens": round(float(np.mean(cts)), 2) if cts else 0.0,
+            "p50_tokens": round(float(np.percentile(cts, 50)), 1) if cts else 0.0,
+            "p90_tokens": round(float(np.percentile(cts, 90)), 1) if cts else 0.0,
+            "p99_tokens": round(float(np.percentile(cts, 99)), 1) if cts else 0.0,
+        }
+
+    tot_comp_toks = sum(int(r["completion_tokens"]) for r in ordered_recs)
+    active_3 = [x for tk, x in (("mmlu", mmlu_leg_pct), ("math", math_pct), ("he", he_pct)) if tk in present_tasks]
+    active_3_v2 = [x for tk, x in (("mmlu", mmlu_v2_pct), ("math", math_v2_pct), ("he", he_pct)) if tk in present_tasks]
+    active_3_avgk = [
+        x for tk, x in (("mmlu", mmlu_avg_k_pct), ("math", math_avg_k_pct), ("he", he_avg_k_pct)) if tk in present_tasks
+    ]
+    macro_legacy = round(sum(active_3) / max(1, len(active_3)), 2)
+    macro_v2 = round(sum(active_3_v2) / max(1, len(active_3_v2)), 2)
+    macro_avg_k = round(sum(active_3_avgk) / max(1, len(active_3_avgk)), 2)
+
+    base_meta = meta_summaries[0] if meta_summaries else {}
+    summary: Dict[str, Any] = {
+        "stage": "pooled_eval_v2_merged",
+        "source_receipt_dirs": source_paths,
+        "gguf": base_meta.get("gguf", ""),
+        "bytes": base_meta.get("bytes"),
+        "gib": base_meta.get("gib"),
+        "task_max_tokens": task_max_tokens,
+        "tasks": present_tasks,
+        "seed_start": 0,
+        "n_samples": k_exp,
+        "sample_ids": list(range(k_exp)),
+        "temperature": base_meta.get("temperature"),
+        "top_p": base_meta.get("top_p"),
+        "reasoning_effort": base_meta.get("reasoning_effort"),
+        "n_total": n_total,
+        "tot_completion_tokens": tot_comp_toks,
+        "raw_responses_path": "",
+        "legacy_comparable": {
+            "math500_ok": math_ok,
+            "math500_pct": math_pct,
+            "mmlu_pro_stem_ok": mmlu_leg_ok,
+            "mmlu_pro_stem_pct": mmlu_leg_pct,
+            "humaneval_ok": he_ok,
+            "humaneval_pct": he_pct,
+            "strict_json_pct": strict_json_pct,
+            "fenced_json_pct": fenced_json_pct,
+            "loop_rate_legacy_pct": loop_rate_legacy_pct,
+            "macro_3bench_pct": macro_legacy,
+        },
+        "strict_audit_v2": {
+            "math500_v2_ok": math_v2_ok,
+            "math500_v2_pct": math_v2_pct,
+            "math500_legacy_vs_v2_delta_ok": math_v2_ok - math_ok,
+            "math500_avg_k_pct": math_avg_k_pct,
+            "math500_maj_k_pct": math_maj_k_pct,
+            "math500_pass_k_pct": math_pass_k_pct,
+            "mmlu_pro_stem_v2_ok": mmlu_v2_ok,
+            "mmlu_pro_stem_v2_pct": mmlu_v2_pct,
+            "mmlu_pro_stem_avg_k_pct": mmlu_avg_k_pct,
+            "mmlu_pro_stem_maj_k_pct": mmlu_maj_k_pct,
+            "mmlu_pro_stem_pass_k_pct": mmlu_pass_k_pct,
+            "mmlu_legacy_vs_v2_delta_ok": mmlu_v2_ok - mmlu_leg_ok,
+            "humaneval_ok": he_ok,
+            "humaneval_pct": he_pct,
+            "humaneval_avg_k_pct": he_avg_k_pct,
+            "humaneval_pass_k_pct": he_pass_k_pct,
+            "strict_json_pct": strict_json_pct,
+            "fenced_json_pct": fenced_json_pct,
+            "total_loops_full": full_loops,
+            "total_truncs": total_truncs,
+            "loop_rate_full_pct": loop_rate_full_pct,
+            "loop_reasons_full": loop_reasons_full,
+            "flagged_loops": flagged_loops,
+            "n_crossed_2048_ctx": total_crossed_2048,
+            "per_task_stats": per_task_stats,
+            "macro_3bench_v2_pct": macro_v2,
+            "macro_3bench_avg_k_pct": macro_avg_k,
+        },
+        "per_sample_breakdown": {
+            "math_v2_ok": math_per_sample_ok,
+            "mmlu_v2_ok": mmlu_per_sample_ok,
+            "he_ok": he_per_sample_ok,
+        },
+        "per_item_ok_counts": {
+            "math": math_per_item_ok,
+            "mmlu": mmlu_per_item_ok,
+            "he": he_per_item_ok,
+        },
+        "flags": {
+            "math_flags": math_flags,
+            "math_v2_flags": math_v2_flags,
+            "math_maj_flags": math_maj_flags,
+            "mmlu_legacy_flags": mmlu_leg_flags,
+            "mmlu_v2_flags": mmlu_v2_flags,
+            "mmlu_maj_flags": mmlu_maj_flags,
+            "humaneval_flags": he_flags,
+        },
+    }
+
+    if out_dir is not None:
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        uid = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        raw_out = out_p / "raw_responses.jsonl.gz"
+        raw_tmp = out_p / f"{raw_out.name}.{uid}.tmp"
+        with gzip.open(raw_tmp, "wt", encoding="utf-8") as gf:
+            for rec in ordered_recs:
+                gf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        os.replace(raw_tmp, raw_out)
+        summary["raw_responses_path"] = str(raw_out)
+        sum_out = out_p / "pooled_eval_v2_summary.json"
+        sum_tmp = out_p / f"{sum_out.name}.{uid}.tmp"
+        sum_tmp.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        os.replace(sum_tmp, sum_out)
+
+    return summary

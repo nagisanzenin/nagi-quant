@@ -3792,7 +3792,10 @@ E19_DOMAIN_IDS = {
 E19_DOMAIN_NAMES = {v: k for k, v in E19_DOMAIN_IDS.items()}
 
 
-def _build_disjoint_train_json_prompts(n_cases: int = 120) -> List[str]:
+def _build_disjoint_train_json_prompts(
+    n_cases: int = 120,
+    template_ids: Optional[Sequence[int]] = None,
+) -> List[str]:
     """Generate synthetic strict-JSON training prompts strictly disjoint from eval json200 schema families."""
     prompts: List[str] = []
     templates = [
@@ -3828,8 +3831,10 @@ def _build_disjoint_train_json_prompts(n_cases: int = 120) -> List[str]:
             f"inclination_deg={round(28.5 + (i % 15) * 3.2, 2)}, sunlit={'true' if i % 2 == 0 else 'false'}."
         ),
     ]
+    active_ids = list(range(len(templates))) if template_ids is None else [int(t) for t in template_ids]
     for i in range(n_cases):
-        prompts.append(templates[i % len(templates)](i))
+        tid = active_ids[i % len(active_ids)]
+        prompts.append(templates[tid](i))
     return prompts
 
 
@@ -3954,10 +3959,12 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
     train_fw_docs_raw = fw_clean
 
     # 3. College/Grad STEM Prose (WebInstruct-verified, MegaScience textbook_reasoning, camel-ai, finemath-4plus)
+    _MATH_WRAP = "Solve the following math problem step by step and put your final answer in \\boxed{}.\n\n"
+    _MBPP_WRAP = "Write a clean, correct Python function to solve this task. Include edge-case handling.\n\n"
     stem_buckets: Dict[str, List[str]] = {"physics": [], "chemistry": [], "engineering": [], "biology": [], "math": []}
-    hm_math_pool: List[str] = []
-    hm_code_pool: List[str] = []
-    harmony_sci_pool: List[str] = []
+    hm_math_pool: List[Tuple[str, str]] = []
+    hm_code_pool: List[Tuple[str, str]] = []
+    harmony_sci_pool: List[Tuple[str, str]] = []
 
     # 3a. TIGER-Lab/WebInstruct-verified (difficulty in {'University', 'PhD'}, STEM categories)
     # Route math -> hm_math_pool and non-math STEM -> harmony_sci_pool without gating on len(answer) >= 120
@@ -3985,10 +3992,10 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
                 wi_prose += 1
             elif len(q) <= 1500:
                 if subj == "math" and wi_math < 220:
-                    hm_math_pool.append(f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{q}")
+                    hm_math_pool.append((q, _MATH_WRAP))
                     wi_math += 1
                 elif subj in ("physics", "chemistry", "biology", "engineering") and wi_sci < 260:
-                    harmony_sci_pool.append(q)
+                    harmony_sci_pool.append((q, ""))
                     wi_sci += 1
             if wi_math >= 220 and wi_sci >= 260:
                 break
@@ -4050,7 +4057,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
                     stem_buckets[subj].append(f"Question:\n{q}\n\nExplanation:\n{a}\n")
                     c_prose += 1
                 elif len(q) <= 1400 and c_pr < 60:
-                    harmony_sci_pool.append(q)
+                    harmony_sci_pool.append((q, ""))
                     c_pr += 1
                 if c_prose >= 220 and c_pr >= 60:
                     break
@@ -4113,7 +4120,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
                 train_stem_docs_raw.append(lst[i])
 
     # 4. Harmony Rollout Prompts (>=600 train + >=80 val per sub-domain across Math / Code / Sci-Chat-JSON)
-    hm_sci_pool: List[str] = list(harmony_sci_pool)
+    hm_sci_pool: List[Tuple[str, str]] = list(harmony_sci_pool)
 
     # 4a. Harmony Math: WebInstruct(math) + AI-MO/NuminaMath-CoT + EleutherAI/hendrycks_math (ALL 7 train subjects)
     try:
@@ -4131,7 +4138,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
             if not _is_fresh(prob):
                 nm_drop += 1
                 continue
-            hm_math_pool.append(f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{prob}")
+            hm_math_pool.append((prob, _MATH_WRAP))
             nm_kept += 1
             if nm_kept >= 380:
                 break
@@ -4157,7 +4164,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
                 if not _is_fresh(prob):
                     hm_d += 1
                     continue
-                hm_math_pool.append(f"Solve the following math problem step by step and put your final answer in \\boxed{{}}.\n\n{prob}")
+                hm_math_pool.append((prob, _MATH_WRAP))
                 sub_k += 1
                 hm_k += 1
                 if sub_k >= 48:
@@ -4180,7 +4187,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
             if not _is_fresh(q):
                 cf_d += 1
                 continue
-            hm_code_pool.append(q)
+            hm_code_pool.append((q, ""))
             cf_k += 1
             if cf_k >= 320:
                 break
@@ -4202,7 +4209,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
             if not _is_fresh(q):
                 mc_d += 1
                 continue
-            hm_code_pool.append(q)
+            hm_code_pool.append((q, ""))
             mc_k += 1
             if mc_k >= 320:
                 break
@@ -4222,7 +4229,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
             if not _is_fresh(txt):
                 mb_d += 1
                 continue
-            hm_code_pool.append(f"Write a clean, correct Python function to solve this task. Include edge-case handling.\n\n{txt}")
+            hm_code_pool.append((txt, _MBPP_WRAP))
             mb_k += 1
             if mb_k >= 220:
                 break
@@ -4247,7 +4254,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
             if not _is_fresh(u_txt):
                 ad += 1
                 continue
-            hm_sci_pool.append(u_txt)
+            hm_sci_pool.append((u_txt, ""))
             ak += 1
             if ak >= 240:
                 break
@@ -4277,7 +4284,7 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
             if not _is_fresh(u_txt):
                 nd += 1
                 continue
-            hm_sci_pool.append(u_txt)
+            hm_sci_pool.append((u_txt, ""))
             nk += 1
             if nk >= 180:
                 break
@@ -4287,12 +4294,13 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
         source_counts["nemotron_stem"] = {"error": str(exc)}
         print(f"[prep-v3-cpu] WARNING Nemotron/stem failed: {exc}", flush=True)
 
-    syn_json = [p for p in _build_disjoint_train_json_prompts(180) if _is_fresh(p)]
-    hm_sci_pool.extend(syn_json)
-    source_counts["synthetic_json_disjoint"] = {"kept": len(syn_json)}
+    # Synthetic strict-JSON uses strictly disjoint template families between val_128 (0,1,2) and train (3,4,5)!
+    syn_json_val = [(p, "") for p in _build_disjoint_train_json_prompts(18, template_ids=(0, 1, 2)) if _is_fresh(p)]
+    syn_json_tr = [(p, "") for p in _build_disjoint_train_json_prompts(162, template_ids=(3, 4, 5)) if _is_fresh(p)]
+    source_counts["synthetic_json_disjoint"] = {"kept_val": len(syn_json_val), "kept_train": len(syn_json_tr)}
 
-    # Carve disjoint val_128 Harmony prompts (>=80 val and >=600 train per sub-domain so val_128 & train_1536 never fall short)
-    def _carve_val_prompts(pool: List[str], n_val_p: int, n_tr_cap: int) -> Tuple[List[str], List[str]]:
+    # Carve disjoint val_128 Harmony prompts on RAW bodies (so shared instruction wrappers NEVER cause false-positive dedup!)
+    def _carve_val_pairs(pool: List[Tuple[str, str]], n_val_p: int, n_tr_cap: int) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
         if len(pool) <= n_val_p:
             mid = max(1, len(pool) // 3)
             return pool[:mid], pool[mid:]
@@ -4302,18 +4310,20 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
         tr_out = [pool[i] for i in range(len(pool)) if i not in val_idxs][:n_tr_cap]
         return val_out, tr_out
 
-    val_hm_math, tr_hm_math_raw = _carve_val_prompts(hm_math_pool, 84, 650)
-    val_hm_code, tr_hm_code_raw = _carve_val_prompts(hm_code_pool, 84, 650)
-    val_hm_sci, tr_hm_sci_raw = _carve_val_prompts(hm_sci_pool, 84, 650)
+    val_hm_math_p, tr_hm_math_p = _carve_val_pairs(hm_math_pool, 84, 650)
+    val_hm_code_p, tr_hm_code_p = _carve_val_pairs(hm_code_pool, 84, 650)
+    val_hm_sci_p, tr_hm_sci_p = _carve_val_pairs(hm_sci_pool, 72, 550)
+    val_hm_sci_p = val_hm_sci_p + syn_json_val
+    tr_hm_sci_p = (tr_hm_sci_p + syn_json_tr)[:650]
 
-    # 5. Strict pre-rollout 48-char dedup of ALL train items vs BOTH forbidden eval index AND val_128 index!
-    val128_all_texts: List[str] = list(val_fw_docs)
+    # 5. Strict pre-rollout 48-char dedup of ALL train RAW bodies vs BOTH forbidden eval index AND val_128 RAW bodies!
+    val128_raw_bodies: List[str] = list(val_fw_docs)
     for lst in val_stem_docs.values():
-        val128_all_texts.extend(lst)
-    val128_all_texts.extend(val_hm_math)
-    val128_all_texts.extend(val_hm_code)
-    val128_all_texts.extend(val_hm_sci)
-    val128_idx = TextDedupIndex(val128_all_texts, min_match_chars=48)
+        val128_raw_bodies.extend(lst)
+    val128_raw_bodies.extend(body for body, _ in val_hm_math_p)
+    val128_raw_bodies.extend(body for body, _ in val_hm_code_p)
+    val128_raw_bodies.extend(body for body, _ in val_hm_sci_p)
+    val128_idx = TextDedupIndex(val128_raw_bodies, min_match_chars=48)
 
     def _filter_clean(items: Sequence[str]) -> Tuple[List[str], int]:
         kept: List[str] = []
@@ -4325,14 +4335,27 @@ def cmd_prep_v3_cpu(args: argparse.Namespace) -> None:
                 kept.append(s)
         return kept, dropped
 
+    def _filter_clean_pairs(pairs: Sequence[Tuple[str, str]]) -> Tuple[List[str], int]:
+        kept: List[str] = []
+        dropped = 0
+        for body, prefix in pairs:
+            if forbidden_idx.is_contaminated(body) or val128_idx.is_contaminated(body):
+                dropped += 1
+            else:
+                kept.append(f"{prefix}{body}")
+        return kept, dropped
+
     train_fw_docs, drop_fw_v = _filter_clean(train_fw_docs_raw)
     train_stem_docs, drop_stem_v = _filter_clean(train_stem_docs_raw)
-    tr_hm_math, drop_mm_v = _filter_clean(tr_hm_math_raw)
-    tr_hm_code, drop_mc_v = _filter_clean(tr_hm_code_raw)
-    tr_hm_sci, drop_ms_v = _filter_clean(tr_hm_sci_raw)
+    tr_hm_math, drop_mm_v = _filter_clean_pairs(tr_hm_math_p)
+    tr_hm_code, drop_mc_v = _filter_clean_pairs(tr_hm_code_p)
+    tr_hm_sci, drop_ms_v = _filter_clean_pairs(tr_hm_sci_p)
+    val_hm_math = [f"{prefix}{body}" for body, prefix in val_hm_math_p]
+    val_hm_code = [f"{prefix}{body}" for body, prefix in val_hm_code_p]
+    val_hm_sci = [f"{prefix}{body}" for body, prefix in val_hm_sci_p]
 
-    # Assert zero val_128 contamination against forbidden eval sets
-    val_leaks = sum(1 for s in val128_all_texts if forbidden_idx.is_contaminated(s))
+    # Assert zero val_128 contamination against forbidden eval sets (checked on RAW bodies!)
+    val_leaks = sum(1 for s in val128_raw_bodies if forbidden_idx.is_contaminated(s))
     assert val_leaks == 0, f"val_128 had {val_leaks} contaminated items against forbidden eval sets!"
 
     # Fail-closed minimum-yield assertions BEFORE writing prep_v3_cpu.json

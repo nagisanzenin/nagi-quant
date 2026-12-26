@@ -838,3 +838,13 @@ def test_modal_sprint_e19_cli_flag_parity_and_container_specs() -> None:
         ns4b = _parse_run_sprint_cmd(r4b["cmd"])
         assert ns4b.steps == 80 and ns4b.rkl_weight == 0.0
         assert ns4b.src_gguf == "/results/e19_s2/Muse-E19-S1a.gguf"
+
+
+def test_disjoint_json_templates_zero_cross_contamination() -> None:
+    from nagi_quant.run_sprint import _build_disjoint_train_json_prompts
+
+    val_p = _build_disjoint_train_json_prompts(18, template_ids=(0, 1, 2))
+    tr_p = _build_disjoint_train_json_prompts(60, template_ids=(3, 4, 5))
+    idx = TextDedupIndex(val_p, min_match_chars=48)
+    assert all(not idx.is_contaminated(p) for p in tr_p)
+

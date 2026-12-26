@@ -510,17 +510,26 @@ def _start_llama_server_e20(
         "--chat-template-kwargs", json.dumps({"reasoning_effort": reasoning_effort}),
         "-fa", "on",
     ]
-    if no_mmap:
-        cmd.append("--no-mmap")
     log_f = open(log_path, "wb")
     proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
     proc._log_file = log_f  # type: ignore[attr-defined]
     try:
-        _wait_server(port, timeout_s=300)
+        t_wait0 = time.time()
+        while time.time() - t_wait0 < 300.0:
+            rc = proc.poll()
+            if rc is not None:
+                raise RuntimeError(f"llama-server exited early with rc={rc} on port {port}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                    if r.status == 200:
+                        return proc, log_path
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise TimeoutError(f"llama-server failed to start on port {port} within 300s")
     except Exception:
         _stop_llama_server(proc, log_path, dump_tail=True)
         raise
-    return proc, log_path
 
 
 def _format_bench_prompt(task: str, row: Dict[str, Any]) -> str:
@@ -860,7 +869,7 @@ def cmd_e20_canary(args: argparse.Namespace) -> None:
         print(f"[e20-canary] Arm A (s1a): {s1a_gguf.name} ({len(stress_jobs)} stress gens, max_tok={max_tokens})...", flush=True)
         srv_a, log_a = _start_llama_server_e20(
             s1a_gguf, port=port, ctx_size=ctx_size, parallel=parallel, threads_http=16,
-            reasoning_effort="low", ngl=99, no_mmap=True,
+            reasoning_effort="low", ngl=99,
         )
         step0b_recs: List[Dict[str, Any]] = []
         t_0b_gen = 0.0
@@ -969,7 +978,7 @@ def cmd_e20_canary(args: argparse.Namespace) -> None:
         print(f"[e20-canary] Arm B (e19_final): {e19_gguf.name} ({len(stress_jobs)} stress gens)...", flush=True)
         srv_b, log_b = _start_llama_server_e20(
             e19_gguf, port=port, ctx_size=ctx_size, parallel=parallel, threads_http=16,
-            reasoning_effort="low", ngl=99, no_mmap=True,
+            reasoning_effort="low", ngl=99,
         )
         try:
             recs_b = _run_chat_and_health_batch(
@@ -1014,7 +1023,7 @@ def cmd_e20_canary(args: argparse.Namespace) -> None:
         )
         srv_c, log_c = _start_llama_server_e20(
             tmp_norm_path, port=port, ctx_size=ctx_size, parallel=parallel, threads_http=16,
-            reasoning_effort="low", ngl=99, no_mmap=True,
+            reasoning_effort="low", ngl=99,
         )
         try:
             recs_c = _run_chat_and_health_batch(

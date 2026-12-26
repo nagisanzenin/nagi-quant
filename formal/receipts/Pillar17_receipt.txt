@@ -1,0 +1,23 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar17_GaugeEquivalence_HazardLock_ScaleRLVR_Power99.lean
+=== COMPILE & AXIOM AUDIT ===
+'Pillar17.theorem17a_swiglu_up_down_gauge_invariance_and_optimal_balance' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'Pillar17.theorem17a_gqa_shared_bilinear_and_rope2x2_invariance' does not depend on any axioms
+'Pillar17.theorem17b_zero_donor_monotone_dominance' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.theorem17b_adjoint_vs_myopic_ranking_reversal' depends on axioms: [propext]
+'Pillar17.theorem17c_stopping_hazard_chain_rule_and_horizon_lock' depends on axioms: [propext]
+'Pillar17.theorem17d_scale_rlvr_breaks_teacher_ceiling' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.theorem17e_two_level_paired_variance_and_99pct_power' depends on axioms: [propext]
+'Pillar17.theorem17e_macro3_two_level_variance' depends on axioms: [propext]
+'Pillar17.theorem17f_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.witness17a_swiglu_and_rope_gauge_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.witness17b_zero_donor_and_adjoint_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.witness17c_stopping_hazard_lock_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.witness17d_scale_rlvr_ceiling_break_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.witness17e_two_level_power99_qfield' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar17.theorem17g_concrete_empirical_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

@@ -1,0 +1,734 @@
+{
+  "stage": "e19_surgical_s1a",
+  "prep_mode": "v3_128",
+  "stage2_gguf": "/results/cache/glimmer_ggufs/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+  "dst_gguf": "/results/e19_stage23_v1/stage2_s1a/Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf",
+  "n_cal": 1024,
+  "n_val_guard": 64,
+  "guard_val_source": "disjoint_train_holdout",
+  "shrinkage_eta": 0.28,
+  "cdq_passes": 2,
+  "alpha_qep": 0.0,
+  "cdq_alpha": 0.0,
+  "t12d_gamma": 1.0,
+  "enable_vo_gauge": false,
+  "vo_gauge_probed": 0,
+  "vo_gauge_accepted": 0,
+  "cdq_improved": 33,
+  "n_patched_tensors": 36,
+  "patched_tensor_names": [
+    "blk.0.attn_k.weight",
+    "blk.0.attn_v.weight",
+    "blk.1.attn_k.weight",
+    "blk.1.attn_v.weight",
+    "blk.11.attn_k.weight",
+    "blk.11.attn_v.weight",
+    "blk.15.attn_k.weight",
+    "blk.15.attn_v.weight",
+    "blk.2.attn_k.weight",
+    "blk.2.attn_v.weight",
+    "blk.23.attn_k.weight",
+    "blk.23.attn_v.weight",
+    "blk.28.attn_q.weight",
+    "blk.29.attn_q.weight",
+    "blk.3.attn_k.weight",
+    "blk.3.attn_v.weight",
+    "blk.30.attn_q.weight",
+    "blk.31.attn_q.weight",
+    "blk.32.attn_q.weight",
+    "blk.33.attn_q.weight",
+    "blk.34.attn_q.weight",
+    "blk.35.attn_q.weight",
+    "blk.36.attn_q.weight",
+    "blk.37.attn_q.weight",
+    "blk.38.attn_q.weight",
+    "blk.39.attn_q.weight",
+    "blk.4.attn_k.weight",
+    "blk.4.attn_v.weight",
+    "blk.44.attn_q.weight",
+    "blk.45.attn_q.weight",
+    "blk.46.attn_q.weight",
+    "blk.47.attn_q.weight",
+    "blk.5.attn_k.weight",
+    "blk.5.attn_v.weight",
+    "blk.7.attn_k.weight",
+    "blk.7.attn_v.weight"
+  ],
+  "qplan_info": {
+    "mode": "e19_surgical_s1a",
+    "donors": [
+      "blk.28.attn_q.weight",
+      "blk.29.attn_q.weight",
+      "blk.30.attn_q.weight",
+      "blk.31.attn_q.weight",
+      "blk.32.attn_q.weight",
+      "blk.33.attn_q.weight",
+      "blk.34.attn_q.weight",
+      "blk.35.attn_q.weight",
+      "blk.36.attn_q.weight",
+      "blk.37.attn_q.weight",
+      "blk.38.attn_q.weight",
+      "blk.39.attn_q.weight",
+      "blk.44.attn_q.weight",
+      "blk.45.attn_q.weight",
+      "blk.46.attn_q.weight",
+      "blk.47.attn_q.weight"
+    ],
+    "n_donors": 16,
+    "n_q4k_to_iq4xs": 16,
+    "kv_upgrades": [
+      "blk.0.attn_k.weight",
+      "blk.0.attn_v.weight",
+      "blk.1.attn_k.weight",
+      "blk.1.attn_v.weight",
+      "blk.2.attn_k.weight",
+      "blk.2.attn_v.weight",
+      "blk.3.attn_k.weight",
+      "blk.3.attn_v.weight",
+      "blk.4.attn_k.weight",
+      "blk.4.attn_v.weight",
+      "blk.5.attn_k.weight",
+      "blk.5.attn_v.weight",
+      "blk.7.attn_k.weight",
+      "blk.7.attn_v.weight",
+      "blk.11.attn_k.weight",
+      "blk.11.attn_v.weight",
+      "blk.15.attn_k.weight",
+      "blk.15.attn_v.weight",
+      "blk.23.attn_k.weight",
+      "blk.23.attn_v.weight"
+    ],
+    "n_kv_upgraded": 20,
+    "kv_q8_tensors": [
+      "blk.3.attn_k.weight",
+      "blk.3.attn_v.weight"
+    ],
+    "changed_tensors": [
+      "blk.0.attn_k.weight",
+      "blk.0.attn_v.weight",
+      "blk.1.attn_k.weight",
+      "blk.1.attn_v.weight",
+      "blk.2.attn_k.weight",
+      "blk.2.attn_v.weight",
+      "blk.3.attn_k.weight",
+      "blk.3.attn_v.weight",
+      "blk.4.attn_k.weight",
+      "blk.4.attn_v.weight",
+      "blk.5.attn_k.weight",
+      "blk.5.attn_v.weight",
+      "blk.7.attn_k.weight",
+      "blk.7.attn_v.weight",
+      "blk.11.attn_k.weight",
+      "blk.11.attn_v.weight",
+      "blk.15.attn_k.weight",
+      "blk.15.attn_v.weight",
+      "blk.23.attn_k.weight",
+      "blk.23.attn_v.weight",
+      "blk.28.attn_q.weight",
+      "blk.29.attn_q.weight",
+      "blk.30.attn_q.weight",
+      "blk.31.attn_q.weight",
+      "blk.32.attn_q.weight",
+      "blk.33.attn_q.weight",
+      "blk.34.attn_q.weight",
+      "blk.35.attn_q.weight",
+      "blk.36.attn_q.weight",
+      "blk.37.attn_q.weight",
+      "blk.38.attn_q.weight",
+      "blk.39.attn_q.weight",
+      "blk.44.attn_q.weight",
+      "blk.45.attn_q.weight",
+      "blk.46.attn_q.weight",
+      "blk.47.attn_q.weight"
+    ],
+    "n_changed": 36,
+    "n_untouched": 381,
+    "changed_layers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      11,
+      15,
+      23,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      44,
+      45,
+      46,
+      47
+    ],
+    "kv_upgrade_layers": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      11,
+      15,
+      23
+    ],
+    "n_ffn_changed": 0,
+    "n_attn_output_changed": 0,
+    "n_protected_donors_changed": 0,
+    "donor_savings_bytes": 13631488,
+    "upgrade_cost_bytes": 8679424,
+    "net_delta_bytes": -4952064,
+    "net_delta_mb": -4.723,
+    "projected_total_bytes": 10735628064
+  },
+  "guard_split_meta": {
+    "n_total": 1536,
+    "n_clean": 1533,
+    "n_dropped_leak": 3,
+    "n_dropped_ngram": 3,
+    "n_dropped_text": 0,
+    "n_boilerplate_8grams": 160,
+    "ngram": 12,
+    "min_non_ctrl_hits": 1,
+    "min_text_match_chars": 48,
+    "used_tokenizer_text_check": true,
+    "used_domain_ids": true,
+    "n_guard_fw": 32,
+    "n_guard_stem": 16,
+    "n_guard_hm": 16,
+    "n_cal_fw": 563,
+    "n_cal_hm": 461,
+    "guard_source": "disjoint_train_holdout"
+  },
+  "patch_stats": {
+    "dst": "/results/e19_stage23_v1/stage2_s1a/Muse-Glimmer-1.5-30B-Nagi-E19-S1a.gguf",
+    "n_tensors": 731,
+    "bytes": 10735628064,
+    "gib": 9.9983
+  },
+  "verify_skipped": true,
+  "verify_logits": {
+    "skipped": true,
+    "reason": "skip_verify flag"
+  },
+  "layer_logs": [
+    {
+      "il": 0,
+      "tensors": {
+        "blk.0.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.003096,
+          "ldlq_mse": 0.002468,
+          "final_mse": 0.002458,
+          "fw_mse": 0.002293,
+          "hm_mse": 0.002612,
+          "fw_top5": 0.002551
+        },
+        "blk.0.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.011707,
+          "ldlq_mse": 0.007222,
+          "final_mse": 0.007171,
+          "fw_mse": 0.00712,
+          "hm_mse": 0.00722,
+          "fw_top5": 0.007304
+        }
+      },
+      "vo_gauge": null,
+      "s": 9.2
+    },
+    {
+      "il": 1,
+      "tensors": {
+        "blk.1.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.002844,
+          "ldlq_mse": 0.002047,
+          "final_mse": 0.002037,
+          "fw_mse": 0.00217,
+          "hm_mse": 0.001916,
+          "fw_top5": 0.002262
+        },
+        "blk.1.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.017111,
+          "ldlq_mse": 0.011577,
+          "final_mse": 0.011498,
+          "fw_mse": 0.012018,
+          "hm_mse": 0.010982,
+          "fw_top5": 0.012593
+        }
+      },
+      "vo_gauge": null,
+      "s": 7.6
+    },
+    {
+      "il": 2,
+      "tensors": {
+        "blk.2.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.002523,
+          "ldlq_mse": 0.001572,
+          "final_mse": 0.001562,
+          "fw_mse": 0.001691,
+          "hm_mse": 0.001442,
+          "fw_top5": 0.001801
+        },
+        "blk.2.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.01782,
+          "ldlq_mse": 0.010632,
+          "final_mse": 0.010545,
+          "fw_mse": 0.011522,
+          "hm_mse": 0.009635,
+          "fw_top5": 0.012207
+        }
+      },
+      "vo_gauge": null,
+      "s": 7.6
+    },
+    {
+      "il": 3,
+      "tensors": {
+        "blk.3.attn_k.weight": {
+          "qtype": "Q8_0",
+          "s2_mse": 0.009667,
+          "ldlq_mse": 0.005427,
+          "final_mse": 0.005427,
+          "fw_mse": 0.006565,
+          "hm_mse": 0.004518,
+          "fw_top5": 0.007201
+        },
+        "blk.3.attn_v.weight": {
+          "qtype": "Q8_0",
+          "s2_mse": 0.024891,
+          "ldlq_mse": 0.013136,
+          "final_mse": 0.013136,
+          "fw_mse": 0.014905,
+          "hm_mse": 0.01157,
+          "fw_top5": 0.016429
+        }
+      },
+      "vo_gauge": null,
+      "s": 1.7
+    },
+    {
+      "il": 4,
+      "tensors": {
+        "blk.4.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.001564,
+          "ldlq_mse": 0.001183,
+          "final_mse": 0.001175,
+          "fw_mse": 0.001293,
+          "hm_mse": 0.001061,
+          "fw_top5": 0.001469
+        },
+        "blk.4.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.011538,
+          "ldlq_mse": 0.008542,
+          "final_mse": 0.008467,
+          "fw_mse": 0.009091,
+          "hm_mse": 0.007832,
+          "fw_top5": 0.010784
+        }
+      },
+      "vo_gauge": null,
+      "s": 6.5
+    },
+    {
+      "il": 5,
+      "tensors": {
+        "blk.5.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.001919,
+          "ldlq_mse": 0.001503,
+          "final_mse": 0.00149,
+          "fw_mse": 0.001668,
+          "hm_mse": 0.001328,
+          "fw_top5": 0.001907
+        },
+        "blk.5.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.011037,
+          "ldlq_mse": 0.008842,
+          "final_mse": 0.008771,
+          "fw_mse": 0.009978,
+          "hm_mse": 0.007628,
+          "fw_top5": 0.011591
+        }
+      },
+      "vo_gauge": null,
+      "s": 6.5
+    },
+    {
+      "il": 7,
+      "tensors": {
+        "blk.7.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.009037,
+          "ldlq_mse": 0.006746,
+          "final_mse": 0.006695,
+          "fw_mse": 0.00758,
+          "hm_mse": 0.005871,
+          "fw_top5": 0.008807
+        },
+        "blk.7.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.0172,
+          "ldlq_mse": 0.013278,
+          "final_mse": 0.013178,
+          "fw_mse": 0.015737,
+          "hm_mse": 0.010756,
+          "fw_top5": 0.018574
+        }
+      },
+      "vo_gauge": null,
+      "s": 7.5
+    },
+    {
+      "il": 11,
+      "tensors": {
+        "blk.11.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.011475,
+          "ldlq_mse": 0.008592,
+          "final_mse": 0.00854,
+          "fw_mse": 0.009881,
+          "hm_mse": 0.007303,
+          "fw_top5": 0.012618
+        },
+        "blk.11.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.024684,
+          "ldlq_mse": 0.018851,
+          "final_mse": 0.018728,
+          "fw_mse": 0.021795,
+          "hm_mse": 0.015703,
+          "fw_top5": 0.027767
+        }
+      },
+      "vo_gauge": null,
+      "s": 6.5
+    },
+    {
+      "il": 15,
+      "tensors": {
+        "blk.15.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.011703,
+          "ldlq_mse": 0.009455,
+          "final_mse": 0.009409,
+          "fw_mse": 0.011387,
+          "hm_mse": 0.007549,
+          "fw_top5": 0.016991
+        },
+        "blk.15.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.024078,
+          "ldlq_mse": 0.020455,
+          "final_mse": 0.02037,
+          "fw_mse": 0.023846,
+          "hm_mse": 0.016844,
+          "fw_top5": 0.035256
+        }
+      },
+      "vo_gauge": null,
+      "s": 7.6
+    },
+    {
+      "il": 23,
+      "tensors": {
+        "blk.23.attn_k.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.036424,
+          "ldlq_mse": 0.03247,
+          "final_mse": 0.032431,
+          "fw_mse": 0.033208,
+          "hm_mse": 0.031689,
+          "fw_top5": 0.052887
+        },
+        "blk.23.attn_v.weight": {
+          "qtype": "Q4_K",
+          "s2_mse": 0.069505,
+          "ldlq_mse": 0.062576,
+          "final_mse": 0.062576,
+          "fw_mse": 0.060452,
+          "hm_mse": 0.064802,
+          "fw_top5": 0.089741
+        }
+      },
+      "vo_gauge": null,
+      "s": 7.6
+    },
+    {
+      "il": 28,
+      "tensors": {
+        "blk.28.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.027068,
+          "ldlq_mse": 0.027083,
+          "final_mse": 0.027053,
+          "fw_mse": 0.026226,
+          "hm_mse": 0.027913,
+          "fw_top5": 0.039555
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.4
+    },
+    {
+      "il": 29,
+      "tensors": {
+        "blk.29.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.036809,
+          "ldlq_mse": 0.036826,
+          "final_mse": 0.036792,
+          "fw_mse": 0.035318,
+          "hm_mse": 0.038289,
+          "fw_top5": 0.053276
+        }
+      },
+      "vo_gauge": null,
+      "s": 3.9
+    },
+    {
+      "il": 30,
+      "tensors": {
+        "blk.30.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.026853,
+          "ldlq_mse": 0.026877,
+          "final_mse": 0.026839,
+          "fw_mse": 0.02386,
+          "hm_mse": 0.030193,
+          "fw_top5": 0.037191
+        }
+      },
+      "vo_gauge": null,
+      "s": 3.9
+    },
+    {
+      "il": 31,
+      "tensors": {
+        "blk.31.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.038527,
+          "ldlq_mse": 0.038531,
+          "final_mse": 0.038489,
+          "fw_mse": 0.035851,
+          "hm_mse": 0.041304,
+          "fw_top5": 0.056002
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.5
+    },
+    {
+      "il": 32,
+      "tensors": {
+        "blk.32.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.035932,
+          "ldlq_mse": 0.03593,
+          "final_mse": 0.035893,
+          "fw_mse": 0.032831,
+          "hm_mse": 0.038987,
+          "fw_top5": 0.049189
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.0
+    },
+    {
+      "il": 33,
+      "tensors": {
+        "blk.33.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.032429,
+          "ldlq_mse": 0.032431,
+          "final_mse": 0.032389,
+          "fw_mse": 0.027332,
+          "hm_mse": 0.037914,
+          "fw_top5": 0.043525
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.0
+    },
+    {
+      "il": 34,
+      "tensors": {
+        "blk.34.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.030055,
+          "ldlq_mse": 0.030067,
+          "final_mse": 0.030025,
+          "fw_mse": 0.02553,
+          "hm_mse": 0.034674,
+          "fw_top5": 0.039614
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.1
+    },
+    {
+      "il": 35,
+      "tensors": {
+        "blk.35.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.029408,
+          "ldlq_mse": 0.029409,
+          "final_mse": 0.029357,
+          "fw_mse": 0.024198,
+          "hm_mse": 0.03532,
+          "fw_top5": 0.042974
+        }
+      },
+      "vo_gauge": null,
+      "s": 3.9
+    },
+    {
+      "il": 36,
+      "tensors": {
+        "blk.36.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.033508,
+          "ldlq_mse": 0.033517,
+          "final_mse": 0.033462,
+          "fw_mse": 0.02592,
+          "hm_mse": 0.041086,
+          "fw_top5": 0.040696
+        }
+      },
+      "vo_gauge": null,
+      "s": 3.8
+    },
+    {
+      "il": 37,
+      "tensors": {
+        "blk.37.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.03695,
+          "ldlq_mse": 0.036944,
+          "final_mse": 0.036884,
+          "fw_mse": 0.02812,
+          "hm_mse": 0.046066,
+          "fw_top5": 0.04507
+        }
+      },
+      "vo_gauge": null,
+      "s": 3.9
+    },
+    {
+      "il": 38,
+      "tensors": {
+        "blk.38.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.02155,
+          "ldlq_mse": 0.021561,
+          "final_mse": 0.021505,
+          "fw_mse": 0.016028,
+          "hm_mse": 0.027716,
+          "fw_top5": 0.027332
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.0
+    },
+    {
+      "il": 39,
+      "tensors": {
+        "blk.39.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.030052,
+          "ldlq_mse": 0.030079,
+          "final_mse": 0.030016,
+          "fw_mse": 0.021382,
+          "hm_mse": 0.039416,
+          "fw_top5": 0.039208
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.0
+    },
+    {
+      "il": 44,
+      "tensors": {
+        "blk.44.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.0264,
+          "ldlq_mse": 0.026431,
+          "final_mse": 0.026367,
+          "fw_mse": 0.01963,
+          "hm_mse": 0.033235,
+          "fw_top5": 0.03506
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.5
+    },
+    {
+      "il": 45,
+      "tensors": {
+        "blk.45.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.021237,
+          "ldlq_mse": 0.021264,
+          "final_mse": 0.02121,
+          "fw_mse": 0.017413,
+          "hm_mse": 0.024614,
+          "fw_top5": 0.031715
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.2
+    },
+    {
+      "il": 46,
+      "tensors": {
+        "blk.46.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.031713,
+          "ldlq_mse": 0.031735,
+          "final_mse": 0.031675,
+          "fw_mse": 0.023049,
+          "hm_mse": 0.040224,
+          "fw_top5": 0.039977
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.4
+    },
+    {
+      "il": 47,
+      "tensors": {
+        "blk.47.attn_q.weight": {
+          "qtype": "IQ4_XS",
+          "s2_mse": 0.032151,
+          "ldlq_mse": 0.032186,
+          "final_mse": 0.032137,
+          "fw_mse": 0.02367,
+          "hm_mse": 0.041331,
+          "fw_top5": 0.046418
+        }
+      },
+      "vo_gauge": null,
+      "s": 4.3
+    }
+  ],
+  "wall_s": 335.73
+}

@@ -1,4 +1,4 @@
-"""Render a clean, minimal publication-grade 2x Retina (2880x1620) paired-bar figure via HTML/SVG + Chrome."""
+"""Render a clean, classic Blue & White publication-grade 2x Retina (2880x1620) benchmark figure via HTML/SVG + Chrome."""
 
 from __future__ import annotations
 
@@ -11,19 +11,32 @@ CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
 def _build_html(data: dict) -> str:
+    kpis = data["kpis"]
     rows = data["downstream_rows"]
     kl_rows = data["kl_rows"]
+    tail_pills = data.get("tail_pills", [])
 
-    # Left panel paired horizontal bars (70% .. 100% scale, broken axis indicator)
-    lo, hi = 70.0, 100.0
-    bar_max_w = 270.0
+    # KPI strip
+    kpi_html = []
+    for k in kpis:
+        kpi_html.append(
+            f'<div class="kpi">'
+            f'  <div class="kpi-lbl">{k["label"]}</div>'
+            f'  <div class="kpi-val">{k["value"]}</div>'
+            f'  <div class="kpi-sub">{k["sub"]}</div>'
+            f'</div>'
+        )
+
+    # Left panel paired horizontal bars (80% .. 100% scale, crisp broken-axis clarity)
+    lo, hi = 80.0, 100.0
+    bar_max_w = 278.0
 
     def _w_ds(val: float) -> float:
-        return max(4.0, (max(lo, min(hi, val)) - lo) / (hi - lo) * bar_max_w)
+        return max(6.0, (max(lo, min(hi, val)) - lo) / (hi - lo) * bar_max_w)
 
     ds_grid = "".join(
-        f'<line x1="{_w_ds(t):.1f}" y1="0" x2="{_w_ds(t):.1f}" y2="44" stroke="#E9E4DA" stroke-width="1"/>'
-        for t in (75, 80, 85, 90, 95, 100)
+        f'<line x1="{_w_ds(t):.1f}" y1="0" x2="{_w_ds(t):.1f}" y2="42" stroke="#E2E8F0" stroke-width="1"/>'
+        for t in (85, 90, 95, 100)
     )
     ds_html = []
     for r in rows:
@@ -32,14 +45,23 @@ def _build_html(data: dict) -> str:
         nw = _w_ds(float(r["nagi"]))
         uw = _w_ds(float(r["unsloth"]))
         d_cls = "d-pos" if r["delta_kind"] == "pos" else ("d-neg" if r["delta_kind"] == "neg" else "d-tie")
+        bf16_line = ""
+        if r.get("bf16_ref") is not None:
+            bx = _w_ds(float(r["bf16_ref"]))
+            bf16_line = (
+                f'<line x1="{bx:.1f}" y1="2" x2="{bx:.1f}" y2="40" '
+                f'stroke="#0F4C81" stroke-width="1.25" stroke-dasharray="3,2.5" opacity="0.72"/>'
+            )
+        bar_fill = "#1D4ED8" if not is_avg else "#0F3D91"
         svg = (
-            f'<svg width="346" height="44" viewBox="0 0 346 44" xmlns="http://www.w3.org/2000/svg">'
+            f'<svg width="356" height="42" viewBox="0 0 356 42" xmlns="http://www.w3.org/2000/svg">'
             f'{ds_grid}'
-            f'<line x1="0.5" y1="0" x2="0.5" y2="44" stroke="#CFC9BC" stroke-width="1"/>'
-            f'<rect x="1" y="7" width="{nw:.1f}" height="13" rx="1.5" fill="#C2410C"/>'
-            f'<rect x="1" y="24" width="{uw:.1f}" height="13" rx="1.5" fill="#C7C3B8"/>'
-            f'<text x="{nw + 8:.1f}" y="17.5" font-family="SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" fill="#18181B">{r["nagi_str"]}</text>'
-            f'<text x="{uw + 8:.1f}" y="34.5" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#71717A">{r["unsloth_str"]}</text>'
+            f'<line x1="0.5" y1="0" x2="0.5" y2="42" stroke="#94A3B8" stroke-width="1"/>'
+            f'<rect x="1" y="6" width="{nw:.1f}" height="13" rx="2" fill="{bar_fill}"/>'
+            f'<rect x="1" y="23" width="{uw:.1f}" height="13" rx="2" fill="#CBD5E1"/>'
+            f'{bf16_line}'
+            f'<text x="{nw + 8:.1f}" y="16.5" font-family="SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" fill="#0B2545">{r["nagi_str"]}</text>'
+            f'<text x="{uw + 8:.1f}" y="33.5" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748B">{r["unsloth_str"]}</text>'
             f'</svg>'
         )
         sub_html = f'<div class="sub">{r["sub"]}</div>' if r.get("sub") else ""
@@ -47,55 +69,62 @@ def _build_html(data: dict) -> str:
             f'<div class="{cls}">'
             f'  <div class="lbl"><div class="name">{r["name"]}</div>{sub_html}</div>'
             f'  <div class="viz">{svg}</div>'
-            f'  <div class="delta {d_cls}">{r["delta_str"]}</div>'
+            f'  <div class="delta-wrap"><span class="delta {d_cls}">{r["delta_str"]}</span></div>'
             f'</div>'
         )
 
     ds_ticks = "".join(
-        f'<span style="left:{_w_ds(t):.1f}px">{t}%</span>' for t in (70, 80, 90, 100)
+        f'<span style="left:{_w_ds(t):.1f}px">{t}%</span>' for t in (80, 85, 90, 95, 100)
     )
 
-    # Right panel KL bars (true 0.00 .. 0.25 baseline)
-    kl_max = 0.25
-    kl_max_w = 248.0
+    # Right panel KL bars (true 0.00 .. 0.30 baseline)
+    kl_max = 0.30
+    kl_max_w = 242.0
 
     def _w_kl(val: float) -> float:
-        return (val / kl_max) * kl_max_w
+        return min(kl_max_w, (val / kl_max) * kl_max_w)
 
     kl_grid = "".join(
-        f'<line x1="{_w_kl(t):.1f}" y1="0" x2="{_w_kl(t):.1f}" y2="38" stroke="#E9E4DA" stroke-width="1"/>'
-        for t in (0.05, 0.10, 0.15, 0.20, 0.25)
+        f'<line x1="{_w_kl(t):.1f}" y1="0" x2="{_w_kl(t):.1f}" y2="34" stroke="#E2E8F0" stroke-width="1"/>'
+        for t in (0.05, 0.10, 0.15, 0.20, 0.25, 0.30)
     )
     kl_html = []
     for k in kl_rows:
-        if k.get("divider_before"):
-            kl_html.append('<div class="kl-sep"></div>')
+        is_sum = bool(k.get("is_summary", False))
+        cls = "kl-row kl-summary" if is_sum else "kl-row"
         nw = _w_kl(float(k["nagi"]))
         uw = _w_kl(float(k["unsloth"]))
-        is_warn = bool(k.get("is_tradeoff", False))
-        bar_col = "#B45309" if is_warn else "#C2410C"
-        d_cls = "d-neg" if is_warn else "d-pos"
+        bar_col = "#0F3D91" if is_sum else "#1D4ED8"
         svg = (
-            f'<svg width="318" height="38" viewBox="0 0 318 38" xmlns="http://www.w3.org/2000/svg">'
+            f'<svg width="308" height="34" viewBox="0 0 308 34" xmlns="http://www.w3.org/2000/svg">'
             f'{kl_grid}'
-            f'<line x1="0.5" y1="0" x2="0.5" y2="38" stroke="#CFC9BC" stroke-width="1"/>'
-            f'<rect x="1" y="5" width="{nw:.1f}" height="12" rx="1.5" fill="{bar_col}"/>'
-            f'<rect x="1" y="21" width="{uw:.1f}" height="12" rx="1.5" fill="#C7C3B8"/>'
-            f'<text x="{nw + 8:.1f}" y="15" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="{bar_col}">{k["nagi"]:.3f}</text>'
-            f'<text x="{uw + 8:.1f}" y="31" font-family="SF Mono, Menlo, monospace" font-size="11" fill="#71717A">{k["unsloth"]:.3f}</text>'
+            f'<line x1="0.5" y1="0" x2="0.5" y2="34" stroke="#94A3B8" stroke-width="1"/>'
+            f'<rect x="1" y="4" width="{nw:.1f}" height="11" rx="2" fill="{bar_col}"/>'
+            f'<rect x="1" y="19" width="{uw:.1f}" height="11" rx="2" fill="#CBD5E1"/>'
+            f'<text x="{nw + 7:.1f}" y="13.2" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="{bar_col}">{k["nagi"]:.3f}</text>'
+            f'<text x="{uw + 7:.1f}" y="28.2" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#64748B">{k["unsloth"]:.3f}</text>'
             f'</svg>'
         )
         kl_html.append(
-            f'<div class="kl-row">'
+            f'<div class="{cls}">'
             f'  <div class="kl-lbl">{k["name"]}</div>'
             f'  <div class="viz">{svg}</div>'
-            f'  <div class="delta {d_cls}">{k["delta"]}</div>'
+            f'  <div class="delta-wrap"><span class="delta d-pos">{k["delta"]}</span></div>'
             f'</div>'
         )
 
     kl_ticks = "".join(
-        f'<span style="left:{_w_kl(t):.1f}px">{t:.2f}</span>' for t in (0.00, 0.10, 0.20)
+        f'<span style="left:{_w_kl(t):.1f}px">{t:.2f}</span>' for t in (0.00, 0.10, 0.20, 0.30)
     )
+
+    pills_html = ""
+    if tail_pills:
+        pills_html = '<div class="tail-strip">' + "".join(
+            f'<div class="tail-pill"><span class="tp-k">{p["k"]}</span>'
+            f'<span class="tp-v">{p["v"]}</span>'
+            f'<span class="tp-d">{p["d"]}</span></div>'
+            for p in tail_pills
+        ) + "</div>"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -107,15 +136,20 @@ def _build_html(data: dict) -> str:
     width: 1440px;
     height: 810px;
     overflow: hidden;
-    background: #FAF8F4;
-    color: #18181B;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    background: #FFFFFF;
+    color: #0F172A;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
+  }}
+  .top-bar {{
+    width: 1440px;
+    height: 5px;
+    background: linear-gradient(90deg, #0B2545 0%, #1D4ED8 55%, #3B82F6 100%);
   }}
   .page {{
     width: 1440px;
-    height: 810px;
-    padding: 46px 56px 38px 56px;
+    height: 805px;
+    padding: 28px 48px 24px 48px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -126,161 +160,246 @@ def _build_html(data: dict) -> str:
     display: flex;
     justify-content: space-between;
     align-items: flex-end;
-    padding-bottom: 18px;
-    border-bottom: 1.5px solid #18181B;
+    padding-bottom: 14px;
+    border-bottom: 1.5px solid #CBD5E1;
+  }}
+  .eyebrow {{
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #1D4ED8;
+    margin-bottom: 4px;
   }}
   h1 {{
-    font-family: Georgia, "Iowan Old Style", serif;
-    font-size: 34px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    color: #141413;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    color: #0B2545;
     line-height: 1.1;
   }}
   .meta {{
-    margin-top: 8px;
+    margin-top: 6px;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 13px;
-    color: #52525B;
+    font-size: 12.2px;
+    color: #475569;
     font-variant-numeric: tabular-nums;
   }}
-  .meta strong {{ color: #18181B; font-weight: 600; }}
+  .meta strong {{ color: #0B2545; font-weight: 700; }}
   .legend {{
     display: flex;
-    gap: 24px;
+    gap: 20px;
     align-items: center;
-    padding-bottom: 3px;
-    font-size: 13.5px;
+    padding: 8px 14px;
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 6px;
+    font-size: 12.8px;
   }}
   .leg {{ display: flex; align-items: center; gap: 8px; white-space: nowrap; }}
-  .sw-n {{ width: 15px; height: 11px; border-radius: 1.5px; background: #C2410C; display: inline-block; }}
-  .sw-u {{ width: 15px; height: 11px; border-radius: 1.5px; background: #C7C3B8; display: inline-block; }}
-  .leg-n {{ font-weight: 700; color: #18181B; }}
-  .leg-u {{ color: #6B7280; }}
+  .sw-n {{ width: 14px; height: 10px; border-radius: 2px; background: #1D4ED8; display: inline-block; }}
+  .sw-u {{ width: 14px; height: 10px; border-radius: 2px; background: #CBD5E1; display: inline-block; }}
+  .sw-b {{ width: 14px; height: 0; border-top: 2px dashed #0F4C81; display: inline-block; }}
+  .leg-n {{ font-weight: 700; color: #0B2545; }}
+  .leg-u {{ color: #475569; font-weight: 500; }}
+
+  /* KPI Strip */
+  .kpi-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-top: 16px;
+  }}
+  .kpi {{
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-top: 3px solid #1D4ED8;
+    border-radius: 6px;
+    padding: 12px 16px;
+  }}
+  .kpi-lbl {{
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #475569;
+  }}
+  .kpi-val {{
+    margin-top: 4px;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 24px;
+    font-weight: 800;
+    color: #0B2545;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }}
+  .kpi-sub {{
+    margin-top: 3px;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11.2px;
+    color: #1D4ED8;
+    font-weight: 600;
+  }}
 
   /* Main 2-col body */
   .main {{
     display: grid;
-    grid-template-columns: 730px 1px 1fr;
-    gap: 44px;
+    grid-template-columns: 708px 1px 1fr;
+    gap: 32px;
     flex: 1;
-    padding: 34px 0 22px 0;
+    padding: 18px 0 12px 0;
     align-items: start;
   }}
-  .v-rule {{ background: #E3DDD2; width: 1px; height: 100%; }}
+  .v-rule {{ background: #E2E8F0; width: 1px; height: 100%; }}
 
   .sec-head {{
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    margin-bottom: 20px;
+    margin-bottom: 10px;
   }}
   .sec-title {{
-    font-size: 15.5px;
-    font-weight: 700;
+    font-size: 14.8px;
+    font-weight: 800;
     letter-spacing: -0.01em;
-    color: #18181B;
+    color: #0B2545;
   }}
   .sec-dir {{
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11.5px;
-    color: #71717A;
+    font-size: 11px;
+    font-weight: 600;
+    color: #1D4ED8;
+    background: #EFF6FF;
+    padding: 2px 8px;
+    border-radius: 99px;
+    border: 1px solid #DBEAFE;
   }}
 
   /* Left rows */
   .row {{
     display: grid;
-    grid-template-columns: 230px 356px 124px;
+    grid-template-columns: 238px 362px 96px;
     align-items: center;
-    padding: 15px 10px;
-    border-bottom: 1px solid #ECE7DD;
+    padding: 9px 10px;
+    border-bottom: 1px solid #F1F5F9;
   }}
   .row:last-of-type {{ border-bottom: none; }}
   .row-summary {{
-    background: #F3EFE7;
-    border-top: 1.5px solid #D1CBBF;
-    border-bottom: 1.5px solid #D1CBBF;
-    border-radius: 2px;
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-radius: 5px;
+    margin-bottom: 4px;
   }}
-  .name {{ font-size: 15px; font-weight: 600; color: #18181B; }}
-  .row-summary .name {{ font-weight: 700; }}
+  .name {{ font-size: 13.8px; font-weight: 700; color: #0F172A; }}
+  .row-summary .name {{ color: #0B2545; font-weight: 800; }}
   .sub {{
-    margin-top: 3px;
+    margin-top: 2px;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11.2px;
-    color: #71717A;
+    font-size: 10.6px;
+    color: #64748B;
   }}
   .viz {{ display: flex; align-items: center; }}
+  .delta-wrap {{ text-align: right; }}
   .delta {{
-    text-align: right;
+    display: inline-block;
+    padding: 3px 8px;
+    border-radius: 4px;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 13.5px;
+    font-size: 12px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
   }}
-  .d-pos {{ color: #0F766E; }}
-  .d-tie {{ color: #71717A; font-weight: 500; }}
-  .d-neg {{ color: #B45309; }}
+  .d-pos {{ color: #1D4ED8; background: #EFF6FF; border: 1px solid #BFDBFE; }}
+  .d-tie {{ color: #475569; background: #F1F5F9; border: 1px solid #E2E8F0; }}
+  .d-neg {{ color: #64748B; background: #F8FAFC; border: 1px solid #E2E8F0; }}
 
   .axis {{
     position: relative;
-    height: 20px;
-    border-top: 1px solid #CFC9BC;
+    height: 18px;
+    border-top: 1px solid #CBD5E1;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11px;
-    color: #8C8A82;
-    margin-top: 6px;
+    font-size: 10.5px;
+    color: #64748B;
+    margin-top: 4px;
   }}
-  .axis span {{ position: absolute; top: 5px; transform: translateX(-50%); }}
-  .axis-ds {{ margin-left: 240px; width: 270px; }}
-  .axis-kl {{ margin-left: 122px; width: 248px; }}
+  .axis span {{ position: absolute; top: 4px; transform: translateX(-50%); }}
+  .axis-ds {{ margin-left: 248px; width: 278px; }}
+  .axis-kl {{ margin-left: 162px; width: 242px; }}
 
   /* Right rows */
   .kl-row {{
     display: grid;
-    grid-template-columns: 122px 322px 66px;
+    grid-template-columns: 156px 312px 76px;
     align-items: center;
-    padding: 11px 0;
-    border-bottom: 1px solid #ECE7DD;
+    padding: 7px 8px;
+    border-bottom: 1px solid #F1F5F9;
   }}
   .kl-row:last-of-type {{ border-bottom: none; }}
-  .kl-lbl {{ font-size: 14px; font-weight: 600; color: #18181B; }}
-  .kl-sep {{
-    margin: 8px 0 4px 0;
-    border-top: 1px dashed #D1CBBF;
+  .kl-summary {{
+    background: #EFF6FF;
+    border: 1px solid #BFDBFE;
+    border-radius: 5px;
+    margin-bottom: 4px;
   }}
+  .kl-lbl {{ font-size: 13px; font-weight: 700; color: #0F172A; }}
+  .kl-summary .kl-lbl {{ color: #0B2545; font-weight: 800; }}
+
+  .tail-strip {{
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-top: 12px;
+  }}
+  .tail-pill {{
+    background: #F8FAFC;
+    border: 1px solid #DBEAFE;
+    border-radius: 5px;
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }}
+  .tp-k {{ font-size: 10.2px; font-weight: 700; color: #475569; text-transform: uppercase; letter-spacing: 0.04em; }}
+  .tp-v {{ font-family: "SF Mono", Menlo, monospace; font-size: 12.2px; font-weight: 700; color: #0B2545; }}
+  .tp-d {{ font-family: "SF Mono", Menlo, monospace; font-size: 11px; font-weight: 700; color: #1D4ED8; }}
 
   /* Minimal footer */
   .footer {{
-    border-top: 1px solid #D9D3C7;
-    padding-top: 14px;
+    border-top: 1px solid #CBD5E1;
+    padding-top: 10px;
     display: flex;
     justify-content: space-between;
     align-items: center;
     font-family: "SF Mono", Menlo, monospace;
-    font-size: 11.8px;
-    color: #6B7280;
+    font-size: 11px;
+    color: #475569;
   }}
-  .footer-url {{ color: #C2410C; font-weight: 600; }}
+  .footer-url {{ color: #1D4ED8; font-weight: 700; white-space: nowrap; margin-left: 18px; }}
 </style>
 </head>
 <body>
+<div class="top-bar"></div>
 <div class="page">
   <div class="header">
     <div>
+      <div class="eyebrow">{data.get("eyebrow", "Nagi-CDQ E19 · Stock llama.cpp Sub-10 GiB 2-Bit Pareto Frontier")}</div>
       <h1>{data.get("title", "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS")}</h1>
-      <div class="meta">{data.get("meta_html", "<strong>9.998 GiB</strong> (&minus;4.8 MiB) &middot; 3.083 BPW &middot; Stock llama.cpp &middot; Full 1,064-prompt greedy eval")}</div>
+      <div class="meta">{data.get("meta_html", "")}</div>
     </div>
     <div class="legend">
-      <span class="leg"><span class="sw-n"></span><span class="leg-n">{data.get("legend_nagi", "Nagi IQ2_XXS (9.998 GiB)")}</span></span>
+      <span class="leg"><span class="sw-n"></span><span class="leg-n">{data.get("legend_nagi", "Nagi E19 (9.998 GiB)")}</span></span>
       <span class="leg"><span class="sw-u"></span><span class="leg-u">{data.get("legend_unsloth", "Unsloth UD-IQ2_XXS (10.003 GiB)")}</span></span>
+      <span class="leg"><span class="sw-b"></span><span class="leg-u">BF16 Ref (51.9 GiB)</span></span>
     </div>
   </div>
+
+  <div class="kpi-grid">{"".join(kpi_html)}</div>
 
   <div class="main">
     <div>
       <div class="sec-head">
-        <span class="sec-title">{data.get("left_title", "Downstream Accuracy")}</span>
+        <span class="sec-title">{data.get("left_title", "Gold-Standard n=3 Accuracy (T=0.6, max_tok=8192)")}</span>
         <span class="sec-dir">higher is better &uarr;</span>
       </div>
       {"".join(ds_html)}
@@ -291,16 +410,17 @@ def _build_html(data: dict) -> str:
 
     <div>
       <div class="sec-head">
-        <span class="sec-title">{data.get("right_title", "Held-Out BF16 Teacher KL (val_64)")}</span>
+        <span class="sec-title">{data.get("right_title", "Held-Out BF16 Teacher KL (val_128, Zero-Leak)")}</span>
         <span class="sec-dir">lower is better &darr;</span>
       </div>
       {"".join(kl_html)}
       <div class="axis axis-kl">{kl_ticks}</div>
+      {pills_html}
     </div>
   </div>
 
   <div class="footer">
-    <div>{data.get("footer_left", "56/56 K/V &rarr; Q4_K (0 FFN donors) &middot; CDQuant + LDLQ &middot; verify-logits 3/3 &middot; --jinja reasoning_effort=low")}</div>
+    <div>{data.get("footer_left", "")}</div>
     <div class="footer-url">huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF</div>
   </div>
 </div>
@@ -324,7 +444,7 @@ def render(data: dict, out_png: Path, html_path: Path) -> None:
         html_path.resolve().as_uri(),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"RENDERED_CLEAN_BARS: {out_png} ({out_png.stat().st_size:,} B)")
+    print(f"RENDERED_CLASSIC_BLUE_WHITE: {out_png} ({out_png.stat().st_size:,} B)")
 
 
 def main() -> None:

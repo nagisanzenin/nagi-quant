@@ -1089,6 +1089,21 @@ def _load_all_eval_forbidden_texts(cache_dir: Path) -> List[str]:
     return out
 
 
+_BOILERPLATE_PREFIXES = (
+    "Solve the following math problem step by step and put your final answer in \\boxed{}.\n\n",
+    "Solve the following math problem step by step and put your final answer in \\boxed{}.",
+    "Solve this multiple-choice STEM question carefully. End your response with 'Answer: <LETTER>'.\n\n",
+    "Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n",
+)
+
+
+def _strip_prompt_boilerplate(txt: str) -> str:
+    s = str(txt or "")
+    for bp in _BOILERPLATE_PREFIXES:
+        s = s.replace(bp, " ")
+    return s.strip()
+
+
 def _source_onpolicy_prompts(
     prep_dir: Path,
     cpu_dir: Optional[Path],
@@ -1103,8 +1118,9 @@ def _source_onpolicy_prompts(
     def _add(dom: str, txt: str) -> bool:
         if len(pools[dom]) >= raw_quotas[dom]:
             return False
-        nt = _norm_text(txt)
-        if not nt or nt in seen_norm or forbidden_idx.is_contaminated(txt):
+        body = _strip_prompt_boilerplate(txt)
+        nt = _norm_text(body)
+        if not nt or nt in seen_norm or forbidden_idx.is_contaminated(body):
             return False
         seen_norm.add(nt)
         pools[dom].append(txt)
@@ -1396,7 +1412,11 @@ def cmd_e20_onpolicy_prep(args: argparse.Namespace) -> None:
                 val_decoded_texts.append("".join(_decode_bpe_tokens(seq, tokenizer_tokens)))
             break
 
-    forbidden_idx = TextDedupIndex(eval_forbidden_texts + val_decoded_texts, min_match_chars=48)
+    forbidden_idx = TextDedupIndex(
+        [_strip_prompt_boilerplate(t) for t in eval_forbidden_texts]
+        + [_strip_prompt_boilerplate(t) for t in val_decoded_texts],
+        min_match_chars=48,
+    )
     print(
         f"[e20-onpolicy-prep] Forbidden index: eval_items={len(eval_forbidden_texts)}, "
         f"val128={val128_n}, val64={val64_n}, anchors={len(forbidden_idx.anchors)}",

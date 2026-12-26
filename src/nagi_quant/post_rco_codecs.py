@@ -261,6 +261,16 @@ def dequantize_q2_0_blocks(blocks: np.ndarray) -> np.ndarray:
     return (d * qs.astype(np.float32)).astype(np.float32, copy=False)
 
 
+def dequantize_iq4_xs(blocks: np.ndarray) -> np.ndarray:
+    """Bit-exact IQ4_XS dequantizer (id=23, 136 B / 256 weights)."""
+    raw = (
+        np.frombuffer(blocks, dtype=np.uint8)
+        if isinstance(blocks, (bytes, bytearray, memoryview))
+        else np.ascontiguousarray(blocks, dtype=np.uint8)
+    ).reshape(-1, 136)
+    return gq.dequantize(raw, gguf.GGMLQuantizationType.IQ4_XS).astype(np.float32, copy=False)
+
+
 def dequantize_blocks_any(blocks: np.ndarray, qtype_id: int) -> np.ndarray:
     if qtype_id == TYPE_Q2_0:
         return dequantize_q2_0_blocks(blocks)
@@ -841,6 +851,8 @@ def make_post_rco_linear(
             return DifferentiableIQ3SLinear(raw_bytes, out_features, in_features, device, train_codes=train_lattice_codes, compute_dtype=compute_dtype)
         if qtype_id == TYPE_IQ3_XXS:
             return DifferentiableIQ3XXSLinear(raw_bytes, out_features, in_features, device, compute_dtype=compute_dtype)
+        if qtype_id == TYPE_IQ4_XS:
+            return DifferentiableIQ4XSLinear(raw_bytes, out_features, in_features, device, compute_dtype=compute_dtype)
     if qtype_id in HOMOGENEOUS_SPECS:
         return UniversalHomogeneousLinear(raw_bytes, qtype_id, out_features, in_features, device, compute_dtype)
     raise ValueError(f"Unsupported qtype_id for Post-RCO linear: {qtype_id}")
@@ -1379,6 +1391,86 @@ class DifferentiableIQ2XXSLinear(nn.Module):
         return out.reshape(-1)
 
 
+class DifferentiableIQ4XSLinear(nn.Module):
+    """Fast bit-exact IQ4_XS (136 B / 256 w): int8 KVALUES_IQ4NL cache + FP16 d + 8x 6-bit signed ls in [-32..31]."""
+
+    def __init__(
+        self,
+        raw_bytes: np.ndarray | bytes,
+        out_features: int,
+        in_features: int,
+        device: torch.device,
+        compute_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        assert in_features % 256 == 0, f"in_features={in_features} not divisible by 256"
+        n_blocks = out_features * (in_features // 256)
+        raw_arr = (
+            np.frombuffer(raw_bytes, dtype=np.uint8)
+            if isinstance(raw_bytes, (bytes, bytearray, memoryview))
+            else np.ascontiguousarray(raw_bytes, dtype=np.uint8)
+        )
+        blocks_u8 = np.ascontiguousarray(raw_arr, dtype=np.uint8).reshape(n_blocks, 136)
+        tbl = _get_torch_tables(device)
+
+        b_t = torch.from_numpy(blocks_u8).to(device=device)
+        d_t = _fp16_le(b_t[:, :2]).reshape(n_blocks)
+        sh = _u16_le(b_t[:, 2:4])  # (n_blocks, 1)
+        sl = b_t[:, 4:8].to(torch.int32)
+        sl_nib = ((sl.unsqueeze(-1) >> tbl["s04"].reshape(1, 1, 2)) & 0x0F).reshape(n_blocks, 8)
+        sh_2 = (sh >> tbl["s_iq4_h"].reshape(1, 8)) & 0x03
+        ls_init = ((sl_nib | (sh_2 << 4)) - 32).float()
+        qs = (
+            (b_t[:, 8:136].to(torch.int32).reshape(n_blocks, 8, 1, 16) >> tbl["s04"].reshape(1, 1, 2, 1)) & 0x0F
+        ).reshape(n_blocks, 8, 1, 32).long()
+        q_int8 = tbl["kvalues_iq4nl"][qs].to(torch.int8).contiguous()
+
+        self.qtype_id = TYPE_IQ4_XS
+        self.out_features = out_features
+        self.in_features = in_features
+        self.n_blocks = n_blocks
+        self.compute_dtype = compute_dtype
+        self._raw_blocks_cpu = blocks_u8.copy()
+
+        self.register_buffer("d_orig", d_t)
+        self.register_buffer("q_int8", q_int8)
+        self.d_mult = nn.Parameter(torch.ones(n_blocks, device=device, dtype=torch.float32))
+        self.ls = nn.Parameter(ls_init)
+
+    def dequant_weight(self) -> torch.Tensor:
+        d_eff = _ste_fp16(self.d_orig * self.d_mult)
+        sc_eff = _ste_round_clamp(self.ls, -32.0, 31.0)
+        dl = (d_eff[:, None] * sc_eff).to(self.compute_dtype).reshape(self.n_blocks, 8, 1, 1)
+        return (dl * self.q_int8.to(self.compute_dtype)).reshape(self.out_features, self.in_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.dequant_weight().to(x.dtype))
+
+    @torch.no_grad()
+    def clamp_ste_params_(self) -> None:
+        self.d_mult.clamp_(0.5, 2.0)
+        self.ls.clamp_(-32.49, 31.49)
+
+    @torch.no_grad()
+    def export_raw_bytes(self) -> np.ndarray:
+        n = self.n_blocks
+        out = self._raw_blocks_cpu.copy()
+        d_f16 = (self.d_orig * self.d_mult).detach().cpu().numpy().astype(np.float16)
+        out[:, 0:2] = d_f16.reshape(n, 1).view(np.uint8)
+        u = np.clip(np.rint(self.ls.detach().cpu().numpy()).astype(np.int32) + 32, 0, 63).astype(np.uint16)
+        sl = (u & 0x0F).astype(np.uint8).reshape(n, 4, 2)
+        sh = ((u >> 4) & 0x03).astype(np.uint16)
+        shifts = np.arange(8, dtype=np.uint16).reshape(1, 8) * 2
+        scales_h = (sh << shifts).sum(axis=-1, dtype=np.uint16)
+        out[:, 2:4] = scales_h.reshape(n, 1).view(np.uint8)
+        out[:, 4:8] = sl[:, :, 0] | (sl[:, :, 1] << 4)
+        return out.reshape(-1)
+
+    @torch.no_grad()
+    def export_packed_bytes(self) -> bytes:
+        return self.export_raw_bytes().tobytes()
+
+
 # ---------------------------------------------------------------------------
 # Polyak-Budgeted Efficiency-Ranked Discrete Sweeps (T2b Sub-Scales + T2c Lattice)
 # ---------------------------------------------------------------------------
@@ -1389,15 +1481,19 @@ def collect_subscale_polyak_candidates(
     g_ls: torch.Tensor,
     max_frac: float = 0.015,
 ) -> Optional[Dict[str, torch.Tensor]]:
-    """Collect top efficiency-ranked 4-bit sub-scale (+/-1) candidates for Polyak-budgeted descent."""
+    """Collect top efficiency-ranked sub-scale (+/-1) candidates for Polyak-budgeted descent."""
+    is_iq4 = (mod.qtype_id == TYPE_IQ4_XS)
+    lo_ls, hi_ls = (-32.0, 31.0) if is_iq4 else (0.0, 15.0)
     d_q = (mod.d_orig * mod.d_mult).detach().to(torch.float16).float()
-    ls_cur = mod.ls.detach().clamp(0.0, 15.0).round()
+    ls_cur = mod.ls.detach().clamp(lo_ls, hi_ls).round()
     g_f = g_ls.float()
-    ls_cand = (ls_cur - torch.sign(g_f)).clamp(0.0, 15.0)
+    ls_cand = (ls_cur - torch.sign(g_f)).clamp(lo_ls, hi_ls)
     dls = ls_cand - ls_cur
     gain = -g_f * dls  # exact first-order loss drop > 0
     if mod.qtype_id == TYPE_IQ3_S:
         step_coeff = 2.0
+    elif is_iq4:
+        step_coeff = 1.0
     elif mod.qtype_id == TYPE_IQ3_XXS:
         step_coeff = 0.5
     else:
@@ -1411,7 +1507,7 @@ def collect_subscale_polyak_candidates(
     flat_idx = torch.nonzero(valid.reshape(-1), as_tuple=False).squeeze(1)
     eff = gain.reshape(-1)[flat_idx] / dw2.reshape(-1)[flat_idx]
     gn = gain.reshape(-1)[flat_idx]
-    nv = ls_cand.reshape(-1)[flat_idx].to(torch.uint8)
+    nv = ls_cand.reshape(-1)[flat_idx].to(torch.int8 if is_iq4 else torch.uint8)
     k_cap = max(32, int(mod.ls.numel() * max_frac))
     if n_val > k_cap:
         top_e, top_i = torch.topk(eff, k=k_cap)

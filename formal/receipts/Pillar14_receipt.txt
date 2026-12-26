@@ -1,0 +1,19 @@
+=== LEAN VERSION ===
+Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+=== TARGET FILE ===
+formal/Pillar14_OODTail_Condorcet_PostNorm.lean
+=== COMPILE & AXIOM AUDIT ===
+'Pillar14.theorem14a_qep_ood_degradation_and_minimax_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar14.theorem14a_ledoit_wolf_ood_shrinkage' depends on axioms: [propext]
+'Pillar14.theorem14b_tail_dispersion_chain_penalty' depends on axioms: [propext]
+'Pillar14.theorem14b_heterogeneous_kpair_chain_penalty' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar14.theorem14c_condorcet_phase_transition' depends on axioms: [propext]
+'Pillar14.theorem14c_frontier_gap_compression' depends on axioms: [propext]
+'Pillar14.theorem14d_finite_cvar_upper_bound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar14.theorem14d_huber_tail_slope_domination' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar14.theorem14d_zero_shrinkage_fkl_rkl_blend' depends on axioms: [propext]
+'Pillar14.theorem14e_orthogonal_diagonal_commutation_defect' depends on axioms: [propext]
+'Pillar14.theorem14e_exact_swiglu_and_gqa_vo_gauges' does not depend on any axioms
+'Pillar14.theorem14f_qfield_nonvacuity' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Pillar14.theorem14g_concrete_empirical_witnesses' does not depend on any axioms
+=== EXIT CODE: 0 ===

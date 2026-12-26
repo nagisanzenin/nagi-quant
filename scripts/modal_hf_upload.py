@@ -21,7 +21,7 @@ vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=False)
 upload_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install("huggingface_hub>=0.27.0", "hf_transfer>=0.1.9")
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "HF_XET_HIGH_PERFORMANCE": "1"})
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "HF_XET_HIGH_PERFORMANCE": "0"})
 )
 
 
@@ -72,7 +72,7 @@ def upload_gguf_and_card(
         repo_id=repo_id,
         repo_type="model",
         operations=ops,
-        commit_message=f"Release {path_in_repo} + updated Model Card & benchmark chart (E18c v1.2 Zero-Leak)",
+        commit_message=f"Release {path_in_repo} (E19 Option X+, 9.9983 GiB, -24.7% val_128 KL) + updated Model Card & classic blue-white benchmark chart",
     )
     res = {
         "status": "ok",

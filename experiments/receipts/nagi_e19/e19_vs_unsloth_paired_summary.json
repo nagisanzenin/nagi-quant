@@ -1,0 +1,101 @@
+{
+  "config": {
+    "n_samples": 3,
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 40,
+    "reasoning_effort": "low",
+    "max_tokens": 8192,
+    "ctx_size": 10240,
+    "grader": "v2",
+    "paired_gens": 2754,
+    "total_gens": 2792,
+    "coverage_pct": 98.64,
+    "missing_math_gens": 14,
+    "missing_mmlu_gens": 24
+  },
+  "models": {
+    "nagi_e19": {
+      "gguf": "Muse-Glimmer-1.5-30B-Nagi-IQ2_XXS.gguf",
+      "bytes": 10735628064,
+      "gib": 9.9983
+    },
+    "unsloth_ud_iq2_xxs": {
+      "gguf": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+      "bytes": 10740580128,
+      "gib": 10.0029
+    },
+    "bf16_reference": {
+      "gguf": "Muse-Glimmer-1.5-30B-BF16.gguf",
+      "bytes": 55725521120,
+      "gib": 51.8984,
+      "mmlu_n1_pct": 87.5
+    }
+  },
+  "paired_results": {
+    "math500": {
+      "n_gens": 1486,
+      "n_full_items": 493,
+      "n_p1_items": 495,
+      "e19_avg3": 97.38,
+      "u_avg3_paired": 97.64,
+      "u_avg3_full": 97.47,
+      "e19_maj3": 98.78,
+      "u_maj3_paired": 98.58,
+      "u_maj3_full": 98.4,
+      "e19_pass1": 97.98,
+      "u_pass1_paired": 98.38,
+      "e19_truncs": 0,
+      "e19_loops": 0
+    },
+    "mmlu_pro_stem": {
+      "n_gens": 576,
+      "n_full_items": 187,
+      "n_p1_items": 193,
+      "e19_avg3": 90.62,
+      "u_avg3_paired": 89.06,
+      "u_avg3_full": 88.17,
+      "e19_maj3": 91.44,
+      "u_maj3_paired": 89.3,
+      "u_maj3_full": 88.5,
+      "e19_pass1": 91.71,
+      "u_pass1_paired": 88.08,
+      "e19_truncs": 0,
+      "e19_loops": 0
+    },
+    "humaneval": {
+      "n_gens": 492,
+      "n_full_items": 164,
+      "e19_avg3": 98.58,
+      "u_avg3_full": 99.59,
+      "e19_pass1": 98.17,
+      "u_pass1_full": 99.39,
+      "e19_truncs": 3,
+      "e19_loops": 2
+    },
+    "json200": {
+      "n_gens": 200,
+      "e19_strict": 100.0,
+      "u_strict": 100.0
+    },
+    "macro_3bench": {
+      "e19_avg3_paired": 95.53,
+      "u_avg3_paired": 95.43,
+      "u_avg3_full": 95.08,
+      "e19_maj3_paired": 96.27,
+      "u_maj3_paired": 95.82,
+      "e19_pass1_paired": 95.95,
+      "u_pass1_paired": 95.29,
+      "e18c_avg3_full": 94.28
+    },
+    "overall_health": {
+      "e19_loops": 2,
+      "e19_loop_rate_pct": 0.073,
+      "e19_truncs": 3,
+      "u_loops": 0,
+      "u_truncs": 0,
+      "e18c_loops": 6,
+      "e18c_truncs": 2
+    }
+  }
+}

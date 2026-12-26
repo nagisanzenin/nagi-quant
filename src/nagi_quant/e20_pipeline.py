@@ -2791,10 +2791,47 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
             d: int(math.ceil((train_targets[d] + val_targets[d]) * 1.15))
             for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
         }
-        early_total_goal = int(math.ceil((n_train + n_val) * 1.15))
         early_clean_by_dom = {"harmony_math": 0, "harmony_sci_chat": 0, "harmony_code": 0}
+        # Dynamic per-domain queues: NEVER waste GPU slots on already-satisfied domains!
+        dom_queues: Dict[str, List[str]] = {
+            d: list(prompt_pools[d]) for d in ("harmony_math", "harmony_sci_chat", "harmony_code")
+        }
+        dom_in_flight: Dict[str, int] = {"harmony_math": 0, "harmony_sci_chat": 0, "harmony_code": 0}
+        # Weighted round-robin favoring harmony_math (lowest long-gen yield ~58%) 2:1 over sci/code
+        dom_rr = ["harmony_math", "harmony_math", "harmony_sci_chat", "harmony_code"]
+        rr_cursor = 0
+        fut_to_dom: Dict[concurrent.futures.Future, str] = {}
+
+        def _pick_next_job() -> Optional[Tuple[str, str]]:
+            nonlocal rr_cursor
+            for _ in range(len(dom_rr)):
+                d = dom_rr[rr_cursor % len(dom_rr)]
+                rr_cursor += 1
+                if not dom_queues[d]:
+                    continue
+                # Stop launching new prompts for domain d once clean + conservative 50% of in-flight >= goal
+                if early_clean_by_dom[d] >= early_dom_goals[d]:
+                    continue
+                if early_clean_by_dom[d] + int(dom_in_flight[d] * 0.5) >= early_dom_goals[d] + 4:
+                    continue
+                return d, dom_queues[d].pop(0)
+            # Second pass: top up any still-short domain even if in-flight buffer is full
+            for d in ("harmony_math", "harmony_sci_chat", "harmony_code"):
+                if dom_queues[d] and early_clean_by_dom[d] < early_dom_goals[d]:
+                    return d, dom_queues[d].pop(0)
+            return None
+
         try:
-            active_futs = {ex.submit(_roll_one, j) for j in roll_jobs}
+            active_futs: set = set()
+            while len(active_futs) < parallel:
+                nxt = _pick_next_job()
+                if nxt is None:
+                    break
+                f = ex.submit(_roll_one, nxt)
+                active_futs.add(f)
+                fut_to_dom[f] = nxt[0]
+                dom_in_flight[nxt[0]] += 1
+
             while active_futs:
                 if time.time() >= roll_deadline:
                     aborted = True
@@ -2802,7 +2839,7 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
                         rf.cancel()
                     print(
                         f"[e21-longcot-prep] Rollout deadline reached at {len(raw_results)}/{len(roll_jobs)} "
-                        f"(errors={roll_errors}, est_clean={early_clean_by_dom})",
+                        f"(errors={roll_errors}, est_clean={early_clean_by_dom}, goals={early_dom_goals})",
                         flush=True,
                     )
                     break
@@ -2810,6 +2847,9 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
                     active_futs, timeout=2.0, return_when=concurrent.futures.FIRST_COMPLETED
                 )
                 for fut in done_futs:
+                    d_done = fut_to_dom.pop(fut, None)
+                    if d_done in dom_in_flight:
+                        dom_in_flight[d_done] = max(0, dom_in_flight[d_done] - 1)
                     try:
                         rec = fut.result()
                         raw_results.append(rec)
@@ -2823,20 +2863,24 @@ def cmd_e21_longcot_prep(args: argparse.Namespace) -> None:
                         roll_errors += 1
                         if roll_errors <= 10:
                             print(f"[e21-longcot-prep] WARNING rollout error #{roll_errors}: {exc}", flush=True)
-                all_doms_met = all(early_clean_by_dom[d] >= early_dom_goals[d] for d in early_dom_goals)
-                if all_doms_met or (
-                    sum(early_clean_by_dom.values()) >= early_total_goal + 24
-                    and early_clean_by_dom["harmony_math"] >= train_targets["harmony_math"] + val_targets["harmony_math"]
-                ):
+                if all(early_clean_by_dom[d] >= early_dom_goals[d] for d in early_dom_goals):
                     aborted = True
                     for rf in active_futs:
                         rf.cancel()
                     print(
-                        f"[e21-longcot-prep] Early-stop quota met at {len(raw_results)}/{len(roll_jobs)} "
+                        f"[e21-longcot-prep] Early-stop ALL domain quotas met at {len(raw_results)}/{len(roll_jobs)} "
                         f"(est_clean={early_clean_by_dom}, goals={early_dom_goals})",
                         flush=True,
                     )
                     break
+                while len(active_futs) < parallel:
+                    nxt = _pick_next_job()
+                    if nxt is None:
+                        break
+                    f = ex.submit(_roll_one, nxt)
+                    active_futs.add(f)
+                    fut_to_dom[f] = nxt[0]
+                    dom_in_flight[nxt[0]] += 1
         finally:
             if raw_results and not aborted:
                 try:

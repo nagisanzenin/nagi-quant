@@ -972,7 +972,7 @@ def test_e21_modal_sprint_ast_parallel_limits_and_new_modes() -> None:
     expected_limits = {
         "sprint_e20_stage2_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 1320},
         "sprint_e20_stage3_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 3120},
-        "sprint_pooled_eval_v2_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 4500},
+        "sprint_pooled_eval_v2_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 2700},
         "sprint_e21_longcot_prep_h200": {"max_containers": 2, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 1800},
         "sprint_e21_ood_gate_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 1320},
     }
@@ -1040,7 +1040,7 @@ def test_e21_modal_sprint_ast_parallel_limits_and_new_modes() -> None:
         action="pooled_eval_v2_h200", job="e21_eval_s34", gguf="e21_s3/out.gguf",
         n_samples=2, seed_start=3, skip_json=True, temperature=0.6,
     )
-    assert recorded[-1]["work_s"] == 4200
+    assert recorded[-1]["work_s"] == 2460
     cmd_ev = recorded[-1]["cmd"]
     assert "--seed-start 3" in cmd_ev and "--skip-json" in cmd_ev and "--n-samples 2" in cmd_ev
 

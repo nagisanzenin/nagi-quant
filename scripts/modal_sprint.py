@@ -856,7 +856,7 @@ def sprint_compile_e18c_h100(
     cpu=2.0,
     memory=24576,
     volumes={"/results": vol},
-    timeout=4500,
+    timeout=2700,
     startup_timeout=45,
     retries=0,
     max_containers=4,
@@ -886,7 +886,7 @@ def sprint_pooled_eval_v2_h200(
     top_p: float = 1.0,
     top_k: int = 1,
     reasoning_effort: str = "low",
-    work_s: int = 4200,
+    work_s: int = 2460,
 ) -> Dict[str, object]:
     extra_json = " --skip-json" if skip_json else ""
     cmd = (
@@ -899,7 +899,7 @@ def sprint_pooled_eval_v2_h200(
         f"--temperature {temperature} --top-p {top_p} --top-k {top_k} "
         f"--reasoning-effort '{reasoning_effort}'"
     )
-    return _exec_bounded(job, bundle_b64, cmd, work_s=min(int(work_s), 4320), hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
+    return _exec_bounded(job, bundle_b64, cmd, work_s=min(int(work_s), 2520), hw_label="H200-2c-24G-pooled-eval-v2", omp_threads=2)
 
 
 def _results_path(path_or_rel: str) -> str:
@@ -1815,7 +1815,7 @@ def main(
         eff_mmlu_tok = 8192 if mmlu_max_tokens is None else mmlu_max_tokens
         eff_temp = 0.0 if temperature is None else temperature
         eff_top_k = (1 if eff_temp == 0.0 else 40) if top_k is None else top_k
-        default_ws = 4200
+        default_ws = 2460
         res = sprint_pooled_eval_v2_h200.remote(
             job=job, bundle_b64=b64, gguf=gguf, parallel=eff_par, threads_http=16,
             ctx_size=eff_ctx, math_max_tokens=eff_math_tok, mmlu_max_tokens=eff_mmlu_tok,

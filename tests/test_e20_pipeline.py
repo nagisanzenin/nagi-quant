@@ -713,7 +713,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert fn_specs["sprint_e20_stage23_h200"]["timeout"] == 3600
     assert fn_specs["sprint_e20_stage23_h200"]["retries"] == 0
 
-    assert fn_specs["sprint_pooled_eval_v2_h200"]["timeout"] == 4500
+    assert fn_specs["sprint_pooled_eval_v2_h200"]["timeout"] == 2700
     assert fn_specs["sprint_pooled_eval_v2_h200"]["retries"] == 0
 
     recorded: List[Dict[str, Any]] = []
@@ -758,7 +758,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert "--work-s 2880" in recorded_steps[-1]["steps"][1][1]
 
     mod.main(action="pooled_eval_v2_full_h200", job="e20_eval", gguf="/results/x.gguf", parallel=64, top_k=20)
-    assert recorded[-1]["work_s"] == 4200
+    assert recorded[-1]["work_s"] == 2460
     assert "--parallel 64" in recorded[-1]["cmd"] and "--top-k 20" in recorded[-1]["cmd"]
 
     # E19 regression check: beta_tail defaults to 0.50 (never None!)

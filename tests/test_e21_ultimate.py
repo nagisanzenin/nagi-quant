@@ -971,7 +971,7 @@ def test_e21_modal_sprint_ast_parallel_limits_and_new_modes() -> None:
 
     expected_limits = {
         "sprint_e20_stage2_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 1320},
-        "sprint_e20_stage3_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 4200},
+        "sprint_e20_stage3_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 3120},
         "sprint_pooled_eval_v2_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 4500},
         "sprint_e21_longcot_prep_h200": {"max_containers": 2, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 1800},
         "sprint_e21_ood_gate_h200": {"max_containers": 4, "retries": 0, "scaledown_window": 2, "min_containers": 0, "buffer_containers": 0, "timeout": 1320},
@@ -1014,7 +1014,7 @@ def test_e21_modal_sprint_ast_parallel_limits_and_new_modes() -> None:
         polyak_every=24, polyak_sweep_seqs=32, polyak_mults="1.0,0.33,0.10",
         skip_smoke=True,
     )
-    assert recorded[-1]["work_s"] == 3900
+    assert recorded[-1]["work_s"] == 2850
     cmd_s3 = recorded[-1]["cmd"]
     for frag in (
         "--tail-target 'hybrid'",

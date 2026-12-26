@@ -1268,7 +1268,7 @@ def sprint_e20_stage2_h200(
     cpu=4.0,
     memory=49152,
     volumes={"/results": vol},
-    timeout=4200,
+    timeout=3120,
     startup_timeout=60,
     retries=0,
     max_containers=4,
@@ -1325,9 +1325,9 @@ def sprint_e20_stage3_h200(
     polyak_mults: str = "1.0,0.33,0.10",
     skip_polyak: bool = False,
     skip_smoke: bool = False,
-    work_s: int = 3900,
+    work_s: int = 2850,
 ) -> Dict[str, object]:
-    eff_ws = min(int(work_s), 4020)
+    eff_ws = min(int(work_s), 2940)
     eff_polyak_sw = int(sweep_seqs if polyak_sweep_seqs is None else polyak_sweep_seqs)
     extra_op = f" --onpolicy-dir '{_results_path(onpolicy_dir)}'" if onpolicy_dir.strip() else ""
     extra_doms = f" --onpolicy-domains '{onpolicy_domains}'" if onpolicy_domains.strip() else ""
@@ -1980,7 +1980,7 @@ def main(
             polyak_every=polyak_every, polyak_sweep_seqs=polyak_sweep_seqs,
             polyak_mults=polyak_mults,
             skip_polyak=skip_polyak, skip_smoke=skip_smoke,
-            work_s=(3900 if work_s is None else work_s),
+            work_s=(2850 if work_s is None else work_s),
         )
     elif action in ("e21_longcot_prep", "e21_longcot_prep_h200"):
         eff_gguf = (gguf or student_gguf or src_gguf).strip()

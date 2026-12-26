@@ -707,7 +707,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
     assert fn_specs["sprint_e20_stage2_h200"]["timeout"] == 1320
     assert fn_specs["sprint_e20_stage2_h200"]["retries"] == 0
 
-    assert fn_specs["sprint_e20_stage3_h200"]["timeout"] == 4200
+    assert fn_specs["sprint_e20_stage3_h200"]["timeout"] == 3120
     assert fn_specs["sprint_e20_stage3_h200"]["retries"] == 0
 
     assert fn_specs["sprint_e20_stage23_h200"]["timeout"] == 3600
@@ -745,7 +745,7 @@ def test_e20_modal_actions_and_cli_subcommand_parity() -> None:
         action="e20_stage3_h200", job="e20_s3", prep_dir="e19_prep_v3_gpu",
         s1a_gguf="e20_s2/s2.gguf", onpolicy_dir="e20_op", skip_polyak=True,
     )
-    assert recorded[-1]["work_s"] == 3900
+    assert recorded[-1]["work_s"] == 2850
     assert "e20-tail-opkl" in recorded[-1]["cmd"] and "--onpolicy-dir '/results/e20_op'" in recorded[-1]["cmd"]
     assert "--steps 120" in recorded[-1]["cmd"] and "--eval-every 30" in recorded[-1]["cmd"]
     assert "--skip-polyak" in recorded[-1]["cmd"]

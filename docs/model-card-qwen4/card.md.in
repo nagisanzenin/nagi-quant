@@ -40,6 +40,8 @@ tags:
 
 Three mixed-precision builds of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) for stock [llama.cpp](https://github.com/ggml-org/llama.cpp) and LM Studio. For image input, add the optional BF16 vision projector.
 
+> **[NAGI-QUANT Collection](https://huggingface.co/collections/nagisanzeninz/nagi-quant-flagship-stock-gguf-releases-6b35f795faf1e40e5735d8b0)** · Also available in this collection — [Muse-Glimmer-1.5-30B-Nagi-GGUF](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF)
+
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Paired comparisons](#paired-comparisons) · [Method and data](#method-and-data)
 
 ## Choose a build

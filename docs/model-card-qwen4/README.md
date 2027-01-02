@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B · Nagi E27 model card
 
-[Published model](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Reviewed HF revision](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/commit/da539c0f360f7cb319473aa9ef9b953e951b5bf4)
+[Published model](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Reviewed HF revision](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/commit/73e60c3c19a4de16726adc36b6a80f1e6feabf12)
 
 The local builder renders the cover, three nine-build comparisons and three paired comparisons. It does not download weights or publish changes.
 

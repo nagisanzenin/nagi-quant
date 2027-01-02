@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B · Nagi E27 model card
 
-[Published model](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Reviewed HF revision](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/commit/081662207c934243fd3d4c97dfae8bd0fbc14317)
+[Published model](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Reviewed HF revision](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/commit/98d3d2f59cdee7ebb9d94a08fa846d6bf80e13af)
 
-The local builder renders the cover, three nine-build comparisons and three paired comparisons. It does not download weights or publish changes.
+The local builder renders the cover, build selector, three nine-build comparisons and three paired comparisons. It does not download weights or publish changes.
 
 ## Rebuild
 
@@ -17,7 +17,7 @@ python3 -m venv .venv
 .venv/bin/python build.py
 ```
 
-Open `build/Preview.html` for the offline preview. The build checks local image references, section links and viewport overflow at 390 and 940 px with details open and closed. The publishable files in `build/HF-card.zip` are the generated README and seven PNGs. Editable vector files are in `build/svg/`.
+Open `build/Preview.html` for the offline preview. The build checks local image references, section links and viewport overflow at 390 and 940 px with details open and closed. The publishable files in `build/HF-card.zip` are the generated README and eight PNGs. Editable vector files are in `build/svg/`.
 
 ## Inputs and verification
 

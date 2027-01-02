@@ -48,7 +48,11 @@ Three mixed-precision builds of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Paired comparisons](#paired-comparisons) · [Method and data](#method-and-data)
 
-## Choose a build
+## Choose your build
+
+![Three Nagi E27 builds compared by disk size, core size, target GPU class, WikiText-2 perplexity, IFEval strict accuracy and EvalPlus pass@3.](assets/e27-lineup.png)
+
+GPU sizes are planning targets with embeddings in system RAM. Long contexts or vision input may require more memory or further offloading.
 
 | Download | Core | Total on disk |
 |:--|--:|--:|

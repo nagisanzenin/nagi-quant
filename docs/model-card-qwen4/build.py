@@ -135,6 +135,67 @@ def fmt(v, k):
     return f"{v:.4f}" if k < 2 else f"{v:.2f}%"
 
 
+# Keep the tier order identical to the download links below the graphic.
+tiers = [
+    (6, "IQ2_XXS", "SMALLEST FILES", 12, "#5146AE", "#F1F0FF"),
+    (1, "Q2_K_XL", "MID-SIZE", 16, "#375CB0", "#EDF3FF"),
+    (0, "IQ4_XS v2", "LOWEST PERPLEXITY", 24, "#086882", "#E7F6F9"),
+]
+start(1290)
+rect(0, 0, 1600, 121, ink)
+t(40, 78, "Nagi E27", 56, "white", 1)
+t(1556, 75, "Qwen4-35B-A3B    /    Three GGUF builds", 36, "#D5E3FF", 1, True)
+for rank, (i, label, role, gpu, col, bg) in enumerate(tiers):
+    x = 27 + rank * 521
+    rect(x, 155, 504, 436, bg, 14)
+    rect(x, 155, 504, 10, col)
+    t(x + 25, 221, role, 30, col, 1)
+    t(x + 25, 303, label, 61, ink, 1)
+    t(x + 25, 378, f"{m[i]['total_gib']:.2f} GiB", 51, col, 1)
+    t(x + 477, 376, "on disk", 31, mut, 0, True)
+    rect(x + 25, 412, 454, 2, "#CDD7E8")
+    t(x + 25, 477, "Core", 36, ink)
+    t(x + 477, 477, f"{m[i]['core_gib']:.2f} GiB", 38, ink, 1, True)
+    t(x + 25, 549, "GPU target*", 36, ink)
+    t(x + 477, 549, f"{gpu} GB", 38, ink, 1, True)
+t(
+    34,
+    652,
+    "* With 10.73 GiB of embeddings in system RAM. Context length and runtime buffers affect VRAM use.",
+    31,
+    mut,
+)
+for j, (heading, k, cap) in enumerate(
+    [
+        ("Disk size · GiB ↓", None, 32),
+        ("WikiText-2 PPL ↓", 0, 9),
+        ("IFEval strict ↑", 2, 100),
+        ("EvalPlus pass@3 ↑", 4, 100),
+    ]
+):
+    x = 38 + (j % 2) * 792
+    y = 749 + (j // 2) * 249
+    t(x, y, heading, 43, ink, 1)
+    for h, (i, label, role, gpu, col, bg) in enumerate(tiers):
+        z = y + 61 + h * 55
+        value = m[i]["total_gib"] if k is None else score(i, k)
+        t(x, z, label, 32, col, 1)
+        rect(x + 212, z - 24, 350, 24, "#E6EBF4", 4)
+        rect(x + 212, z - 24, 350 * value / cap, 24, col, 4)
+        t(
+            x + 716,
+            z,
+            fmt(value, k) if k is not None else f"{value:.2f}",
+            35,
+            ink,
+            1,
+            True,
+        )
+rect(0, 1210, 1600, 80, ink)
+t(40, 1262, "↓ Lower is better     ↑ Higher is better", 32, "white", 1)
+t(1560, 1262, "Scores use each build’s graded cases.", 31, "#D5E3FF", 0, True)
+finish("e27-lineup")
+
 for j, (slug, title, foot) in enumerate(
     [
         (
@@ -270,7 +331,8 @@ text = (
     .replace("{{TREE}}", git + "tree/" + rev)
 )
 # Keep research, citation and related-model links visible above the first section.
-intro = text.split("## Choose a build", 1)[0]
+assert "## Choose your build" in text and "(assets/e27-lineup.png)" in text
+intro = text.split("## Choose your build", 1)[0]
 for url in (
     "https://github.com/nagisanzenin/nagi-quant",
     "https://github.com/nagisanzenin/nagi-quant/blob/main/paper/nagi_act_moe_paper.pdf",

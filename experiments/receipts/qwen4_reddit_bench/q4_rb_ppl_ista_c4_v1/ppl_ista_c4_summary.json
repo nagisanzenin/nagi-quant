@@ -1,0 +1,102 @@
+{
+  "status": "ok",
+  "results": {
+    "ista_gsq_rco_iq2_s": {
+      "shard1": "/results/cache/qwen4_35b/ISTA/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+      "shard1_bytes": 13386391840,
+      "shard2": "/results/cache/qwen4_35b/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "shard2_bytes": 21760487616,
+      "wt2": {
+        "ppl": 7.9271,
+        "ppl_se": 0.05614,
+        "wall_s": 317.91,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/wikitext2_test.txt"
+      },
+      "c4": {
+        "ppl": 11.3744,
+        "ppl_se": 0.1265,
+        "wall_s": 51.23,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    },
+    "ista_gsq_rco_iq3_xxs": {
+      "shard1": "/results/cache/qwen4_35b/ISTA/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "shard1_bytes": 15537914144,
+      "shard2": "/results/cache/qwen4_35b/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "shard2_bytes": 21760487616,
+      "wt2": {
+        "ppl": 7.769,
+        "ppl_se": 0.05517,
+        "wall_s": 85.75,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/wikitext2_test.txt"
+      },
+      "c4": {
+        "ppl": 11.1791,
+        "ppl_se": 0.12499,
+        "wall_s": 42.6,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    },
+    "nagi_e27_iq2_xxs": {
+      "shard1": "/results/e27_compile40_multi_v2/ggufs/Qwen4-35B-A3B-Nagi-E27-IQ2_XXS-00001-of-00002.gguf",
+      "shard1_bytes": 12396617824,
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "shard2_bytes": 11520258240,
+      "c4": {
+        "ppl": 11.2486,
+        "ppl_se": 0.12405,
+        "wall_s": 52.47,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    },
+    "unsloth_ud_iq2_xxs": {
+      "shard1": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+      "shard1_bytes": 12396617824,
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "shard2_bytes": 11520258240,
+      "c4": {
+        "ppl": 11.6202,
+        "ppl_se": 0.12969,
+        "wall_s": 39.64,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    },
+    "nagi_e27_q2_k_xl": {
+      "shard1": "/results/e27_compile40_multi_v2/ggufs/Qwen4-35B-A3B-Nagi-E27-Q2_K_XL-00001-of-00002.gguf",
+      "shard1_bytes": 16160489568,
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "shard2_bytes": 11520258240,
+      "c4": {
+        "ppl": 10.9415,
+        "ppl_se": 0.12108,
+        "wall_s": 44.96,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    },
+    "unsloth_ud_q2_k_xl": {
+      "shard1": "/results/cache/qwen4_35b/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
+      "shard1_bytes": 16161538144,
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "shard2_bytes": 11520258240,
+      "c4": {
+        "ppl": 11.0813,
+        "ppl_se": 0.12328,
+        "wall_s": 43.7,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    },
+    "unsloth_ud_iq4_xs": {
+      "shard1": "/results/cache/qwen4_35b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "shard1_bytes": 20516282464,
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "shard2_bytes": 11520258240,
+      "c4": {
+        "ppl": 11.0338,
+        "ppl_se": 0.12328,
+        "wall_s": 48.19,
+        "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+      }
+    }
+  },
+  "wall_s": 737.06
+}

@@ -39,6 +39,7 @@ line = "#c8cbd0"
 bg = "#faf8f1"
 slate = "#69758a"
 ochre = "#94611e"
+teal = "#2b6f6a"
 
 
 def t(x, y, v, size=18, c="#091621", w=500, align="start", space=0, font="Helvetica Neue"):
@@ -95,10 +96,10 @@ def head(h, no, name, sub):
     )
 
 
-def legend(labels):
+def legend(labels, size=18):
     a = ""
     for x, k, c in labels:
-        a += r(x, 157, 17, 13, c) + t(x + 25, 170, k, 18, fg, 500)
+        a += r(x, 157, 17, 13, c) + t(x + 25, 170, k, size, fg, 500)
     return a
 
 
@@ -127,17 +128,17 @@ def cover():
             a += f'<polygon points="{" ".join(pts)}" stroke="{blue if j else fg}" stroke-width="1.1" fill="{bg}" fill-opacity=".18"/>'
     a += r(28, 327, 744, 1, fg)
     for x, n, k in [
-        (30, "−4.43%", "WT2 PPL (IQ2_XXS)"),
-        (218, "+6.43 pp", "IFEval (p = .029)"),
-        (415, "−26.2%", "IFEval Tokens"),
+        (30, "18 / 18", "Sweep vs Unsloth"),
+        (218, "+5.04 pp", "IFEval (p = .0032)"),
+        (415, "−4.43%", "WT2 PPL (IQ2_XXS)"),
         (606, "7.4748", "19.11G Best PPL"),
     ]:
         a += ser(x, 385, n, 44, blue) + t(x, 417, k, 17.5, fg)
     a += t(
         30,
         457,
-        "Zero custom kernels · 0 OPKL · 25 Lean 4 pillars (333 theorems) · Boundary Laws #35 & #36 · 3/3 sweep",
-        14.8,
+        "Sweeps Unsloth 3/3 tiers (WT2, C4, IFEval n=1,443) · Beats ISTA GSQ-RCO · 25 Lean 4 pillars · 0 custom kernels",
+        14.2,
         mut,
         400,
     )
@@ -145,12 +146,12 @@ def cover():
 
 
 def lineup():
-    h = 1016
+    h = 1042
     a = head(
         h,
-        "OVERVIEW    /    THREE STOCK-GGUF MOE TIERS",
+        "OVERVIEW    /    THREE STOCK-GGUF MOE TIERS  ·  9-MODEL BENCHMARKED",
         "Choose your build",
-        "Unmodified llama.cpp · Shared 10.73 GiB Q4 PLE Shard-2 · mmproj-BF16 compatible",
+        "Unmodified llama.cpp · Shared 10.73 GiB Q4 PLE · Benchmarked vs Unsloth, ISTA-DASLab & BF16",
     )
     cards = [
         {
@@ -163,13 +164,13 @@ def lineup():
             "hw2": "24 GB unified memory Mac",
             "rows": [
                 ("WT2 PPL (vs 8.2221)", "7.8577", blue),
-                ("IFEval loose (p=.029)", "87.15%", blue),
-                ("EvalPlus+ pass@2", "87.28%", blue),
-                ("40L layers accepted", "39 / 40", fg),
+                ("C4 PPL (vs 11.6202)", "11.2486", blue),
+                ("IFEval loose (p=.0032)", "89.92%", blue),
+                ("IFEval strict (p=.0076)", "85.50%", blue),
             ],
-            "vs": "vs Unsloth UD-IQ2_XXS (+0 B)",
-            "win": "−4.43% PPL · +6.43 pp IFEval",
-            "tag": "0 IFEval loops · −26% tokens",
+            "vs": "Beats Unsloth (+0 B) & ISTA IQ2_S",
+            "win": "4/4 IFEval p<.025 · 0/513 loops",
+            "tag": "−21.6% tokens · EvalPlus+ 87.28%",
         },
         {
             "accent": fg,
@@ -181,13 +182,13 @@ def lineup():
             "hw2": "24–32 GB unified memory",
             "rows": [
                 ("WT2 PPL (vs 7.6569)", "7.5509", blue),
-                ("vs Unsloth 19.1G IQ4", "−0.1425", blue),
-                ("shexp → Q8_0", "120 / 120", fg),
-                ("40L guard loss", "−12.62%", fg),
+                ("C4 PPL (vs 11.0813)", "10.9415", blue),
+                ("IFEval loose (n=452)", "88.05%", blue),
+                ("IFEval strict (n=452)", "84.07%", blue),
             ],
-            "vs": "vs Unsloth UD-Q2_K_XL (−1 MiB)",
-            "win": "Beats Unsloth 19.1G IQ4_XS",
-            "tag": "Saves 4.06 GiB VRAM vs IQ4",
+            "vs": "Beats Unsloth & ISTA IQ3_XXS",
+            "win": "−2.81% WT2 vs ISTA (−8.96G disk)",
+            "tag": "4/4 IFEval · −12.6% tok · +9.3% speed",
         },
         {
             "accent": blue,
@@ -199,20 +200,20 @@ def lineup():
             "hw2": "32+ GB unified memory",
             "rows": [
                 ("WT2 PPL (vs 7.6934)", "7.4748", blue),
-                ("PPL delta (>4σ win)", "−2.84%", blue),
-                ("C4 Val PPL (250 ch.)", "10.8550", fg),
-                ("40L layers accepted", "40 / 40", blue),
+                ("C4 PPL (vs 11.0338)", "10.8550", blue),
+                ("IFEval loose (n=515)", "87.77%", blue),
+                ("IFEval strict (n=515)", "84.08%", blue),
             ],
             "vs": "vs Unsloth UD-IQ4_XS (−1.25 MiB)",
-            "win": "Best overall PPL · Law #36 fix",
-            "tag": "3/3 sweep · −13.35% guard",
+            "win": "Lowest WT2 & C4 PPL in all 9 models",
+            "tag": "Law #36 v2 · 40/40 layers · 4/4 IFEval",
         },
     ]
     for idx, c in enumerate(cards):
         x = 26 + idx * 256
         w = 236
         a += (
-            f'<rect x="{x}" y="160" width="{w}" height="398" fill="#f3f0e6" stroke="#dad7cc" stroke-width="1"/>'
+            f'<rect x="{x}" y="160" width="{w}" height="404" fill="#f3f0e6" stroke="#dad7cc" stroke-width="1"/>'
             + r(x, 160, w, 4, c["accent"])
             + t(x + 14, 187, c["kicker"], 11.2, c["accent"], 700, "start", 1.0)
             + ser(x + 14, 220, c["name"], 21.5, fg)
@@ -225,39 +226,39 @@ def lineup():
         )
         for j, (lbl, v_str, vc) in enumerate(c["rows"]):
             ry = 355 + j * 31
-            a += t(x + 14, ry, lbl, 12.2, mut, 400) + t(x + w - 14, ry, v_str, 13.8, vc, 600, "end")
+            a += t(x + 14, ry, lbl, 12.0, mut, 400) + t(x + w - 14, ry, v_str, 13.8, vc, 600, "end")
         a += (
             r(x + 14, 474, w - 28, 1, "#d5d2c8")
-            + t(x + 14, 497, c["vs"], 12.0, fg, 600)
-            + t(x + 14, 517, c["win"], 12.0, mut, 400)
-            + t(x + 14, 540, c["tag"], 12.2, c["accent"], 600)
+            + t(x + 14, 497, c["vs"], 11.6, fg, 600)
+            + t(x + 14, 518, c["win"], 11.6, mut, 400)
+            + t(x + 14, 542, c["tag"], 11.6, c["accent"], 600)
         )
 
-    a += r(26, 582, 748, 1.5, fg) + ser(26, 617, "Size-to-quality ladder across all three tiers", 26, fg)
+    a += r(26, 588, 748, 1.5, fg) + ser(26, 623, "Size-to-quality ladder across all three tiers", 26, fg)
     for lx, lk, lc in [
-        (26, "IQ2_XXS (11.55 GiB)", blue),
-        (225, "Q2_K_XL (15.05 GiB)", fg),
-        (425, "IQ4_XS (19.11 GiB)", ochre),
+        (26, "IQ2_XXS (11.55G)", blue),
+        (188, "Q2_K_XL (15.05G)", fg),
+        (354, "IQ4_XS v2 (19.11G)", ochre),
     ]:
-        a += r(lx, 634, 15, 11, lc) + t(lx + 21, 645, lk, 14, fg, 500)
-    a += t(774, 645, "All share 10.73 GiB Q4 PLE", 13.5, mut, 400, "end")
+        a += r(lx, 640, 14, 11, lc) + t(lx + 20, 651, lk, 13.2, fg, 500)
+    a += t(774, 651, "BF16: 7.6766 WT2 · 84.56% IFEval", 12.2, mut, 400, "end")
 
     ladder_panels = [
         (
-            26, 678, "Shard-1 GPU Core size (GiB ↓)", 22.0,
-            [("11.55 GiB", 11.5453, blue), ("15.05 GiB", 15.0506, fg), ("19.11 GiB", 19.1061, ochre)],
-        ),
-        (
-            418, 678, "Full WikiText-2 PPL ↓ (lower is better)", 9.0,
+            26, 684, "Full WikiText-2 PPL ↓ (lower is better)", 8.5,
             [("7.8577", 7.8577, blue), ("7.5509", 7.5509, fg), ("7.4748", 7.4748, ochre)],
         ),
         (
-            26, 786, "40L Deployed Guard Loss Reduction vs Unsloth ↑", 35.0,
-            [("−29.10%", 29.10, blue), ("−12.62%", 12.62, fg), ("−13.35%", 13.35, ochre)],
+            418, 684, "Full C4 Validation PPL ↓ (250 chunks)", 12.0,
+            [("11.2486", 11.2486, blue), ("10.9415", 10.9415, fg), ("10.8550", 10.8550, ochre)],
         ),
         (
-            418, 786, "40L Layers Passing 5-Domain Guard ↑", 100.0,
-            [("97.5% (39/40)", 97.5, blue), ("72.5% (29/40)", 72.5, fg), ("100% (40/40)", 100.0, ochre)],
+            26, 792, "Google IFEval Prompt Loose ↑ (n=452–515)", 100.0,
+            [("89.92%", 89.92, blue), ("88.05%", 88.05, fg), ("87.77%", 87.77, ochre)],
+        ),
+        (
+            418, 792, "Google IFEval Prompt Strict ↑ (n=452–515)", 100.0,
+            [("85.50%", 85.50, blue), ("84.07%", 84.07, fg), ("84.08%", 84.08, ochre)],
         ),
     ]
     bar_w = 248
@@ -272,19 +273,19 @@ def lineup():
                 + t(px + 356, by + 11, v_lbl, 14.5, bc if j != 1 else fg, 600, "end")
             )
 
-    a += r(0, 892, 800, 82, fg)
+    a += r(0, 902, 800, 82, fg)
     for x, k, v in [
-        (28, "Architecture", "911 tensors · 35B-A3B"),
-        (232, "Distillation", "0 OPKL · 0 kernels"),
-        (424, "Shrinkage law", "Boundary Law #35"),
-        (606, "Formal proofs", "25 Lean 4 · 333 thm"),
+        (28, "vs Unsloth", "18 / 18 sweep (3 tiers)"),
+        (232, "vs ISTA-DASLab", "Beats IQ2_S & IQ3_XXS"),
+        (434, "Paired IFEval", "1,443 pairs · p=.0024"),
+        (618, "Formal proofs", "25 Lean 4 · 333 thm"),
     ]:
-        a += t(x, 922, k, 13, "#abcbff", 600) + t(x, 951, v, 17, bg, 600)
+        a += t(x, 932, k, 13, "#abcbff", 600) + t(x, 961, v, 16.5, bg, 600)
 
     a += t(
-        26, 1002,
-        "Full WikiText-2 PPL measured on stock llama-perplexity (-c 512 -ngl 99 -fa on -b 512) with identical 10.73 GiB Q4 PLE.",
-        12.8, mut, 400,
+        26, 1018,
+        "Stock llama.cpp throughout: WT2 (580 ch) & C4 (250 ch) via llama-perplexity; Google IFEval via llama-server (temp=0, low reasoning).",
+        12.5, mut, 400,
     )
     save("lineup", h, a)
 
@@ -296,12 +297,12 @@ def _row(suite, idx):
 def iq2xxs_paired():
     sections = [
         (
-            "Google IFEval (n=249) ↑",
+            "Google IFEval (n=476) ↑",
             [
-                ("IFEval", 0, "Prompt strict"),
-                ("IFEval", 1, "Prompt loose · p=.029"),
-                ("IFEval", 2, "Instruction strict"),
-                ("IFEval", 3, "Instruction loose"),
+                ("IFEval", 0, "Prompt strict · p=.0076"),
+                ("IFEval", 1, "Prompt loose · p=.0032"),
+                ("IFEval", 2, "Inst. strict · p=.0239"),
+                ("IFEval", 3, "Inst. loose · p=.0225"),
             ],
         ),
         (
@@ -317,9 +318,9 @@ def iq2xxs_paired():
             "Language & Efficiency ↓",
             [
                 ("Language modeling", 0, "WikiText-2 PPL"),
+                ("Language modeling", 1, "C4 Val PPL"),
                 ("Efficiency", 0, "IFEval tok / reply"),
-                ("Efficiency", 1, "EvalPlus tok / reply"),
-                ("Efficiency", 2, "EvalPlus runtime errs"),
+                ("Efficiency", 2, "EvalPlus tok / reply"),
             ],
         ),
         (
@@ -353,7 +354,7 @@ def iq2xxs_paired():
             win = (d > 0) if higher else (d < 0)
             bad = (d < 0) if higher else (d > 0)
             dc = blue if win else (red if bad else mut)
-            a += t(x, Y, k, 16, fg, 600) + t(
+            a += t(x, Y, k, 15.5, fg, 600) + t(
                 x + 358, Y, (f"{d:+.2f} pp".replace("-", "−") if higher else fmt1(d, rel)), 15, dc, 600, "end"
             )
             mx = 100.0 if higher else max(val(u), val(v))
@@ -366,28 +367,29 @@ def iq2xxs_paired():
                 )
     a += r(0, 896, 800, 156, fg)
     for x, k, v, sub in [
-        (28, "Footprint", "11.55 GiB", "+0 B vs Unsloth"),
-        (222, "WT2 PPL", "7.8577", "−0.3644 (−4.43%)"),
-        (420, "IFEval Loose", "87.15%", "+6.43 pp (p=.029)"),
-        (615, "Throughput", "+38.3%", "350 vs 253 (0 loops)"),
+        (28, "Footprint", "11.55 GiB", "+0 B · beats ISTA IQ2_S"),
+        (222, "WT2 / C4 PPL", "7.86 / 11.25", "−4.43% / −3.20%"),
+        (420, "IFEval Loose", "89.92%", "+5.04 pp (p=.0032)"),
+        (615, "Zero-Loop", "100.0%", "0 / 513 loops (−21.6% tok)"),
     ]:
-        a += t(x, 932, k, 13, "#abcbff", 600) + ser(x, 982, v, 36, bg) + t(x, 1016, sub, 14, "#ccd8f2")
+        a += t(x, 932, k, 13, "#abcbff", 600) + ser(x, 982, v, 34, bg) + t(x, 1016, sub, 13.5, "#ccd8f2")
     a += t(
         26, h - 18,
-        "Accuracy bars span 0–100%; perplexity, tokens, errors and KL use zero-based per-pair scale.",
-        13.5, mut, 400,
+        "Accuracy bars span 0–100%; perplexity, tokens and KL use zero-based per-pair scale. All 4/4 IFEval metrics p < 0.025.",
+        13.2, mut, 400,
     )
     save("iq2xxs_paired", h, a)
     return " ".join(alt_parts)
 
 
-def bar_panel(fname, fig_no, title, sub, rows, footer1, footer2, higher=True, labels=None):
+def bar_panel(fname, fig_no, title, sub, rows, footer1, footer2, higher=True, labels=None, ref_lines=None):
     step = 84
     h = 254 + len(rows) * step
     if labels is None:
         labels = [(28, "Nagi-E27-IQ2_XXS", blue), (252, "Unsloth UD-IQ2_XXS", slate)]
-    a = head(h, fig_no, title, sub) + legend(labels)
-    a += t(773, 170, "Higher is better" if higher else "Lower is better", 17, mut, 500, "end")
+    lsize = 15.5 if len(labels) >= 3 else 18
+    a = head(h, fig_no, title, sub) + legend(labels, size=lsize)
+    a += t(773, 170, "Higher is better" if higher else "Lower is better", 15.5 if len(labels) >= 3 else 17, mut, 500, "end")
     for j, (k, x, y, d, unit) in enumerate(rows):
         Y = 212 + j * step
         rel = unit == "%"
@@ -395,23 +397,114 @@ def bar_panel(fname, fig_no, title, sub, rows, footer1, footer2, higher=True, la
         bad = (d < 0) if higher else (d > 0)
         dc = blue if win else (red if bad else mut)
         dtxt = (f"{d:+.2f} pp".replace("-", "−") if unit == "pp" else fmt1(d, rel))
-        a += t(28, Y, k, 19.5, fg, 600) + t(772, Y, dtxt, 18, dc, 600, "end")
+        a += t(28, Y, k, 18.8, fg, 600) + t(772, Y, dtxt, 17.5, dc, 600, "end")
         mx = 100.0 if unit == "pp" else max(val(x), val(y))
         for m, z in enumerate([x, y]):
             w = 613 * val(z) / mx
             a += (
                 r(28, Y + 12 + m * 22, 613, 14, "#e7e6e0")
                 + r(28, Y + 12 + m * 22, w, 14, blue if m == 0 else slate)
-                + t(772, Y + 25 + m * 22, z, 19, blue if m == 0 else fg, 600 if not m else 400, "end")
+                + t(772, Y + 25 + m * 22, z, 18.5, blue if m == 0 else fg, 600 if not m else 400, "end")
             )
-    a += t(28, h - 42, footer1, 13.5, mut, 400) + t(28, h - 19, footer2, 13.5, mut, 400)
+        if ref_lines and j in ref_lines:
+            rv, rlbl = ref_lines[j]
+            rx = 28 + 613 * rv / mx
+            a += f'<line x1="{rx:.1f}" y1="{Y + 8}" x2="{rx:.1f}" y2="{Y + 52}" stroke="{ochre}" stroke-width="2" stroke-dasharray="4,3"/>'
+            a += t(rx - 5, Y + 64, rlbl, 11.5, ochre, 600, "end")
+    a += t(28, h - 42, footer1, 13.0, mut, 400) + t(28, h - 19, footer2, 13.0, mut, 400)
     save(fname, h, a)
+
+
+def ppl_ladder_9models():
+    """Publication-grade 9-model WT2 & C4 perplexity ladder: Nagi vs Unsloth vs ISTA-DASLab vs BF16."""
+    models = [
+        ("Nagi-E27-IQ4_XS (v2)", "19.11G + 10.7G Q4", 7.4748, 10.8550, blue, True),
+        ("Nagi-E27-Q2_K_XL", "15.05G + 10.7G Q4", 7.5509, 10.9415, blue, True),
+        ("Unsloth UD-Q2_K_XL (UD 3.5)", "15.05G + 10.7G Q4", 7.6569, 11.0813, slate, False),
+        ("BF16 Reference (Unsloth GGUF)", "66.92G + 38.1G BF16", 7.6766, 11.0426, ochre, False),
+        ("Unsloth UD-IQ4_XS (Dec-07)", "19.11G + 10.7G Q4", 7.6934, 11.0338, slate, False),
+        ("ISTA GSQ-RCO IQ3_XXS", "14.47G + 20.3G Q8", 7.7690, 11.1791, teal, False),
+        ("Nagi-E27-IQ2_XXS", "11.55G + 10.7G Q4", 7.8577, 11.2486, blue, True),
+        ("ISTA GSQ-RCO IQ2_S", "12.47G + 20.3G Q8", 7.9271, 11.3744, teal, False),
+        ("Unsloth UD-IQ2_XXS", "11.55G + 10.7G Q4", 8.2221, 11.6202, slate, False),
+    ]
+    h = 772
+    a = head(
+        h,
+        "FIG. 06    /    LANGUAGE MODELING  ·  9-MODEL MATRIX (WT2 & C4)",
+        "Perplexity vs Unsloth, ISTA-DASLab & BF16",
+        "Stock /app/llama-perplexity (-c 512 -ngl 99 -fa on -b 512) · WikiText-2 (580 ch) & C4 Val (250 ch)",
+    )
+    a += legend([
+        (28, "Nagi-E27 (Ours)", blue),
+        (194, "Unsloth", slate),
+        (302, "ISTA GSQ-RCO", teal),
+        (466, "BF16 Ref", ochre),
+    ], size=15.5)
+    a += t(774, 170, "Lower is better ↓", 15.0, mut, 500, "end")
+
+    # Column headers
+    a += r(26, 194, 748, 1.5, fg)
+    a += t(28, 217, "Model (sorted by WikiText-2 PPL)", 14.5, fg, 600)
+    a += t(334, 217, "WT2 PPL ↓ (scale 7.2–8.3)", 14.5, fg, 600)
+    a += t(566, 217, "C4 Val PPL ↓ (scale 10.5–11.8)", 14.5, fg, 600)
+    a += r(26, 226, 748, 1, line)
+
+    y0 = 248
+    step = 48
+    wt_min, wt_max = 7.20, 8.35
+    c4_min, c4_max = 10.50, 11.80
+    bar_w = 148
+
+    # Vertical dashed BF16 reference lines
+    bf_wt_x = 334 + bar_w * (7.6766 - wt_min) / (wt_max - wt_min)
+    bf_c4_x = 566 + bar_w * (11.0426 - c4_min) / (c4_max - c4_min)
+    a += f'<line x1="{bf_wt_x:.1f}" y1="230" x2="{bf_wt_x:.1f}" y2="{y0 + len(models)*step - 8}" stroke="{ochre}" stroke-width="1.3" stroke-dasharray="4,3"/>'
+    a += f'<line x1="{bf_c4_x:.1f}" y1="230" x2="{bf_c4_x:.1f}" y2="{y0 + len(models)*step - 8}" stroke="{ochre}" stroke-width="1.3" stroke-dasharray="4,3"/>'
+
+    for i, (name, sz, wt, c4, col, is_ours) in enumerate(models):
+        y = y0 + i * step
+        if is_ours:
+            a += r(26, y - 16, 748, 42, "#eef3fb")
+        a += t(32, y + 3, name, 14.5, blue if is_ours else fg, 700 if is_ours else 500)
+        a += t(32, y + 19, sz, 11.8, mut, 400)
+
+        w_wt = bar_w * max(0.04, (wt - wt_min) / (wt_max - wt_min))
+        a += (
+            r(334, y - 2, bar_w, 13, "#e4e3dd")
+            + r(334, y - 2, w_wt, 13, col)
+            + t(546, y + 9, f"{wt:.4f}", 14.5, col if is_ours else fg, 700 if is_ours else 500, "end")
+        )
+        w_c4 = bar_w * max(0.04, (c4 - c4_min) / (c4_max - c4_min))
+        a += (
+            r(566, y - 2, bar_w, 13, "#e4e3dd")
+            + r(566, y - 2, w_c4, 13, col)
+            + t(772, y + 9, f"{c4:.4f}", 14.5, col if is_ours else fg, 700 if is_ours else 500, "end")
+        )
+
+    a += r(26, 682, 748, 1, line)
+    a += t(
+        28, 707,
+        "Sweeps 3/3 Unsloth tiers on WT2 & C4; beats ISTA IQ2_S (−10.46 GiB disk) & IQ3_XXS (−2.81% WT2, −8.96 GiB).",
+        12.0, fg, 600,
+    )
+    a += t(
+        28, 730,
+        "BF16 note (7.6766 WT2 / 11.0426 C4, verified 580/250 ch): Dec-28 UD 3.5 non-MoE compensation shifts scaffold",
+        11.8, mut, 400,
+    )
+    a += t(
+        28, 750,
+        "PPL ~−0.20 below raw BF16 (Law #36); Nagi-ACT MoE cuts PPL further on the exact same scaffold. Dashed = BF16.",
+        11.8, mut, 400,
+    )
+    save("ppl_ladder_all3", h, a)
 
 
 def law35_ablation():
     a = head(
         408,
-        "FIG. 06    /    BOUNDARY LAW #35  ·  SHRINKAGE ABLATION",
+        "FIG. 07    /    BOUNDARY LAW #35  ·  SHRINKAGE ABLATION",
         "Bitrate-adaptive OOD correlation shrinkage",
         "Uniform aggressive η_floor = 0.12 (v1)   →   Tier-adaptive η_floor = 0.30 / 0.50 / 0.62 (v2)",
     )
@@ -443,13 +536,14 @@ lineup()
 alt_iq2_paired = iq2xxs_paired()
 bar_panel(
     "iq2xxs_ifeval",
-    "FIG. 02    /    GOOGLE IFEVAL  ·  11.55 GiB",
-    "Instruction following (IFEval)",
-    "249 paired prompts in 706s dual-packed H200 · temp=0.0, low reasoning",
+    "FIG. 02    /    GOOGLE IFEVAL  ·  11.55 GiB (n = 476 PAIRED)",
+    "Instruction following (IQ2_XXS)",
+    "476 paired prompts · temp=0.0, low reasoning · 4/4 statistically significant (p < 0.025)",
     groups["IFEval"],
-    "Scale 0–100%. Loose: 32–16 (+6.43 pp, 95% CI [+1.20, +12.05], p=.029). Strict: 31–17 (+5.62 pp, CI [+0.40, +11.24]).",
-    "Throughput: Nagi 350/541 (0 loops, 641.6 tok) vs Unsloth 253/541 (1 loop, 869.5 tok; −26.2% tokens).",
+    "Loose: 89.92% vs 84.87% (+5.04 pp, 43–19, p=.0032). Strict: 85.50% vs 80.67% (+4.83 pp, 46–23, p=.0076).",
+    "0/513 loops (100.0% zero-loop) vs 3/481; 679.0 vs 866.1 tok/reply (−21.6%). BF16 ref: 80.50% strict / 84.56% loose.",
     higher=True,
+    ref_lines={0: (80.50, "BF16 80.5%"), 1: (84.56, "BF16 84.6%")},
 )
 bar_panel(
     "iq2xxs_evalplus",
@@ -472,24 +566,34 @@ bar_panel(
     higher=False,
 )
 bar_panel(
-    "ppl_ladder_all3",
-    "FIG. 05    /    LANGUAGE MODELING  ·  ALL THREE TIERS",
-    "Full WikiText-2 perplexity across all tiers",
-    "Stock /app/llama-perplexity (-c 512 -ngl 99 -fa on -b 512) · Shared 10.73G Q4 PLE",
-    groups["Language modeling"],
-    "Zero-based scale. Sweeps 3/3 tiers: IQ2_XXS −4.43% (7.8577), Q2_K_XL −1.38% (7.5509), IQ4_XS v2 −2.84% (7.4748, >4σ).",
-    "Law #36 zero-downgrade UD 3.5 non-MoE graft cuts IQ4_XS PPL from 7.7014 → 7.4748 (−0.2266, 4.34σ) at +0 B.",
-    higher=False,
-    labels=[(28, "Nagi-E27 (Ours)", blue), (252, "Unsloth (Same Size)", slate)],
+    "ifeval_all3",
+    "FIG. 05    /    GOOGLE IFEVAL  ·  ALL THREE TIERS (1,443 PAIRED)",
+    "Instruction following across all tiers",
+    "Paired Nagi-E27 vs Unsloth (same GPU & budget) + BF16 reference (ochre dashed line)",
+    groups["IFEval All Tiers"],
+    "12/12 IFEval sweep across all 3 tiers (pooled n=1,443: strict 129–84 p=.0024, loose 114–76 p=.0068). Fewer tokens at every tier.",
+    "BF16 ref (n=518): 80.50% strict / 84.56% loose (949.6 tok, 16 length-truncations at 4096 cap vs 0–11 on Nagi-E27).",
+    higher=True,
+    labels=[(28, "Nagi-E27 (Ours)", blue), (208, "Unsloth (Same Size)", slate), (422, "BF16 Ref (dashed)", ochre)],
+    ref_lines={
+        0: (80.50, "BF16 80.5%"),
+        1: (84.56, "BF16 84.6%"),
+        2: (80.50, "BF16 80.5%"),
+        3: (84.56, "BF16 84.6%"),
+        4: (80.50, "BF16 80.5%"),
+        5: (84.56, "BF16 84.6%"),
+    },
 )
+ppl_ladder_9models()
 law35_ablation()
 
 alt_map = {
     "{{iq2xxs_paired}}": f"![{alt_iq2_paired}](assets/iq2xxs_paired.png)",
-    "{{iq2xxs_ifeval}}": "![Google IFEval 249 paired prompts: Nagi-E27-IQ2_XXS vs Unsloth UD-IQ2_XXS. Prompt strict 81.93% vs 76.31% (+5.62 pp), Prompt loose 87.15% vs 80.72% (+6.43 pp, p=.029), Inst strict 90.03% vs 88.02%, Inst loose 92.77% vs 90.29%](assets/iq2xxs_ifeval.png)",
+    "{{iq2xxs_ifeval}}": "![Google IFEval 476 paired prompts: Nagi-E27-IQ2_XXS vs Unsloth UD-IQ2_XXS. Prompt strict 85.50% vs 80.67% (+4.83 pp, p=.0076), Prompt loose 89.92% vs 84.87% (+5.04 pp, p=.0032), Inst strict 91.00% vs 88.34% (p=.0239), Inst loose 93.42% vs 91.07% (p=.0225), 0/513 loops](assets/iq2xxs_ifeval.png)",
     "{{iq2xxs_evalplus}}": "![EvalPlus 519 paired problems: Nagi-E27-IQ2_XXS vs Unsloth UD-IQ2_XXS. Overall+ pass@2 87.28% vs 86.90%, MBPP+ 85.15% vs 84.59%, HumanEval+ 91.98% vs 91.98%, Base 97.11% vs 97.88%, −22.7% fewer tokens](assets/iq2xxs_evalplus.png)",
     "{{iq2xxs_canary_kl}}": "![6-layer 5-domain BF16 KL canary: Nagi-E27-IQ2_XXS cuts overall KL −6.85%, Code −20.89%, IFEval −8.47%, FineWeb −5.01%, OOD Agentic −4.34%, Math −3.68%, p99 −11.33%](assets/iq2xxs_canary_kl.png)",
-    "{{ppl_ladder_all3}}": "![Full WikiText-2 PPL across all 3 tiers: IQ2_XXS 7.8577 vs 8.2221 (−4.43%), Q2_K_XL 7.5509 vs 7.6569 (−1.38%), IQ4_XS v2 7.4748 vs 7.6934 (−2.84%, >4σ sweep)](assets/ppl_ladder_all3.png)",
+    "{{ifeval_all3}}": "![Google IFEval across all 3 tiers (1,443 paired prompts) vs Unsloth and BF16: IQ2_XXS 89.92% vs 84.87% (p=.0032), Q2_K_XL 88.05% vs 86.28%, IQ4_XS v2 87.77% vs 86.60%, BF16 84.56%](assets/ifeval_all3.png)",
+    "{{ppl_ladder_all3}}": "![9-model WikiText-2 and C4 perplexity matrix comparing 3 Nagi-E27 builds, 3 Unsloth builds, 2 ISTA-DASLab GSQ-RCO builds, and BF16 reference](assets/ppl_ladder_all3.png)",
     "{{law35_ablation}}": "![Boundary Law #35 ablation: Tier-adaptive shrinkage η_floor=0.30/0.50/0.62 flips L20 from 0/3 to 3/3 and raises 40L acceptance to 97.5% IQ2_XXS and 100% IQ4_XS](assets/law35_ablation.png)",
 }
 
@@ -497,7 +601,7 @@ md = (root / "card.md.in").read_text(encoding="utf-8")
 for k, v in alt_map.items():
     md = md.replace(k, v)
 files = re.findall(r"\]\((assets/[^)]+\.png)\)", md)
-expected_assets = 8
+expected_assets = 9
 unresolved = re.findall(r"\{\{[a-zA-Z0-9_]+\}\}", md)
 if len(set(files)) != expected_assets or unresolved:
     raise ValueError(f"Asset mismatch: got {len(set(files))}, expected {expected_assets}, unresolved={unresolved}")
@@ -509,7 +613,7 @@ with zipfile.ZipFile(o / "card.zip", "w", zipfile.ZIP_DEFLATED) as archive:
 
 body = markdown.markdown(
     md.split("---\n", 2)[2].replace("<details>", '<details markdown="1">'),
-    extensions=["fenced_code", "md_in_html"],
+    extensions=["fenced_code", "md_in_html", "tables"],
 )
 body = re.sub(
     "<h2>(.*?)</h2>",
@@ -521,6 +625,8 @@ page = (
 <title>NAGI E27 • Qwen4-35B-A3B model card</title><style>
 body{margin:20px auto;max-width:850px;padding:0 18px 64px;color:#23324a;font:17px/1.6 system-ui;overflow-wrap:anywhere}
 img{max-width:100%;vertical-align:middle}pre{overflow:auto;background:#f5f5f5;padding:12px}a{color:#1647aa}
+table{border-collapse:collapse;width:100%;font-size:14px;display:block;overflow-x:auto}
+th,td{border:1px solid #d9d6cc;padding:6px 8px;text-align:left}th{background:#f3f0e6}
 details{border:1px solid #d9d6cc;background:#faf8f1;padding:10px 14px;margin:14px 0}
 summary{cursor:pointer;font-weight:600;color:#101f39}
 </style><main>"""

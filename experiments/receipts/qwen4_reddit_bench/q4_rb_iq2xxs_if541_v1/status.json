@@ -1,0 +1,69 @@
+{
+  "status": "partial_deadline",
+  "pair_name": "iq2_xxs_vs_unsloth",
+  "reasoning_effort": "low",
+  "seed_base": 202627,
+  "boot_s": {
+    "model_a": 89.96,
+    "model_b": 89.96
+  },
+  "models": {
+    "model_a": {
+      "label": "nagi_e27_iq2_xxs",
+      "shard1": "/results/e27_compile40_multi_v2/ggufs/Qwen4-35B-A3B-Nagi-E27-IQ2_XXS-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "result": {
+        "model_label": "nagi_e27_iq2_xxs",
+        "port": 8081,
+        "out_dir": "/results/q4_rb_iq2xxs_if541_v1/nagi_e27_iq2_xxs",
+        "suites": {
+          "ifeval": {
+            "suite": "ifeval",
+            "completed": 513,
+            "total": 541,
+            "resumed": 350,
+            "written_this_run": 191,
+            "ok_written_this_run": 163,
+            "errors": 28,
+            "loops": 0,
+            "truncations": 0,
+            "completion_tokens": 123769,
+            "zero_loop_rate": 1.0,
+            "elapsed_s": 781.53,
+            "status": "partial"
+          }
+        },
+        "all_complete": false
+      }
+    },
+    "model_b": {
+      "label": "unsloth_ud_iq2_xxs",
+      "shard1": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "result": {
+        "model_label": "unsloth_ud_iq2_xxs",
+        "port": 8082,
+        "out_dir": "/results/q4_rb_iq2xxs_if541_v1/unsloth_ud_iq2_xxs",
+        "suites": {
+          "ifeval": {
+            "suite": "ifeval",
+            "completed": 481,
+            "total": 541,
+            "resumed": 253,
+            "written_this_run": 288,
+            "ok_written_this_run": 228,
+            "errors": 60,
+            "loops": 2,
+            "truncations": 0,
+            "completion_tokens": 196620,
+            "zero_loop_rate": 0.991228,
+            "elapsed_s": 930.74,
+            "status": "partial"
+          }
+        },
+        "all_complete": false
+      }
+    }
+  },
+  "wall_s": 1021.77
+}

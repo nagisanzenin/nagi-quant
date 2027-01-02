@@ -1,0 +1,17 @@
+{
+  "model": "bf16_ref",
+  "download_s": 107.89,
+  "total_bytes": 112810988000,
+  "wt2": {
+    "ppl": 7.6766,
+    "ppl_se": 0.05468,
+    "wall_s": 288.3,
+    "corpus": "/results/cache/qwen4_35b/eval_corpora/wikitext2_test.txt"
+  },
+  "c4": {
+    "ppl": 11.0426,
+    "ppl_se": 0.12381,
+    "wall_s": 76.79,
+    "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+  }
+}

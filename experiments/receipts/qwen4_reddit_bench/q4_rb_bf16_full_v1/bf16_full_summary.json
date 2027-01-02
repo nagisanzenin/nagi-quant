@@ -1,0 +1,50 @@
+{
+  "status": "partial_deadline",
+  "server_mode": "all_gpu_ngl99",
+  "boot_s": 30.83,
+  "ppl": {
+    "model": "bf16_ref",
+    "download_s": 107.89,
+    "total_bytes": 112810988000,
+    "wt2": {
+      "ppl": 7.6766,
+      "ppl_se": 0.05468,
+      "wall_s": 288.3,
+      "corpus": "/results/cache/qwen4_35b/eval_corpora/wikitext2_test.txt"
+    },
+    "c4": {
+      "ppl": 11.0426,
+      "ppl_se": 0.12381,
+      "wall_s": 76.79,
+      "corpus": "/results/cache/qwen4_35b/eval_corpora/c4_val.txt"
+    }
+  },
+  "gen": {
+    "model_label": "bf16_ref",
+    "port": 8081,
+    "out_dir": "/results/q4_rb_bf16_full_v1/bf16_ref",
+    "suites": {
+      "ifeval": {
+        "suite": "ifeval",
+        "completed": 518,
+        "total": 541,
+        "resumed": 0,
+        "written_this_run": 541,
+        "ok_written_this_run": 518,
+        "errors": 23,
+        "loops": 4,
+        "truncations": 16,
+        "completion_tokens": 491878,
+        "zero_loop_rate": 0.992278,
+        "elapsed_s": 875.79,
+        "status": "partial"
+      },
+      "evalplus": {
+        "suite": "evalplus",
+        "status": "skipped_deadline"
+      }
+    },
+    "all_complete": false
+  },
+  "wall_s": 1381.34
+}

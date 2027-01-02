@@ -1,0 +1,77 @@
+{
+  "status": "partial_deadline",
+  "pair_name": "q2_k_xl_vs_unsloth",
+  "reasoning_effort": "low",
+  "seed_base": 202627,
+  "boot_s": {
+    "model_a": 88.81,
+    "model_b": 88.63
+  },
+  "models": {
+    "model_a": {
+      "label": "nagi_e27_q2_k_xl",
+      "shard1": "/results/e27_compile40_multi_v2/ggufs/Qwen4-35B-A3B-Nagi-E27-Q2_K_XL-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "result": {
+        "model_label": "nagi_e27_q2_k_xl",
+        "port": 8081,
+        "out_dir": "/results/q4_rb_q2kxl_if_ep_v1/nagi_e27_q2_k_xl",
+        "suites": {
+          "ifeval": {
+            "suite": "ifeval",
+            "completed": 495,
+            "total": 541,
+            "resumed": 0,
+            "written_this_run": 520,
+            "ok_written_this_run": 495,
+            "errors": 25,
+            "loops": 3,
+            "truncations": 3,
+            "completion_tokens": 385510,
+            "zero_loop_rate": 0.993939,
+            "elapsed_s": 1047.54,
+            "status": "partial"
+          },
+          "evalplus": {
+            "suite": "evalplus",
+            "status": "skipped_deadline"
+          }
+        },
+        "all_complete": false
+      }
+    },
+    "model_b": {
+      "label": "unsloth_ud_q2_k_xl",
+      "shard1": "/results/cache/qwen4_35b/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "result": {
+        "model_label": "unsloth_ud_q2_k_xl",
+        "port": 8082,
+        "out_dir": "/results/q4_rb_q2kxl_if_ep_v1/unsloth_ud_q2_k_xl",
+        "suites": {
+          "ifeval": {
+            "suite": "ifeval",
+            "completed": 453,
+            "total": 541,
+            "resumed": 0,
+            "written_this_run": 482,
+            "ok_written_this_run": 453,
+            "errors": 29,
+            "loops": 3,
+            "truncations": 4,
+            "completion_tokens": 403825,
+            "zero_loop_rate": 0.993377,
+            "elapsed_s": 1046.3,
+            "status": "partial"
+          },
+          "evalplus": {
+            "suite": "evalplus",
+            "status": "skipped_deadline"
+          }
+        },
+        "all_complete": false
+      }
+    }
+  },
+  "wall_s": 1136.42
+}

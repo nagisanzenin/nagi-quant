@@ -1,16 +1,25 @@
 suite,metric,nagi,unsloth,diff,unit
-IFEval,Prompt strict (n=249 paired),81.93%,76.31%,5.62,pp
-IFEval,Prompt loose (n=249 paired · p=.029),87.15%,80.72%,6.43,pp
-IFEval,Instruction strict (n=249 paired),90.03%,88.02%,2.01,pp
-IFEval,Instruction loose (n=249 paired),92.77%,90.29%,2.48,pp
+IFEval,Prompt strict (n=476 paired · p=.0076),85.50%,80.67%,4.83,pp
+IFEval,Prompt loose (n=476 paired · p=.0032),89.92%,84.87%,5.04,pp
+IFEval,Instruction strict (n=476 paired · p=.0239),91.00%,88.34%,2.66,pp
+IFEval,Instruction loose (n=476 paired · p=.0225),93.42%,91.07%,2.35,pp
+IFEval All Tiers,IQ2_XXS · 11.55 GiB Strict (n=476 · p=.0076),85.50%,80.67%,4.83,pp
+IFEval All Tiers,IQ2_XXS · 11.55 GiB Loose (n=476 · p=.0032),89.92%,84.87%,5.04,pp
+IFEval All Tiers,Q2_K_XL · 15.05 GiB Strict (n=452),84.07%,81.86%,2.21,pp
+IFEval All Tiers,Q2_K_XL · 15.05 GiB Loose (n=452),88.05%,86.28%,1.77,pp
+IFEval All Tiers,IQ4_XS v2 · 19.11 GiB Strict (n=515),84.08%,81.75%,2.33,pp
+IFEval All Tiers,IQ4_XS v2 · 19.11 GiB Loose (n=515),87.77%,86.60%,1.17,pp
 EvalPlus,Overall+ pass@2 (n=519 paired),87.28%,86.90%,0.39,pp
 EvalPlus,Overall+ avg@2 (n=519 paired),83.33%,83.24%,0.10,pp
 EvalPlus,MBPP+ pass@2 (n=357 paired),85.15%,84.59%,0.56,pp
 EvalPlus,HumanEval+ pass@2 (n=162 paired),91.98%,91.98%,0.00,pp
 EvalPlus,Overall Base pass@2 (n=519 paired),97.11%,97.88%,-0.77,pp
 Language modeling,IQ2_XXS · 11.55 GiB WT2 PPL,7.8577,8.2221,-4.43,%
+Language modeling,IQ2_XXS · 11.55 GiB C4 Val PPL,11.2486,11.6202,-3.20,%
 Language modeling,Q2_K_XL · 15.05 GiB WT2 PPL,7.5509,7.6569,-1.38,%
-Language modeling,IQ4_XS · 19.11 GiB WT2 PPL,7.4748,7.6934,-2.84,%
+Language modeling,Q2_K_XL · 15.05 GiB C4 Val PPL,10.9415,11.0813,-1.26,%
+Language modeling,IQ4_XS v2 · 19.11 GiB WT2 PPL,7.4748,7.6934,-2.84,%
+Language modeling,IQ4_XS v2 · 19.11 GiB C4 Val PPL,10.8550,11.0338,-1.62,%
 Canary 6L KL,Overall 5-domain mean KL (5/40L),0.04008,0.04303,-6.85,%
 Canary 6L KL,Code domain KL,0.01619,0.02047,-20.89,%
 Canary 6L KL,IFEval domain KL,0.04173,0.04559,-8.47,%
@@ -19,8 +28,9 @@ Canary 6L KL,Agentic cross-dataset OOD KL,0.05872,0.06139,-4.34,%
 Canary 6L KL,Math domain KL,0.03266,0.03391,-3.68,%
 Canary 6L KL,99th percentile tail KL,0.4842,0.5460,-11.33,%
 Canary 6L KL,99.9th percentile tail KL,2.1590,2.1800,-0.96,%
-Efficiency,IFEval mean tokens / reply,641.6,869.5,-26.22,%
-Efficiency,EvalPlus mean tokens / reply,290.1,375.5,-22.74,%
+Efficiency,IFEval IQ2_XXS mean tok / reply,679.0,866.1,-21.60,%
+Efficiency,IFEval Q2_K_XL mean tok / reply,778.8,891.5,-12.64,%
+Efficiency,EvalPlus IQ2_XXS mean tok / reply,290.1,375.5,-22.74,%
 Efficiency,EvalPlus runtime errors,39,59,-33.90,%
 Guard 40L,IQ2_XXS · 40L deployed guard loss,3.6567,5.1572,-29.10,%
 Guard 40L,Q2_K_XL · 40L deployed guard loss,1.2461,1.4260,-12.62,%

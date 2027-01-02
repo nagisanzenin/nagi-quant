@@ -38,6 +38,10 @@ tags:
 
 ![Qwen4-35B-A3B · Nagi E27 mixed-precision GGUFs for llama.cpp](assets/nagi-e27.png)
 
+[**GitHub**](https://github.com/nagisanzenin/nagi-quant) · [**Nagi-ACT Paper (PDF)**](https://github.com/nagisanzenin/nagi-quant/blob/main/paper/nagi_act_moe_paper.pdf) · [**Nagi-ACT DOI**](https://doi.org/10.5281/zenodo.25834593) · [**Experiments**](https://github.com/nagisanzenin/nagi-quant/blob/main/experiments/INDEX.md) · [**Lean 4 proofs**](https://github.com/nagisanzenin/nagi-quant/tree/main/formal)
+
+[**INIT Labs**](https://initlabs.si/) · [**Cite NAGI v3**](https://doi.org/10.5281/zenodo.25729028) · [**Research paper**](https://nagisanzenin.github.io/research/nagi-quant/) · [**VCQ Standalone Paper**](https://github.com/nagisanzenin/nagi-quant/blob/main/paper/vcq_virtual_constant_paper.pdf) · [**BibTeX**](https://nagisanzenin.github.io/research/nagi-quant/citation.bib)
+
 Three mixed-precision builds of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) for stock [llama.cpp](https://github.com/ggml-org/llama.cpp) and LM Studio. For image input, add the optional BF16 vision projector.
 
 > **[NAGI-QUANT Collection](https://huggingface.co/collections/nagisanzeninz/nagi-quant-flagship-stock-gguf-releases-6b35f795faf1e40e5735d8b0)** · Also available in this collection — [Muse-Glimmer-1.5-30B-Nagi-GGUF](https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF)
@@ -183,4 +187,4 @@ Nagi E27 converts the BF16 weights to mixed precision using Nagi-ACT (Anchored C
 
 </details>
 
-[Nagi-Quant on GitHub](https://github.com/nagisanzenin/nagi-quant) · [Nagi-ACT paper](https://doi.org/10.5281/zenodo.25834593) · [Research](https://nagisanzenin.github.io/research/act/) · [GGUF collection](https://huggingface.co/collections/nagisanzeninz/nagi-quant-flagship-stock-gguf-releases-6b35f795faf1e40e5735d8b0) · [INIT Labs](https://initlabs.si/)
+[Nagi-Quant on GitHub](https://github.com/nagisanzenin/nagi-quant) · [Nagi-ACT paper](https://doi.org/10.5281/zenodo.25834593) · [Nagi-ACT research](https://nagisanzenin.github.io/research/act/) · [Nagi-ACT BibTeX](https://nagisanzenin.github.io/research/act/citation.bib) · [GGUF collection](https://huggingface.co/collections/nagisanzeninz/nagi-quant-flagship-stock-gguf-releases-6b35f795faf1e40e5735d8b0) · [INIT Labs](https://initlabs.si/)

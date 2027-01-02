@@ -269,6 +269,24 @@ text = (
     .replace("{{REV}}", git + "blob/" + rev)
     .replace("{{TREE}}", git + "tree/" + rev)
 )
+# Keep research, citation and related-model links visible above the first section.
+intro = text.split("## Choose a build", 1)[0]
+for url in (
+    "https://github.com/nagisanzenin/nagi-quant",
+    "https://github.com/nagisanzenin/nagi-quant/blob/main/paper/nagi_act_moe_paper.pdf",
+    "https://doi.org/10.5281/zenodo.25834593",
+    "https://github.com/nagisanzenin/nagi-quant/blob/main/experiments/INDEX.md",
+    "https://github.com/nagisanzenin/nagi-quant/tree/main/formal",
+    "https://initlabs.si/",
+    "https://doi.org/10.5281/zenodo.25729028",
+    "https://nagisanzenin.github.io/research/nagi-quant/",
+    "https://github.com/nagisanzenin/nagi-quant/blob/main/paper/vcq_virtual_constant_paper.pdf",
+    "https://nagisanzenin.github.io/research/nagi-quant/citation.bib",
+    "https://huggingface.co/collections/nagisanzeninz/nagi-quant-flagship-stock-gguf-releases-6b35f795faf1e40e5735d8b0",
+    "https://huggingface.co/nagisanzeninz/Muse-Glimmer-1.5-30B-Nagi-GGUF",
+):
+    assert f"]({url})" in intro, f"Missing model-card header link: {url}"
+
 assert "{{TABLES}}" not in text and text.count("```") % 2 == 0
 (out / "README.md").write_text(meta + text)
 htmlbody = markdown.markdown(

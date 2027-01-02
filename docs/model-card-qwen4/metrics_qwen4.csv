@@ -9,11 +9,11 @@ IFEval All Tiers,Q2_K_XL · 15.05 GiB Strict (n=445),84.72%,82.47%,2.25,pp
 IFEval All Tiers,Q2_K_XL · 15.05 GiB Loose (n=445),88.76%,86.97%,1.80,pp
 IFEval All Tiers,IQ4_XS v2 · 19.11 GiB Strict (n=497),85.31%,83.30%,2.01,pp
 IFEval All Tiers,IQ4_XS v2 · 19.11 GiB Loose (n=497),89.13%,88.33%,0.80,pp
-EvalPlus,Overall+ pass@2 (n=519 paired),87.28%,86.90%,0.39,pp
-EvalPlus,Overall+ avg@2 (n=519 paired),83.33%,83.24%,0.10,pp
-EvalPlus,MBPP+ pass@2 (n=357 paired),85.15%,84.59%,0.56,pp
-EvalPlus,HumanEval+ pass@2 (n=162 paired),91.98%,91.98%,0.00,pp
-EvalPlus,Overall Base pass@2 (n=519 paired),97.11%,97.88%,-0.77,pp
+EvalPlus,Overall+ pass@3 (n=534 paired),88.20%,87.64%,0.56,pp
+EvalPlus,Overall+ avg@3 (n=534 paired),82.46%,82.40%,0.06,pp
+EvalPlus,MBPP+ pass@3 (n=370 paired),86.22%,85.68%,0.54,pp
+EvalPlus,HumanEval+ pass@3 (n=164 paired),92.68%,92.07%,0.61,pp
+EvalPlus,Overall Base pass@3 (n=534 paired),97.94%,98.13%,-0.19,pp
 Language modeling,IQ2_XXS · 11.55 GiB WT2 PPL,7.8577,8.2221,-4.43,%
 Language modeling,IQ2_XXS · 11.55 GiB C4 Val PPL,11.2486,11.6202,-3.20,%
 Language modeling,Q2_K_XL · 15.05 GiB WT2 PPL,7.5509,7.6569,-1.38,%
@@ -30,8 +30,8 @@ Canary 6L KL,99th percentile tail KL,0.4842,0.5460,-11.33,%
 Canary 6L KL,99.9th percentile tail KL,2.1590,2.1800,-0.96,%
 Efficiency,IFEval IQ2_XXS mean tok / reply,762.1,866.1,-12.01,%
 Efficiency,IFEval Q2_K_XL mean tok / reply,758.6,862.9,-12.09,%
-Efficiency,EvalPlus IQ2_XXS mean tok / reply,290.1,375.5,-22.74,%
-Efficiency,EvalPlus runtime errors,39,59,-33.90,%
+Efficiency,EvalPlus n=3 IQ2_XXS tok / reply,310.8,431.6,-27.99,%
+Efficiency,EvalPlus n=3 IQ2_XXS loops,2,9,-77.78,%
 Guard 40L,IQ2_XXS · 40L deployed guard loss,3.6567,5.1572,-29.10,%
 Guard 40L,Q2_K_XL · 40L deployed guard loss,1.2461,1.4260,-12.62,%
 Guard 40L,IQ4_XS · 40L deployed guard loss,0.3113,0.3592,-13.35,%

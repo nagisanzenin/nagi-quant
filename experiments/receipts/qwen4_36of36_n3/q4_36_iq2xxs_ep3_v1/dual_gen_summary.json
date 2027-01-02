@@ -1,0 +1,52 @@
+{
+  "status": "partial_deadline",
+  "pair_name": "iq2_xxs_vs_unsloth",
+  "suite": "evalplus",
+  "n_samples": 3,
+  "max_tokens": 4096,
+  "boot_s": {
+    "model_a": 83.24,
+    "model_b": 83.05
+  },
+  "models": {
+    "model_a": {
+      "label": "nagi_e27_iq2_xxs",
+      "shard1": "/results/e27_compile40_multi_v2/ggufs/Qwen4-35B-A3B-Nagi-E27-IQ2_XXS-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "result": {
+        "suite": "evalplus",
+        "completed": 1596,
+        "total": 1626,
+        "resumed": 1045,
+        "written_this_run": 581,
+        "ok_written_this_run": 551,
+        "errors": 30,
+        "loops": 1,
+        "truncations": 1,
+        "completion_tokens": 192803,
+        "elapsed_s": 938.09,
+        "status": "partial"
+      }
+    },
+    "model_b": {
+      "label": "unsloth_ud_iq2_xxs",
+      "shard1": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+      "result": {
+        "suite": "evalplus",
+        "completed": 1583,
+        "total": 1626,
+        "resumed": 1025,
+        "written_this_run": 601,
+        "ok_written_this_run": 558,
+        "errors": 43,
+        "loops": 7,
+        "truncations": 14,
+        "completion_tokens": 298381,
+        "elapsed_s": 939.79,
+        "status": "partial"
+      }
+    }
+  },
+  "wall_s": 1024.11
+}

@@ -1,0 +1,20 @@
+{
+  "status": "partial_deadline",
+  "download_s": 80.35,
+  "boot_s": 110.14,
+  "result": {
+    "suite": "evalplus",
+    "completed": 1616,
+    "total": 1626,
+    "resumed": 0,
+    "written_this_run": 1626,
+    "ok_written_this_run": 1616,
+    "errors": 10,
+    "loops": 4,
+    "truncations": 10,
+    "completion_tokens": 539167,
+    "elapsed_s": 1310.49,
+    "status": "partial"
+  },
+  "wall_s": 1501.18
+}

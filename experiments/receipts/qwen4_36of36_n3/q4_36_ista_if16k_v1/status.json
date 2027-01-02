@@ -1,0 +1,52 @@
+{
+  "status": "partial_deadline",
+  "pair_name": "ista_if16k",
+  "suite": "ifeval",
+  "n_samples": 1,
+  "max_tokens": 16384,
+  "boot_s": {
+    "model_a": 87.84,
+    "model_b": 87.9
+  },
+  "models": {
+    "model_a": {
+      "label": "ista_gsq_rco_iq2_s",
+      "shard1": "/results/cache/qwen4_35b/ISTA/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "result": {
+        "suite": "ifeval",
+        "completed": 376,
+        "total": 541,
+        "resumed": 0,
+        "written_this_run": 399,
+        "ok_written_this_run": 376,
+        "errors": 23,
+        "loops": 3,
+        "truncations": 0,
+        "completion_tokens": 329279,
+        "elapsed_s": 1131.43,
+        "status": "partial"
+      }
+    },
+    "model_b": {
+      "label": "ista_gsq_rco_iq3_xxs",
+      "shard1": "/results/cache/qwen4_35b/ISTA/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "shard2": "/results/cache/qwen4_35b/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+      "result": {
+        "suite": "ifeval",
+        "completed": 438,
+        "total": 541,
+        "resumed": 0,
+        "written_this_run": 459,
+        "ok_written_this_run": 438,
+        "errors": 21,
+        "loops": 3,
+        "truncations": 0,
+        "completion_tokens": 364043,
+        "elapsed_s": 1125.45,
+        "status": "partial"
+      }
+    }
+  },
+  "wall_s": 1219.5
+}

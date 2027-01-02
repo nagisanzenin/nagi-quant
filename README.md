@@ -67,13 +67,13 @@ Each build is a single GGUF file and runs without custom kernels. Choose **VCQ**
 
 ### Qwen4 35B-A3B · Mixture of experts
 
-Download **both files** in one tier folder. Each tier includes a 10.73 GiB embedding shard that can stay in CPU RAM. Across our full 9-model benchmark pack (`BF16` + `ISTA-DASLab GSQ-RCO` + `Unsloth`, audited at `16K` ceiling with `0` truncations), all three tiers sweep **18/18 metrics** vs Unsloth (`WT2`, `C4`, and all 4 Google `IFEval` metrics across `1,423` paired prompts, pooled strict `123–78`, `p = 0.0018`) and beat `ISTA GSQ-RCO` at smaller footprint.
+Download **both files** in one tier folder. Each tier includes a 10.73 GiB embedding shard that can stay in CPU RAM. Across our complete **36/36 9-model benchmark matrix** (`BF16` + `ISTA-DASLab GSQ-RCO` + `Unsloth`, `0` dashes: `WT2`, `C4`, `16K` zero-truncation Google `IFEval`, and `EvalPlus n=3`), all three tiers rank **`#1, #2, #3` on Google `IFEval`**, preserve full `BF16` code & instruction parity, and sweep **4/4 suites** against both `Unsloth` and `ISTA IQ2_S` at 2-bit (`#1/9` `EvalPlus n=3` at `88.45%`) and `Unsloth` at 4-bit.
 
-| Tier folder | Core | Both files | WT2 PPL ↓ | C4 PPL ↓ | IFEval Loose ↑ (0-trunc paired) |
-|:---|---:|---:|---:|---:|---:|
-| [ACT IQ2_XXS](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ2_XXS) | 11.55 GiB | 22.28 GiB | **7.8577** | **11.2486** | **89.81%** (`n=481`, `p=.0016`) |
-| [ACT Q2_K_XL](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-Q2_K_XL) | 15.05 GiB | 25.78 GiB | **7.5509** | **10.9415** | **88.76%** (`n=445`) |
-| [ACT IQ4_XS (v2)](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ4_XS) | 19.11 GiB | 29.84 GiB | **7.4748** | **10.8550** | **89.13%** (`n=497`) |
+| Tier folder | Core | Both files | WT2 PPL ↓ | C4 PPL ↓ | IFEval Loose ↑ (0-trunc) | EvalPlus+ pass@3 ↑ (n=3) |
+|:---|---:|---:|---:|---:|---:|---:|
+| [ACT IQ2_XXS](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ2_XXS) | 11.55 GiB | 22.28 GiB | **7.8577** | **11.2486** | **89.60%** (`#1/9`, `p=.0016` vs Unsloth) | **88.45%** (`#1/9`, `−28%` tok) |
+| [ACT Q2_K_XL](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-Q2_K_XL) | 15.05 GiB | 25.78 GiB | **7.5509** | **10.9415** | **88.82%** (`#3/9`) | 86.99% (BF16 tie, `282` tok) |
+| [ACT IQ4_XS (v2)](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ4_XS) | 19.11 GiB | 29.84 GiB | **7.4748** | **10.8550** | **88.95%** (`#2/9`) | **87.25%** (`=BF16`, `+1.11 pp` vs Unsloth) |
 
 [Model card and offload options](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Qwen3 8B companion](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
 

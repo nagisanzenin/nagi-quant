@@ -1,16 +1,27 @@
-# Qwen4-35B-A3B · Hugging Face model card
+# Qwen4-35B-A3B · Nagi E27 model card
 
-Rebuild the Qwen4-35B-A3B Nagi-E27 Hugging Face model card (`nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF`) from its text, benchmark snapshot, and figure code. Mirrors the `docs/model-card/` Glimmer design system identically. No model download, GPU, Hub token, or publication step is involved.
+[Published model](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Reviewed HF revision](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/commit/da539c0f360f7cb319473aa9ef9b953e951b5bf4)
 
-## Build from this directory
+The local builder renders the cover, three nine-build comparisons and three paired comparisons. It does not download weights or publish changes.
+
+## Rebuild
+
+From the repository root, use Python 3.12 and Google Chrome on macOS or Playwright Chromium on other platforms.
 
 ```sh
 cd docs/model-card-qwen4
-../model-card/.venv/bin/python build.py
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+# Where Chrome for macOS is unavailable
+.venv/bin/python -m playwright install chromium
+.venv/bin/python build.py
 ```
 
-Open `build/index.html` for a local preview. The build validates all 8 local PNG assets (`1600px` wide) and checks collapsed + expanded overflow at `390px` and `940px` viewports.
+Open `build/Preview.html` for the offline preview. The build checks local image references, section links and viewport overflow at 390 and 940 px with details open and closed. The publishable files in `build/HF-card.zip` are the generated README and seven PNGs. Editable vector files are in `build/svg/`.
 
-- `build/card.zip` contains only `README.md` and the 8 referenced `assets/*.png` figures.
-- `build/svg/` contains editable vector sources.
-- `reference.sha256` records the reviewed `README.md`, SVG sources, and rendered PNGs.
+## Inputs and verification
+
+- Edit `card.md.in` for prose and metadata. Review the narrative, cohort sizes and citations whenever the benchmark snapshot changes.
+- The figures and score tables read the [36-result summary](../../experiments/receipts/qwen4_36of36_n3/full_36of36_master_summary.json). The overview uses each build's graded subset. The three tier charts use common cases for IFEval and EvalPlus. The earlier IQ2-only CSV is retained for reference and is no longer a build input.
+- `shards.json` records sizes in bytes from the Nagi, Unsloth and ISTA Hub file inventories, in the build order defined by `keys` in `build.py`. Sum the shards before rounding to GiB. Optional projectors and drafters are excluded.
+- Run `(cd build && shasum -a 256 -c ../reference.sha256)` to compare the README, SVGs and PNGs with the reviewed build. Browser and font differences may change raster output.

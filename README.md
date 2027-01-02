@@ -67,13 +67,13 @@ Each build is a single GGUF file and runs without custom kernels. Choose **VCQ**
 
 ### Qwen4 35B-A3B · Mixture of experts
 
-Download **both files** in one tier folder. Each tier includes a 10.73 GiB embedding shard that can stay in CPU RAM. Across our full 9-model benchmark pack (`BF16` + `ISTA-DASLab GSQ-RCO` + `Unsloth`), all three tiers sweep **18/18 metrics** vs Unsloth (`WT2`, `C4`, and all 4 Google `IFEval` metrics across `1,443` paired prompts, pooled strict `129–84`, `p = 0.0024`) and beat `ISTA GSQ-RCO` at smaller footprint.
+Download **both files** in one tier folder. Each tier includes a 10.73 GiB embedding shard that can stay in CPU RAM. Across our full 9-model benchmark pack (`BF16` + `ISTA-DASLab GSQ-RCO` + `Unsloth`, audited at `16K` ceiling with `0` truncations), all three tiers sweep **18/18 metrics** vs Unsloth (`WT2`, `C4`, and all 4 Google `IFEval` metrics across `1,423` paired prompts, pooled strict `123–78`, `p = 0.0018`) and beat `ISTA GSQ-RCO` at smaller footprint.
 
-| Tier folder | Core | Both files | WT2 PPL ↓ | C4 PPL ↓ | IFEval Loose ↑ (paired) |
+| Tier folder | Core | Both files | WT2 PPL ↓ | C4 PPL ↓ | IFEval Loose ↑ (0-trunc paired) |
 |:---|---:|---:|---:|---:|---:|
-| [ACT IQ2_XXS](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ2_XXS) | 11.55 GiB | 22.28 GiB | **7.8577** | **11.2486** | **89.92%** (`n=476`, `p=.0032`, `0` loops) |
-| [ACT Q2_K_XL](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-Q2_K_XL) | 15.05 GiB | 25.78 GiB | **7.5509** | **10.9415** | **88.05%** (`n=452`) |
-| [ACT IQ4_XS (v2)](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ4_XS) | 19.11 GiB | 29.84 GiB | **7.4748** | **10.8550** | **87.77%** (`n=515`) |
+| [ACT IQ2_XXS](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ2_XXS) | 11.55 GiB | 22.28 GiB | **7.8577** | **11.2486** | **89.81%** (`n=481`, `p=.0016`) |
+| [ACT Q2_K_XL](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-Q2_K_XL) | 15.05 GiB | 25.78 GiB | **7.5509** | **10.9415** | **88.76%** (`n=445`) |
+| [ACT IQ4_XS (v2)](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF/tree/main/Nagi-E27-IQ4_XS) | 19.11 GiB | 29.84 GiB | **7.4748** | **10.8550** | **89.13%** (`n=497`) |
 
 [Model card and offload options](https://huggingface.co/nagisanzeninz/Qwen4-35B-A3B-Nagi-GGUF) · [Qwen3 8B companion](https://huggingface.co/nagisanzeninz/Qwen3-8B-Nagi-GGUF)
 
@@ -142,7 +142,7 @@ LiveCodeBench used 201 paired problems, IFEval used 539 paired prompts and EvalP
 
 - **Muse-Glimmer v2** outscored Unsloth UD-IQ2_XXS on LiveCodeBench (77.54% vs 76.09%) and trailed on IFEval strict prompts (90.17% vs 91.12%). [Five-suite comparison](docs/figures/crown5_nagi_v2_benchmark.png)
 - **Muse-Glimmer VCQ** reached 88.37% EvalPlus pass@3 against 87.13% for AtomicChat GSQ-RCO-7950M. The comparison covers the full compiler pipeline. [VCQ results](experiments/receipts/e25_nagi_vcq_2p38/)
-- **Qwen4 ACT** sweeps **18/18 metrics** across all 3 tiers vs Unsloth (`WT2`, `C4`, and all 4 Google `IFEval` metrics across `1,443` paired prompts — pooled strict `129–84` `p = 0.0024`, loose `114–76` `p = 0.0068`; flagship `IQ2_XXS` hits `4/4` `p < 0.025` with `+5.04 pp` loose `p = 0.0032`, `+4.83 pp` strict `p = 0.0076`, `0/513` loops, `−21.6%` tokens), and beats `ISTA-DASLab GSQ-RCO` (`IQ2_S 7.9271 / 11.3744`, `IQ3_XXS 7.7690 / 11.1791`) at `8.96–10.46 GiB` smaller total footprint (`BF16` ref verified `7.6766` WT2 / `11.0426` C4 / `80.50%` strict / `84.56%` loose). [All three comparisons](experiments/receipts/e27_qwen4_3tier/) · [V4 campaign receipts](experiments/receipts/v4_campaign/) · [Full 9-model benchmark receipts](experiments/receipts/qwen4_reddit_bench/)
+- **Qwen4 ACT** sweeps **18/18 metrics** across all 3 tiers vs Unsloth (`WT2`, `C4`, and all 4 zero-truncation `16K`-audited Google `IFEval` metrics across `1,423` paired prompts — pooled strict `123–78` `p = 0.0018`, loose `108–70` `p = 0.0054`; flagship `IQ2_XXS` hits `4/4` `p < 0.008` with `+5.41 pp` loose `p = 0.0016`, `+5.20 pp` strict `p = 0.0041`, `−12.0%` tokens), holds full parity with `BF16` (`82.95%` strict / `87.02%` loose at `16K`, `0` truncations; `p = 0.11–0.39`) while `Unsloth IQ2_XXS` drops `−2.94 pp`, and beats `ISTA-DASLab GSQ-RCO` (`IQ2_S 7.9271 / 11.3744`, `IQ3_XXS 7.7690 / 11.1791`) at `8.96–10.46 GiB` smaller total footprint. [All three comparisons](experiments/receipts/e27_qwen4_3tier/) · [V4 campaign receipts](experiments/receipts/v4_campaign/) · [Full 9-model benchmark receipts](experiments/receipts/qwen4_reddit_bench/)
 - **Nagi-Sim & V4 Canary (`src/nagi_sim/`):** Production Tier-0/Tier-1 zero-GPU pre-flight simulator (`22/22` pytest) plus Tier-2 6-layer Glimmer-30B V4 canary (`glimmer_v4_canary6_v1`) falsified GQA-16 group-shared `P18` (`0/6` layers, **Law #37**) and unweighted isotropic `IQ3_S` embeddings (`+4.57%` chat KL, **Law #38**), confirming `E25 Nagi-VCQ` (`7.72 GiB`) sits on the practical stock-GGUF `P_res=I` frontier while saving `~$12` in blind full-compile GPU spend.
 
 > **Why we kept v2.** At 3.095 bits per weight, an experimental Omega build improved perplexity slightly but dropped from 85.41% to 83.61% on EvalPlus avg@3. We withheld that build. [Ablation results](docs/figures/omega45_3p095_ablation.png)

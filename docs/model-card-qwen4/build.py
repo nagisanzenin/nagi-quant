@@ -129,7 +129,7 @@ def cover():
     a += r(28, 327, 744, 1, fg)
     for x, n, k in [
         (30, "18 / 18", "Sweep vs Unsloth"),
-        (218, "+5.04 pp", "IFEval (p = .0032)"),
+        (218, "+5.41 pp", "IFEval (p = .0016)"),
         (415, "−4.43%", "WT2 PPL (IQ2_XXS)"),
         (606, "7.4748", "19.11G Best PPL"),
     ]:
@@ -137,7 +137,7 @@ def cover():
     a += t(
         30,
         457,
-        "Sweeps Unsloth 3/3 tiers (WT2, C4, IFEval n=1,443) · Beats ISTA GSQ-RCO · 25 Lean 4 pillars · 0 custom kernels",
+        "Sweeps Unsloth 3/3 tiers (WT2, C4, 0-trunc IFEval n=1,423) · Beats ISTA GSQ-RCO · 25 Lean 4 pillars · 0 kernels",
         14.2,
         mut,
         400,
@@ -165,12 +165,12 @@ def lineup():
             "rows": [
                 ("WT2 PPL (vs 8.2221)", "7.8577", blue),
                 ("C4 PPL (vs 11.6202)", "11.2486", blue),
-                ("IFEval loose (p=.0032)", "89.92%", blue),
-                ("IFEval strict (p=.0076)", "85.50%", blue),
+                ("IFEval loose (p=.0016)", "89.81%", blue),
+                ("IFEval strict (p=.0041)", "85.45%", blue),
             ],
             "vs": "Beats Unsloth (+0 B) & ISTA IQ2_S",
-            "win": "4/4 IFEval p<.025 · 0/513 loops",
-            "tag": "−21.6% tokens · EvalPlus+ 87.28%",
+            "win": "4/4 IFEval p<.008 · 0 truncations",
+            "tag": "−12.0% tokens · EvalPlus+ 87.28%",
         },
         {
             "accent": fg,
@@ -183,12 +183,12 @@ def lineup():
             "rows": [
                 ("WT2 PPL (vs 7.6569)", "7.5509", blue),
                 ("C4 PPL (vs 11.0813)", "10.9415", blue),
-                ("IFEval loose (n=452)", "88.05%", blue),
-                ("IFEval strict (n=452)", "84.07%", blue),
+                ("IFEval loose (n=445)", "88.76%", blue),
+                ("IFEval strict (n=445)", "84.72%", blue),
             ],
             "vs": "Beats Unsloth & ISTA IQ3_XXS",
             "win": "−2.81% WT2 vs ISTA (−8.96G disk)",
-            "tag": "4/4 IFEval · −12.6% tok · +9.3% speed",
+            "tag": "4/4 IFEval · −12.1% tok · 0 truncs",
         },
         {
             "accent": blue,
@@ -201,8 +201,8 @@ def lineup():
             "rows": [
                 ("WT2 PPL (vs 7.6934)", "7.4748", blue),
                 ("C4 PPL (vs 11.0338)", "10.8550", blue),
-                ("IFEval loose (n=515)", "87.77%", blue),
-                ("IFEval strict (n=515)", "84.08%", blue),
+                ("IFEval loose (n=497)", "89.13%", blue),
+                ("IFEval strict (n=497)", "85.31%", blue),
             ],
             "vs": "vs Unsloth UD-IQ4_XS (−1.25 MiB)",
             "win": "Lowest WT2 & C4 PPL in all 9 models",
@@ -241,7 +241,7 @@ def lineup():
         (354, "IQ4_XS v2 (19.11G)", ochre),
     ]:
         a += r(lx, 640, 14, 11, lc) + t(lx + 20, 651, lk, 13.2, fg, 500)
-    a += t(774, 651, "BF16: 7.6766 WT2 · 84.56% IFEval", 12.2, mut, 400, "end")
+    a += t(774, 651, "BF16 (0-trunc): 7.6766 WT2 · 87.02% IFEval", 11.8, mut, 400, "end")
 
     ladder_panels = [
         (
@@ -253,12 +253,12 @@ def lineup():
             [("11.2486", 11.2486, blue), ("10.9415", 10.9415, fg), ("10.8550", 10.8550, ochre)],
         ),
         (
-            26, 792, "Google IFEval Prompt Loose ↑ (n=452–515)", 100.0,
-            [("89.92%", 89.92, blue), ("88.05%", 88.05, fg), ("87.77%", 87.77, ochre)],
+            26, 792, "Google IFEval Loose ↑ (0-trunc, n=445–497)", 100.0,
+            [("89.81%", 89.81, blue), ("88.76%", 88.76, fg), ("89.13%", 89.13, ochre)],
         ),
         (
-            418, 792, "Google IFEval Prompt Strict ↑ (n=452–515)", 100.0,
-            [("85.50%", 85.50, blue), ("84.07%", 84.07, fg), ("84.08%", 84.08, ochre)],
+            418, 792, "Google IFEval Strict ↑ (0-trunc, n=445–497)", 100.0,
+            [("85.45%", 85.45, blue), ("84.72%", 84.72, fg), ("85.31%", 85.31, ochre)],
         ),
     ]
     bar_w = 248
@@ -277,7 +277,7 @@ def lineup():
     for x, k, v in [
         (28, "vs Unsloth", "18 / 18 sweep (3 tiers)"),
         (232, "vs ISTA-DASLab", "Beats IQ2_S & IQ3_XXS"),
-        (434, "Paired IFEval", "1,443 pairs · p=.0024"),
+        (434, "Paired IFEval", "1,423 pairs · p=.0018"),
         (618, "Formal proofs", "25 Lean 4 · 333 thm"),
     ]:
         a += t(x, 932, k, 13, "#abcbff", 600) + t(x, 961, v, 16.5, bg, 600)
@@ -297,12 +297,12 @@ def _row(suite, idx):
 def iq2xxs_paired():
     sections = [
         (
-            "Google IFEval (n=476) ↑",
+            "Google IFEval (n=481) ↑",
             [
-                ("IFEval", 0, "Prompt strict · p=.0076"),
-                ("IFEval", 1, "Prompt loose · p=.0032"),
-                ("IFEval", 2, "Inst. strict · p=.0239"),
-                ("IFEval", 3, "Inst. loose · p=.0225"),
+                ("IFEval", 0, "Prompt strict · p=.0041"),
+                ("IFEval", 1, "Prompt loose · p=.0016"),
+                ("IFEval", 2, "Inst. strict · p=.0071"),
+                ("IFEval", 3, "Inst. loose · p=.0031"),
             ],
         ),
         (
@@ -369,13 +369,13 @@ def iq2xxs_paired():
     for x, k, v, sub in [
         (28, "Footprint", "11.55 GiB", "+0 B · beats ISTA IQ2_S"),
         (222, "WT2 / C4 PPL", "7.86 / 11.25", "−4.43% / −3.20%"),
-        (420, "IFEval Loose", "89.92%", "+5.04 pp (p=.0032)"),
-        (615, "Zero-Loop", "100.0%", "0 / 513 loops (−21.6% tok)"),
+        (420, "IFEval Loose", "89.81%", "+5.41 pp (p=.0016)"),
+        (615, "0-Trunc Ceiling", "16K Audited", "−12.0% tok · 99.6% 0-loop"),
     ]:
         a += t(x, 932, k, 13, "#abcbff", 600) + ser(x, 982, v, 34, bg) + t(x, 1016, sub, 13.5, "#ccd8f2")
     a += t(
         26, h - 18,
-        "Accuracy bars span 0–100%; perplexity, tokens and KL use zero-based per-pair scale. All 4/4 IFEval metrics p < 0.025.",
+        "Accuracy bars span 0–100%; perplexity, tokens and KL use zero-based scale. All 4/4 IFEval metrics p < 0.008 (0 truncations).",
         13.2, mut, 400,
     )
     save("iq2xxs_paired", h, a)
@@ -536,14 +536,14 @@ lineup()
 alt_iq2_paired = iq2xxs_paired()
 bar_panel(
     "iq2xxs_ifeval",
-    "FIG. 02    /    GOOGLE IFEVAL  ·  11.55 GiB (n = 476 PAIRED)",
+    "FIG. 02    /    GOOGLE IFEVAL  ·  11.55 GiB (n = 481 PAIRED · 16K AUDITED)",
     "Instruction following (IQ2_XXS)",
-    "476 paired prompts · temp=0.0, low reasoning · 4/4 statistically significant (p < 0.025)",
+    "481 paired prompts (0 truncations) · temp=0.0, low reasoning · 4/4 p < 0.008",
     groups["IFEval"],
-    "Loose: 89.92% vs 84.87% (+5.04 pp, 43–19, p=.0032). Strict: 85.50% vs 80.67% (+4.83 pp, 46–23, p=.0076).",
-    "0/513 loops (100.0% zero-loop) vs 3/481; 679.0 vs 866.1 tok/reply (−21.6%). BF16 ref: 80.50% strict / 84.56% loose.",
+    "Loose: 89.81% vs 84.41% (+5.41 pp, 45–19, p=.0016). Strict: 85.45% vs 80.25% (+5.20 pp, 48–23, p=.0041).",
+    "BF16 ref (16K, 0 truncs, n=516): 82.95% strict / 87.02% loose. Unsloth IQ2_XXS drops −2.94 pp below BF16; Nagi holds parity.",
     higher=True,
-    ref_lines={0: (80.50, "BF16 80.5%"), 1: (84.56, "BF16 84.6%")},
+    ref_lines={0: (82.95, "BF16 83.0%"), 1: (87.02, "BF16 87.0%")},
 )
 bar_panel(
     "iq2xxs_evalplus",
@@ -567,21 +567,21 @@ bar_panel(
 )
 bar_panel(
     "ifeval_all3",
-    "FIG. 05    /    GOOGLE IFEVAL  ·  ALL THREE TIERS (1,443 PAIRED)",
+    "FIG. 05    /    GOOGLE IFEVAL  ·  ALL THREE TIERS (1,423 PAIRED · 0 TRUNCATIONS)",
     "Instruction following across all tiers",
-    "Paired Nagi-E27 vs Unsloth (same GPU & budget) + BF16 reference (ochre dashed line)",
+    "16K-ceiling audited (0 truncations on all 7 models) + BF16 reference (ochre dashed)",
     groups["IFEval All Tiers"],
-    "12/12 IFEval sweep across all 3 tiers (pooled n=1,443: strict 129–84 p=.0024, loose 114–76 p=.0068). Fewer tokens at every tier.",
-    "BF16 ref (n=518): 80.50% strict / 84.56% loose (949.6 tok, 16 length-truncations at 4096 cap vs 0–11 on Nagi-E27).",
+    "12/12 IFEval sweep across all 3 tiers (pooled n=1,423: strict 123–78 p=.0018, loose 108–70 p=.0054).",
+    "BF16 ref (16K, 0 truncs, n=516): 82.95% strict / 87.02% loose (13/14 rescued from 4K cut). All 3 Nagi tiers match BF16 (p>.11).",
     higher=True,
     labels=[(28, "Nagi-E27 (Ours)", blue), (208, "Unsloth (Same Size)", slate), (422, "BF16 Ref (dashed)", ochre)],
     ref_lines={
-        0: (80.50, "BF16 80.5%"),
-        1: (84.56, "BF16 84.6%"),
-        2: (80.50, "BF16 80.5%"),
-        3: (84.56, "BF16 84.6%"),
-        4: (80.50, "BF16 80.5%"),
-        5: (84.56, "BF16 84.6%"),
+        0: (82.95, "BF16 83.0%"),
+        1: (87.02, "BF16 87.0%"),
+        2: (82.95, "BF16 83.0%"),
+        3: (87.02, "BF16 87.0%"),
+        4: (82.95, "BF16 83.0%"),
+        5: (87.02, "BF16 87.0%"),
     },
 )
 ppl_ladder_9models()
@@ -589,10 +589,10 @@ law35_ablation()
 
 alt_map = {
     "{{iq2xxs_paired}}": f"![{alt_iq2_paired}](assets/iq2xxs_paired.png)",
-    "{{iq2xxs_ifeval}}": "![Google IFEval 476 paired prompts: Nagi-E27-IQ2_XXS vs Unsloth UD-IQ2_XXS. Prompt strict 85.50% vs 80.67% (+4.83 pp, p=.0076), Prompt loose 89.92% vs 84.87% (+5.04 pp, p=.0032), Inst strict 91.00% vs 88.34% (p=.0239), Inst loose 93.42% vs 91.07% (p=.0225), 0/513 loops](assets/iq2xxs_ifeval.png)",
+    "{{iq2xxs_ifeval}}": "![Google IFEval 481 paired prompts (16K audited, 0 truncations): Nagi-E27-IQ2_XXS vs Unsloth UD-IQ2_XXS. Prompt strict 85.45% vs 80.25% (+5.20 pp, p=.0041), Prompt loose 89.81% vs 84.41% (+5.41 pp, p=.0016), Inst strict 90.99% vs 88.05% (p=.0071), Inst loose 93.38% vs 90.75% (p=.0031), BF16 82.95%/87.02%](assets/iq2xxs_ifeval.png)",
     "{{iq2xxs_evalplus}}": "![EvalPlus 519 paired problems: Nagi-E27-IQ2_XXS vs Unsloth UD-IQ2_XXS. Overall+ pass@2 87.28% vs 86.90%, MBPP+ 85.15% vs 84.59%, HumanEval+ 91.98% vs 91.98%, Base 97.11% vs 97.88%, −22.7% fewer tokens](assets/iq2xxs_evalplus.png)",
     "{{iq2xxs_canary_kl}}": "![6-layer 5-domain BF16 KL canary: Nagi-E27-IQ2_XXS cuts overall KL −6.85%, Code −20.89%, IFEval −8.47%, FineWeb −5.01%, OOD Agentic −4.34%, Math −3.68%, p99 −11.33%](assets/iq2xxs_canary_kl.png)",
-    "{{ifeval_all3}}": "![Google IFEval across all 3 tiers (1,443 paired prompts) vs Unsloth and BF16: IQ2_XXS 89.92% vs 84.87% (p=.0032), Q2_K_XL 88.05% vs 86.28%, IQ4_XS v2 87.77% vs 86.60%, BF16 84.56%](assets/ifeval_all3.png)",
+    "{{ifeval_all3}}": "![Google IFEval across all 3 tiers (1,423 zero-truncation paired prompts, 16K audited) vs Unsloth and BF16: IQ2_XXS 89.81% vs 84.41% (p=.0016), Q2_K_XL 88.76% vs 86.97%, IQ4_XS v2 89.13% vs 88.33%, BF16 87.02%](assets/ifeval_all3.png)",
     "{{ppl_ladder_all3}}": "![9-model WikiText-2 and C4 perplexity matrix comparing 3 Nagi-E27 builds, 3 Unsloth builds, 2 ISTA-DASLab GSQ-RCO builds, and BF16 reference](assets/ppl_ladder_all3.png)",
     "{{law35_ablation}}": "![Boundary Law #35 ablation: Tier-adaptive shrinkage η_floor=0.30/0.50/0.62 flips L20 from 0/3 to 3/3 and raises 40L acceptance to 97.5% IQ2_XXS and 100% IQ4_XS](assets/law35_ablation.png)",
 }

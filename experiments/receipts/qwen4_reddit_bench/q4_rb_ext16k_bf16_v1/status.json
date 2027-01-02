@@ -1,0 +1,20 @@
+{
+  "status": "partial",
+  "download_s": 171.53,
+  "result": {
+    "model_label": "bf16_ref",
+    "boot_s": 110.89,
+    "wall_s": 420.27,
+    "kept_stop": 502,
+    "prior_trunc_rerun": 16,
+    "pending_requested": 39,
+    "backfilled_ok": 14,
+    "backfill_errors": 15,
+    "merged_ok_total": 516,
+    "target_total": 541,
+    "remaining_truncations_at_16k": 0,
+    "backfill_max_completion_tokens": 6017,
+    "loops_total": 1
+  },
+  "wall_s": 592.34
+}
